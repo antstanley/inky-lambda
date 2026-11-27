@@ -504,7 +504,7 @@ struct CtrlBJob {
     g_off: u32,
     f_off: u32,
     out_off: u32,
-    norm_w: u32,
+    norm_w: i32,
     h_off: i32,
     nof32: u32,
 }
@@ -703,14 +703,32 @@ pub struct QW {
 
 fn qw(g: &Gguf, name: &str) -> QW {
     let t = g.tensor(name);
+    assert!(
+        t.ne.len() >= 2,
+        "tensor {name} expected >=2 dimensions, got {:?}",
+        t.ne
+    );
     let rb = t.row_bytes();
+    let expert_bytes = rb
+        .checked_mul(t.ne[1])
+        .unwrap_or_else(|| panic!("tensor {name} expert_bytes overflow"));
+    let total_experts = t.ne[2..].iter().try_fold(1u64, |acc, &d| acc.checked_mul(d))
+        .unwrap_or_else(|| panic!("tensor {name} outer dims overflow"));
+    let needed = expert_bytes
+        .checked_mul(total_experts)
+        .unwrap_or_else(|| panic!("tensor {name} total byte size overflow"));
+    assert!(
+        needed <= t.nbytes,
+        "tensor {name} layout ({needed} bytes) exceeds tensor nbytes ({})",
+        t.nbytes
+    );
     QW {
         off: t.file_off,
-        row_bytes: rb as u32,
+        row_bytes: u32::try_from(rb).unwrap_or_else(|_| panic!("tensor {name} row_bytes exceeds u32")),
         ty: t.ty,
-        rows: t.ne[1] as u32,
-        k: t.ne[0] as u32,
-        expert_bytes: rb * t.ne[1],
+        rows: u32::try_from(t.ne[1]).unwrap_or_else(|_| panic!("tensor {name} rows exceeds u32")),
+        k: u32::try_from(t.ne[0]).unwrap_or_else(|_| panic!("tensor {name} k exceeds u32")),
+        expert_bytes,
     }
 }
 
@@ -824,7 +842,6 @@ impl LoopCdConfig {
 
 pub struct Engine {
     pub g: Gguf,
-    pub gpu: Gpu,
     w: Buf,
     pub pb: Buf,
     cs: Buf,
@@ -867,6 +884,9 @@ pub struct Engine {
     situ_lbeta: f32,
     wscale: f32,
     pub softcap: f32,
+    // SAFETY: `gpu` MUST remain the last field so Rust drops every `Buf` and `PinnedBuf`
+    // before `Gpu::drop` calls `cuCtxDestroy_v2`.
+    pub gpu: Gpu,
 }
 
 impl Engine {
@@ -956,6 +976,17 @@ impl Engine {
             for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wv, &layer.wo, &layer.wrel, &layer.wsink] {
                 assert!(w.ty == T_Q4_K || w.ty == T_Q6_K, "unsupported dense weight type {}", type_name(w.ty));
             }
+            for (label, opt_w) in [("kconvp", &layer.kconvp), ("vconvp", &layer.vconvp)] {
+                if let Some(w) = opt_w {
+                    assert!(
+                        w.ty == T_Q4_K || w.ty == T_Q6_K,
+                        "layer {i} {label} expected Q4_K/Q6_K, got {}",
+                        type_name(w.ty)
+                    );
+                    assert_eq!(w.rows, 32, "layer {i} {label} expected 32 rows, got {}", w.rows);
+                    assert_eq!(w.k, E as u32, "layer {i} {label} expected k={E}, got {}", w.k);
+                }
+            }
             layers.push(layer);
         }
 
@@ -1019,13 +1050,13 @@ impl Engine {
 
         let ar = Arena::new(MAX_SPLIT, n_vocab_pad);
         let default_chunk = if total_vram > (32usize << 30) { 1024 } else { 512 };
+        assert!(max_ctx >= 64 && max_ctx % 64 == 0, "context size must be a positive multiple of 64");
         let chunk: usize = std::env::var("INK_CHUNK")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(default_chunk)
             .min(max_ctx);
-        assert!(chunk % 32 == 0 && chunk <= 4096);
-        assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
+        assert!(chunk >= 32 && chunk % 32 == 0 && chunk <= 4096);
 
         let act = gpu.buffer_zeroed(ar.total as usize * 4);
         let mut slot_kind = Vec::with_capacity(N_SLOT);
@@ -1158,6 +1189,9 @@ impl Engine {
             let want = if headroom { need + (need / 16).max(64) } else { need };
             let cap = (want.div_ceil(64) * 64).min(limit);
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * self.kvb);
+            // Zero the grown allocation before copying old rows so unwritten tail positions
+            // (e.g. during `prof`) never contain dirty VRAM NaNs.
+            self.gpu.zero_async(&nb);
             let ka = KvGrowArgs {
                 src_ptr: buf.borrow().ptr,
                 dst_ptr: nb.ptr,
@@ -1209,16 +1243,28 @@ impl Engine {
     }
 
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+        assert!(
+            start.checked_add(toks.len()).is_some_and(|end| end <= self.max_ctx + 8),
+            "set_tokens out of bounds: start={start}, len={}, capacity={}",
+            toks.len(),
+            self.max_ctx + 8
+        );
         let raw: Vec<u8> = toks.iter().flat_map(|&t| (t as i32).to_le_bytes()).collect();
         self.gpu.upload_at(&self.toks, start * 4, &raw);
     }
 
     pub fn token_at(&self, i: usize) -> u32 {
+        assert!(i < self.max_ctx + 8, "token_at out of bounds: index={i}");
         let mut rb = self.tok_readback.borrow_mut();
         self.gpu.download_at_async(&self.toks, i * 4, &mut rb, 4);
         self.gpu.sync();
         let b = rb.as_slice();
         i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u32
+    }
+
+    /// Arena float offset of the router top-k selection buffer written by the most recent layer.
+    pub fn last_sel_off(&self) -> u32 {
+        self.ar.sel_log + (self.done.get().saturating_sub(1) * 16) as u32
     }
 
     pub fn fetch_logits(&self) -> Vec<f32> {
@@ -1409,7 +1455,8 @@ impl Engine {
         let target: usize = std::env::var("INK_SPLITS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(8);
+            .unwrap_or(8)
+            .max(1);
         KPS_CHUNK * nk.div_ceil(KPS_CHUNK * target).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT))
     }
 
@@ -1642,8 +1689,8 @@ impl Engine {
             v_off: ar.v,
             r_off: ar.rel,
             sink_off: ar.sink,
-            kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
-            vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
+            kdyn_off: if l.kconvp.is_some() { ar.kdyn as i32 } else { -1 },
+            vdyn_off: if l.vconvp.is_some() { ar.vdyn as i32 } else { -1 },
             part_off: ar.part,
             kconv_w: l.k_conv,
             vconv_w: l.v_conv,
@@ -1804,7 +1851,7 @@ impl Engine {
         );
     }
 
-    fn ctrl_b(&self, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize) {
+    fn ctrl_b(&self, lw: &LoopW, jobs: &[(usize, u32, u32, u32, i32)], t: usize) {
         let b = self.ba.get();
         let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
             w_lo: off,
@@ -1971,8 +2018,8 @@ impl Engine {
                 jm.ncopy[j][0] = b.cat_m[j] as i32;
             }
             self.mix_t(C_MIXA, &[ja, jm], t);
-            let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3)
-                .map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32))
+            let jobs: Vec<(usize, u32, u32, u32, i32)> = (0..3)
+                .map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j]))
                 .collect();
             self.ctrl_b(lw, &jobs, t);
             xin = b.cin;
@@ -2042,8 +2089,8 @@ impl Engine {
             k_off: b.k,
             v_off: b.v,
             r_off: b.rel,
-            kdyn_off: if l.swa { -1 } else { b.kdyn as i32 },
-            vdyn_off: if l.swa { -1 } else { b.vdyn as i32 },
+            kdyn_off: if l.kconvp.is_some() { b.kdyn as i32 } else { -1 },
+            vdyn_off: if l.vconvp.is_some() { b.vdyn as i32 } else { -1 },
             qp_off: b.qp,
             rp_off: b.rp,
             qhalf: 0,
@@ -2117,7 +2164,7 @@ impl Engine {
             let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
             jf.ncopy[0][0] = b.cat_u[3] as i32;
             self.mix_t(C_MIXF, &[jf], t);
-            self.ctrl_b(lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t);
+            self.ctrl_b(lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm as i32)], t);
             b.finc
         } else {
             let jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);

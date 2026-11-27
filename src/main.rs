@@ -59,7 +59,7 @@ struct Opts {
     temp: f32,
     top_p: f32,
     top_k: usize,
-    seed: u64,
+    seed: Option<u64>,
     hide_thinking: bool,
     n_set: bool,
     loopcd: LoopCdConfig,
@@ -82,7 +82,7 @@ fn parse() -> (String, Opts) {
         temp: 1.0,
         top_p: 0.95,
         top_k: 64,
-        seed: 0,
+        seed: None,
         hide_thinking: false,
         n_set: false,
         loopcd: LoopCdConfig::default(),
@@ -102,7 +102,14 @@ fn parse() -> (String, Opts) {
                 o.n = v().parse().unwrap();
                 o.n_set = true;
             }
-            "-c" | "--ctx" => o.ctx = v().parse::<usize>().unwrap().div_ceil(64) * 64,
+            "-c" | "--ctx" => {
+                let raw: usize = v().parse().unwrap();
+                if raw == 0 {
+                    eprintln!("--ctx must be > 0");
+                    std::process::exit(2);
+                }
+                o.ctx = raw.div_ceil(64) * 64;
+            }
             "--raw" => o.raw = true,
             "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
             "--loopcd" => o.loopcd.omega = v().parse().unwrap(),
@@ -112,12 +119,21 @@ fn parse() -> (String, Opts) {
                     o.loopcd.omega = 0.5;
                 }
             }
-            "--effort" => o.effort = v(),
+            "--effort" => {
+                let raw = v();
+                if parse_effort(&raw).is_none() {
+                    eprintln!(
+                        "invalid --effort value '{raw}' (expected none|minimal|low|medium|high|xhigh|max or 0..0.99)"
+                    );
+                    std::process::exit(2);
+                }
+                o.effort = raw;
+            }
             "--system" => o.system = v(),
             "--temp" => o.temp = v().parse().unwrap(),
             "--top-p" => o.top_p = v().parse().unwrap(),
             "--top-k" => o.top_k = v().parse().unwrap(),
-            "--seed" => o.seed = v().parse().unwrap(),
+            "--seed" => o.seed = Some(v().parse().unwrap()),
             "--greedy" => o.temp = 0.0,
             "--hide-thinking" => o.hide_thinking = true,
             "--ref" => o.reference = v(),
@@ -133,16 +149,18 @@ fn parse() -> (String, Opts) {
             }
         }
     }
-    if o.seed == 0 {
-        o.seed = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64;
+    if o.seed.is_none() {
+        o.seed = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos() as u64,
+        );
     }
     (cmd, o)
 }
 
-fn effort_str(e: &str) -> String {
+fn parse_effort(e: &str) -> Option<f64> {
     let v = match e.trim() {
         "none" => 0.0,
         "minimal" => 0.1,
@@ -150,8 +168,19 @@ fn effort_str(e: &str) -> String {
         "medium" => 0.7,
         "high" => 0.9,
         "xhigh" | "max" => 0.99,
-        x => x.parse::<f64>().unwrap_or(0.9).clamp(0.0, 0.99),
+        x => {
+            let parsed = x.parse::<f64>().ok()?;
+            if !parsed.is_finite() || !(0.0..=0.99).contains(&parsed) {
+                return None;
+            }
+            parsed
+        }
     };
+    Some(v)
+}
+
+fn effort_str(e: &str) -> String {
+    let v = parse_effort(e).expect("validated effort");
     if v == 0.0 {
         "0".into()
     } else {
@@ -206,7 +235,7 @@ fn run(o: &Opts) {
     eng.loopcd.set(o.loopcd);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
-    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
+    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed.unwrap());
     let text = if o.raw {
         o.prompt.clone()
     } else {
@@ -246,7 +275,7 @@ fn chat(o: &Opts) {
     eng.loopcd.set(o.loopcd);
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
-    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed);
+    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed.unwrap());
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
     eprintln!(
@@ -272,12 +301,13 @@ fn chat(o: &Opts) {
             eprintln!("[context cleared]");
             continue;
         }
-        let text = if turn == 0 {
+        let text = if o.raw {
+            line.clone()
+        } else if turn == 0 {
             first_turn(o, &line)
         } else {
             format!("<|message_user|><|content_text|>{line}<|end_message|>")
         };
-        turn += 1;
         let before = sess.stats;
         let toks = tk.encode(&text, true);
         if sess.ctx_left() < toks.len() + 64 {
@@ -285,6 +315,7 @@ fn chat(o: &Opts) {
             continue;
         }
         let first = sess.prefill(&toks);
+        turn += 1;
         let mut r = Renderer::new(!o.hide_thinking, o.raw);
         let max = o.n.min(sess.ctx_left().saturating_sub(4));
         sess.generate(first, max, &mut sampler, |t| {
@@ -428,10 +459,12 @@ fn check(o: &Opts) {
             if a1 == a2 { "OK " } else { "XX " }
         );
     }
-    println!(
-        "argmax agreement {agree}/{} worst KL {worst:.6}",
-        toks.len() - first_ref.max(pf.saturating_sub(1))
-    );
+    let total = toks.len() - first_ref.max(pf.saturating_sub(1));
+    println!("argmax agreement {agree}/{total} worst KL {worst:.6}");
+    if agree < total || !worst.is_finite() {
+        eprintln!("FAIL: parity check failed ({agree}/{total} argmax agreement, worst KL {worst:.6})");
+        std::process::exit(1);
+    }
 }
 
 fn stats(name: &str, v: &[f32]) {
@@ -468,7 +501,7 @@ fn debug(o: &Opts) {
     stats("ffn_inp", &eng.arena(engine::Arena::vec(eng.last_mid.get()), engine::E));
     stats("fin", &eng.arena(ar.fin, engine::E));
     stats("rlog", &eng.arena(ar.rlog, 128));
-    stats("sel", &eng.arena(ar.sel, 16));
+    stats("sel", &eng.arena(eng.last_sel_off(), 16));
     stats("act", &eng.arena(ar.act, 8 * 1152));
     stats("l_out", &eng.arena(engine::Arena::vec(eng.last_out.get()), engine::E));
 }
@@ -479,7 +512,7 @@ fn prof(o: &Opts) {
     eng.reset();
     let toks: Vec<u32> = (0..o.ctx.min(4096)).map(|i| 1000 + (i as u32 * 7) % 5000).collect();
     eng.set_tokens(0, &toks);
-    let pos = o.n.min(o.ctx - 64);
+    let pos = o.n.min(o.ctx.saturating_sub(64));
     let ev0 = Event::new();
     let ev1 = Event::new();
     let time = |skip: u32, reps: usize| -> f64 {
@@ -521,6 +554,26 @@ fn main() {
         "check" => check(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),
-        _ => println!("{USAGE}"),
+        "help" | "-h" | "--help" => println!("{USAGE}"),
+        other => {
+            eprintln!("unknown command: {other}\n\n{USAGE}");
+            std::process::exit(2);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_effort_rejects_typos() {
+        assert_eq!(parse_effort("none"), Some(0.0));
+        assert_eq!(parse_effort("high"), Some(0.9));
+        assert_eq!(parse_effort("0.5"), Some(0.5));
+        assert_eq!(parse_effort("hihg"), None);
+        assert_eq!(parse_effort("-0.1"), None);
+        assert_eq!(parse_effort("1.5"), None);
+        assert_eq!(parse_effort("NaN"), None);
     }
 }

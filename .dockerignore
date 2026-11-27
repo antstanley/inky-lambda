@@ -1,0 +1,16 @@
+.git
+target
+reference
+*.gguf
+*.logits
+*.tokens
+*.swa
+*.full
+*.bin
+*.fatbin
+*.ptx
+*.pem
+.last-instance.json
+.instances.jsonl
+REVIEW_FINDINGS.md
+.DS_Store

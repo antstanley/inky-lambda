@@ -82,9 +82,9 @@ struct GSeg {
 struct GemmArgs { uint32_t nseg, T, pad0, pad1; GSeg seg[10]; };
 
 extern "C" __global__ void k_gemm(DevPtrs D, GemmArgs args) {
-    __shared__ __half sa[GM_BM * GM_BK];
-    __shared__ __half sb[GM_BN * GM_BK];
-    __shared__ float  sc[GM_BN * GM_BM];
+    __shared__ __align__(16) __half sa[GM_BM * GM_BK];
+    __shared__ __align__(16) __half sb[GM_BN * GM_BK];
+    __shared__ __align__(16) float  sc[GM_BN * GM_BM];
 
     const uint8_t* W  = (const uint8_t*)D.w;
     const uint8_t* PB = (const uint8_t*)D.pb;
@@ -174,9 +174,9 @@ struct MoeGemmArgs {
 };
 
 extern "C" __global__ void k_moe_gemm(DevPtrs D, MoeGemmArgs a) {
-    __shared__ __half sa[GM_BM * GM_BK];
-    __shared__ __half sb[GM_BN * GM_BK];
-    __shared__ float  sc[GM_BN * GM_BM];
+    __shared__ __align__(16) __half sa[GM_BM * GM_BK];
+    __shared__ __align__(16) __half sb[GM_BN * GM_BK];
+    __shared__ __align__(16) float  sc[GM_BN * GM_BM];
 
     const uint8_t* W = (const uint8_t*)D.w;
     float* A         = (float*)D.act;
@@ -279,8 +279,15 @@ extern "C" __global__ void k_topk_b(DevPtrs D, TopkBArgs a) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int e = lane * 4 + i;
-        pr[i] = sigm(lg[e]);
-        sel[i] = pr[i] + bias[e];
+        const float p = sigm(lg[e]);
+        const float s = p + bias[e];
+        if (isfinite(p) && isfinite(s)) {
+            pr[i] = p;
+            sel[i] = s;
+        } else {
+            pr[i] = 0.0f;
+            sel[i] = NEG_SENTINEL;
+        }
     }
     float wsum = 0.0f, myw = 0.0f;
     int myid = 0;
@@ -290,14 +297,15 @@ extern "C" __global__ void k_topk_b(DevPtrs D, TopkBArgs a) {
         #pragma unroll
         for (int i = 1; i < 4; ++i) if (sel[i] > bv) { bv = sel[i]; bi = i; }
         const float mv = warp_max(bv);
-        const int win = warp_min((bv == mv) ? (lane * 4 + bi) : (1 << 20));
+        const int raw_win = warp_min((bv == mv) ? (lane * 4 + bi) : (1 << 20));
+        const int win     = (raw_win >= 0 && raw_win < NEXP) ? raw_win : k;
         const int wslot = win & 3;
         float pw_src = pr[0];
         if (wslot == 1) pw_src = pr[1];
         else if (wslot == 2) pw_src = pr[2];
         else if (wslot == 3) pw_src = pr[3];
         const float pw = __shfl_sync(FULL_MASK, pw_src, win >> 2);
-        if (lane * 4 + bi == win) sel[bi] = -INFINITY;
+        if (lane * 4 + bi == win) sel[bi] = NEG_SENTINEL;
         if (lane == k) { myid = win; myw = pw; }
         wsum += pw;
     }
@@ -321,7 +329,7 @@ extern "C" __global__ void k_moe_route(DevPtrs D, RouteArgs a) {
 
     const uint32_t n = a.T * TOPK;
     for (uint32_t i = tid; i < n; i += blockDim.x) {
-        const uint32_t e = (uint32_t)A[a.sel_off + (i / TOPK) * 16 + (i % TOPK)];
+        const uint32_t e = min((uint32_t)A[a.sel_off + (i / TOPK) * 16 + (i % TOPK)], (uint32_t)(NEXP - 1));
         atomicAdd(&cnt[e], 1u);
     }
     __syncthreads();
@@ -343,7 +351,7 @@ extern "C" __global__ void k_moe_route(DevPtrs D, RouteArgs a) {
     uint32_t* tiles = (uint32_t*)(A + a.tiles_off);
     for (uint32_t i = tid; i < n; i += blockDim.x) {
         const uint32_t t = i / TOPK, k = i % TOPK;
-        const uint32_t e = (uint32_t)A[a.sel_off + t * 16 + k];
+        const uint32_t e = min((uint32_t)A[a.sel_off + t * 16 + k], (uint32_t)(NEXP - 1));
         const uint32_t slot = off[e] + atomicAdd(&fill[e], 1u);
         perm[slot] = t;
         inv[i] = slot;
@@ -624,7 +632,7 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
         for (uint32_t i = tid; i < AQT * 3 * 32; i += 128) {
             const uint32_t row = i / 32, j = i % 32, tt = row / 3;
             const uint32_t qp = a.p0 + t0 + tt, kp = kc + j;
-            float s = -INFINITY;
+            float s = NEG_SENTINEL;
             if (j < nk && tt < nq && kp <= qp && (a.window == 0 || qp - kp < a.window)) {
                 float acc = 0.0f;
                 const __half2* q2 = (const __half2*)qs[row];
@@ -657,7 +665,8 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
 
         for (uint32_t i = tid; i < AQT * 3 * 32; i += 128) {
             const uint32_t row = i / 32, j = i % 32;
-            ss[row][j] = (j < nk) ? __expf(ss[row][j] - m[row]) : 0.0f;
+            const float sv = ss[row][j];
+            ss[row][j] = (j < nk && sv > NEG_THRESH) ? __expf(sv - m[row]) : 0.0f;
         }
         __syncthreads();
 
@@ -688,7 +697,7 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
 // -----------------------------------------------------------------------------
 // k_ctrl_apply_b: batched loop-controller apply + RMSNorm. grid: (T, nC, 1), block: 256
 
-struct CtrlBJob { uint32_t u_off, m_off, g_off, f_off, out_off, norm_w; int32_t h_off; uint32_t nof32; };
+struct CtrlBJob { uint32_t u_off, m_off, g_off, f_off, out_off; int32_t norm_w; int32_t h_off; uint32_t nof32; };
 struct CtrlBArgs { uint32_t n, pad0, pad1, pad2; CtrlBJob job[4]; };
 
 extern "C" __global__ void k_ctrl_apply_b(DevPtrs D, CtrlBArgs a) {
@@ -714,13 +723,21 @@ extern "C" __global__ void k_ctrl_apply_b(DevPtrs D, CtrlBArgs a) {
         }
         ss += o[k] * o[k];
     }
-    ss = tg_sum(ss, sh, sg, lane, 8);
-    const float r = rsqrtf(ss / (float)E + 1e-6f);
-    const float* w = (const float*)(PB + J.norm_w);
-    #pragma unroll
-    for (int k = 0; k < 9; ++k) {
-        const uint32_t i = tid + k * 256;
-        A[J.out_off + off + i] = o[k] * r * w[i];
+    if (J.norm_w >= 0) {
+        ss = tg_sum(ss, sh, sg, lane, 8);
+        const float r = rsqrtf(ss / (float)E + 1e-6f);
+        const float* w = (const float*)(PB + J.norm_w);
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const uint32_t i = tid + k * 256;
+            A[J.out_off + off + i] = o[k] * r * w[i];
+        }
+    } else {
+        #pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const uint32_t i = tid + k * 256;
+            A[J.out_off + off + i] = o[k];
+        }
     }
 }
 

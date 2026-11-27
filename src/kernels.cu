@@ -9,20 +9,23 @@
 #include <cuda_fp16.h>
 #include <stdint.h>
 #include <math.h>
+#include <float.h>
 
-#define E        2304
-#define NH       24
-#define NKV      8
-#define HD       128
-#define NREL     16
-#define EXT      1024
-#define NEXP     128
-#define TOPK     8
-#define FF       1152
-#define QK_CLIP  22.627416610717773f
-#define REL_CLIP 8.0f
+static constexpr int   E        = 2304;
+static constexpr int   NH       = 24;
+static constexpr int   NKV      = 8;
+static constexpr int   HD       = 128;
+static constexpr int   NREL     = 16;
+static constexpr int   EXT      = 1024;
+static constexpr int   NEXP     = 128;
+static constexpr int   TOPK     = 8;
+static constexpr int   FF       = 1152;
+static constexpr float QK_CLIP  = 22.627416610717773f;
+static constexpr float REL_CLIP = 8.0f;
+static constexpr float NEG_SENTINEL = -3.4e38f;
+static constexpr float NEG_THRESH   = -1.0e30f;
 
-#define FULL_MASK 0xffffffffu
+static constexpr uint32_t FULL_MASK = 0xffffffffu;
 
 struct DevPtrs {
     uint64_t w;    // Buffer 0: quantized weights in VRAM
@@ -116,7 +119,7 @@ __device__ __forceinline__ float kv_scale(uint32_t c) {
 }
 
 __device__ __forceinline__ uint32_t kv_code(float mx) {
-    if (!(mx > 0.0f)) return 0u;
+    if (!isfinite(mx) || mx <= 0.0f) return 0u;
     const float t = mx / 126.0f;
     int ex = max(-17, min(14, (int)floorf(log2f(t))));
     int m = max(8, min(16, (int)ceilf(t * exp2f((float)(-ex)) * 8.0f)));
@@ -444,10 +447,10 @@ extern "C" __global__ void k_mix(DevPtrs D, MixArgs args) {
         for (uint32_t i = 0; i < 6; ++i) rr[i] = rsqrtf(red[i * 5] / (float)E + 1e-6f);
         #pragma unroll
         for (uint32_t q = 0; q < 4; ++q) {
-            float sc[6], mx = -INFINITY;
+            float sc[6], mx = NEG_SENTINEL;
             #pragma unroll
             for (uint32_t i = 0; i < 6; ++i) {
-                sc[i] = (i < nS) ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : -INFINITY;
+                sc[i] = (i < nS) ? rr[i] * red[i * 5 + 1 + q] * (1.0f / 48.0f) : NEG_SENTINEL;
                 mx = fmaxf(mx, sc[i]);
             }
             float den = 0.0f;
@@ -822,7 +825,7 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
 
     const float* relb = (const float*)(PB + a.relbias_w);
     const int kk = lane / 4, pp = lane % 4;
-    float m[3] = {-INFINITY, -INFINITY, -INFINITY};
+    float m[3] = {NEG_SENTINEL, NEG_SENTINEL, NEG_SENTINEL};
     float l[3] = {0.0f, 0.0f, 0.0f};
     float4 o[3] = { make_float4(0,0,0,0), make_float4(0,0,0,0), make_float4(0,0,0,0) };
     float4 rl[3];
@@ -885,10 +888,10 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
             float t = acc[h];
             t += __shfl_xor_sync(FULL_MASK, t, 1);
             t += __shfl_xor_sync(FULL_MASK, t, 2);
-            t = valid ? (t - sink[h]) : -INFINITY;
+            t = valid ? (t - sink[h]) : NEG_SENTINEL;
             const float mx = fmaxf(m[h], warp_max(t));
-            sc_[h] = __expf(m[h] - mx);
-            pr[h]  = __expf(t - mx);
+            sc_[h] = (m[h] > NEG_THRESH) ? __expf(m[h] - mx) : 0.0f;
+            pr[h]  = valid ? __expf(t - mx) : 0.0f;
             l[h]   = l[h] * sc_[h] + warp_sum(pr[h]) * 0.25f;
             m[h]   = mx;
             o[h].x *= sc_[h]; o[h].y *= sc_[h]; o[h].z *= sc_[h]; o[h].w *= sc_[h];
@@ -940,13 +943,13 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
 
     #pragma unroll
     for (int h = 0; h < 3; ++h) {
-        float M = -INFINITY;
+        float M = NEG_SENTINEL;
         #pragma unroll
         for (int s2 = 0; s2 < 4; ++s2) M = fmaxf(M, ms_[s2][h]);
         float L = 0.0f, O = 0.0f;
         #pragma unroll
         for (int s2 = 0; s2 < 4; ++s2) {
-            const float w = (ms_[s2][h] == -INFINITY) ? 0.0f : __expf(ms_[s2][h] - M);
+            const float w = (ms_[s2][h] <= NEG_THRESH) ? 0.0f : __expf(ms_[s2][h] - M);
             L += w * ls_[s2][h];
             O += w * ((const float*)os_[s2][h])[tid];
         }
@@ -1007,8 +1010,15 @@ extern "C" __global__ void k_topk(DevPtrs D, MoeArgs a) {
     #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int e = lane * 4 + i;
-        pr[i] = sigm(lg[e]);
-        sel[i] = pr[i] + bias[e];
+        const float p = sigm(lg[e]);
+        const float s = p + bias[e];
+        if (isfinite(p) && isfinite(s)) {
+            pr[i] = p;
+            sel[i] = s;
+        } else {
+            pr[i] = 0.0f;
+            sel[i] = NEG_SENTINEL;
+        }
     }
     float wsum = 0.0f, myw = 0.0f;
     int myid = 0;
@@ -1021,7 +1031,8 @@ extern "C" __global__ void k_topk(DevPtrs D, MoeArgs a) {
             if (sel[i] > bv) { bv = sel[i]; bi = i; }
         }
         const float mv = warp_max(bv);
-        const int win  = warp_min((bv == mv) ? (lane * 4 + bi) : (1 << 20));
+        const int raw_win = warp_min((bv == mv) ? (lane * 4 + bi) : (1 << 20));
+        const int win     = (raw_win >= 0 && raw_win < NEXP) ? raw_win : k;
         const int wlane = win >> 2;
         const int wslot = win & 3;
         float pw_src = pr[0];
@@ -1029,7 +1040,7 @@ extern "C" __global__ void k_topk(DevPtrs D, MoeArgs a) {
         else if (wslot == 2) pw_src = pr[2];
         else if (wslot == 3) pw_src = pr[3];
         const float pw = __shfl_sync(FULL_MASK, pw_src, wlane);
-        if (lane * 4 + bi == win) sel[bi] = -INFINITY;
+        if (lane * 4 + bi == win) sel[bi] = NEG_SENTINEL;
         if (lane == k) { myid = win; myw = pw; }
         wsum += pw;
     }
@@ -1162,11 +1173,11 @@ extern "C" __global__ void k_argmax1(DevPtrs D, ArgmaxArgs a) {
     const int sg   = tid >> 5;
     const int lane = tid & 31;
 
-    float best = -INFINITY;
-    int idx = 0;
+    float best = NEG_SENTINEL;
+    int idx = 0x7fffffff;
     for (uint32_t i = blockIdx.x * 1024 + tid; i < a.n; i += gridDim.x * 1024) {
         const float v = A[a.logits_off + i];
-        if (v > best) { best = v; idx = (int)i; }
+        if (isfinite(v) && (v > best || (v == best && (int)i < idx))) { best = v; idx = (int)i; }
     }
     const float m = warp_max(best);
     int c = (best == m) ? idx : 0x7fffffff;
@@ -1191,7 +1202,7 @@ extern "C" __global__ void k_argmax2(DevPtrs D, ArgmaxArgs a) {
     int* toks = (int*)D.toks;
     const int lane = threadIdx.x & 31;
 
-    float best = -INFINITY;
+    float best = NEG_SENTINEL;
     int idx = 0x7fffffff;
     for (uint32_t i = lane; i < a.nparts; i += 32) {
         const float v = A[a.part_off + 2 * i];
@@ -1201,7 +1212,7 @@ extern "C" __global__ void k_argmax2(DevPtrs D, ArgmaxArgs a) {
     const float m = warp_max(best);
     int c = (best == m) ? idx : 0x7fffffff;
     c = warp_min(c);
-    if (lane == 0) toks[a.out_index] = c;
+    if (lane == 0) toks[a.out_index] = (c == 0x7fffffff) ? 0 : c;
 }
 
 // -----------------------------------------------------------------------------

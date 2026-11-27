@@ -12,16 +12,26 @@ int main(int argc, char ** argv) {
     llama_backend_init();
     auto mp = llama_model_default_params(); mp.n_gpu_layers = 99;
     llama_model * model = llama_model_load_from_file(argv[1], mp);
+    if (!model) { fprintf(stderr, "error: failed to load model %s\n", argv[1]); llama_backend_free(); return 1; }
     const llama_vocab * vocab = llama_model_get_vocab(model);
     int n = -llama_tokenize(vocab, prompt.c_str(), prompt.size(), NULL, 0, true, true);
+    if (n <= 0) { fprintf(stderr, "error: failed to tokenize prompt\n"); llama_model_free(model); llama_backend_free(); return 1; }
     std::vector<llama_token> toks(n);
     llama_tokenize(vocab, prompt.c_str(), prompt.size(), toks.data(), n, true, true);
     auto cp = llama_context_default_params(); cp.n_ctx = 4096; cp.n_batch = 512; cp.n_ubatch = 512;
     if (getenv("REF_NO_FA")) cp.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
     llama_context * ctx = llama_init_from_model(model, cp);
+    if (!ctx) { fprintf(stderr, "error: failed to initialize llama context\n"); llama_model_free(model); llama_backend_free(); return 1; }
     const int nv = llama_vocab_n_tokens(vocab);
     FILE * fl = fopen((out + ".logits").c_str(), "wb");
     FILE * ft = fopen((out + ".tokens").c_str(), "w");
+    if (!fl || !ft) {
+        fprintf(stderr, "error: failed to open output files for prefix %s\n", out.c_str());
+        if (fl) fclose(fl);
+        if (ft) fclose(ft);
+        llama_free(ctx); llama_model_free(model); llama_backend_free();
+        return 1;
+    }
     llama_batch_ext * batch = llama_batch_ext_init(ctx);
     int pos = 0;
     auto run = [&](const llama_token * t, int cnt) {

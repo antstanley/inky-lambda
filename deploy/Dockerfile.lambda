@@ -1,7 +1,14 @@
 # Multi-stage CUDA container skeleton for AWS Lambda Managed Instances (GPU).
-# Produces a slim runtime image containing only the static-ish Rust binary
-# (with embedded multi-arch sm_75/sm_86/sm_89 fatbins) and minimal runtime libs;
-# AWS LMI-GPU injects the host NVIDIA driver (libcuda.so.1) at runtime.
+# Produces a slim runtime image containing only the Rust binary (with embedded
+# multi-arch sm_75/sm_86/sm_89 + compute_89 PTX fatbins) and minimal OS certs.
+#
+# The binary dynamically links ONLY `libcuda.so.1` (provided at runtime by the
+# host NVIDIA driver), so we use plain ubuntu:22.04 instead of nvidia/cuda:*-base
+# to avoid an overly strict NVIDIA_REQUIRE_CUDA=cuda>=12.6 host-driver pin and
+# keep the runtime image minimal (~85 MB).
+#
+# Note: Phase 1/2 smoke-test entrypoint runs `inky-lambda info`. Phase 4 adds
+# the AWS Lambda Runtime API (`lambda_runtime`) event loop for LMI-GPU serving.
 
 FROM nvidia/cuda:12.6.2-devel-ubuntu22.04 AS builder
 
@@ -13,14 +20,18 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --de
 ENV PATH="/root/.cargo/bin:/usr/local/cuda/bin:${PATH}"
 
 WORKDIR /src
-COPY Cargo.toml build.rs LICENSE ./
+COPY Cargo.toml Cargo.lock build.rs LICENSE ./
 COPY src ./src
 
-# Build multi-arch fatbin (sm_75, sm_86, sm_89 + compute_89 PTX)
-RUN cargo build --release
+# Build multi-arch fatbin (sm_75, sm_86, sm_89 + compute_89 PTX) with locked deps
+ENV INKY_FORCE_CUDA=1
+RUN cargo build --release --locked
 
-# Minimal runtime stage (will be paired with lambda_runtime entrypoint in Phase 4)
-FROM nvidia/cuda:12.6.2-base-ubuntu22.04 AS runtime
+# Minimal runtime stage (matches builder glibc 2.35 without NVIDIA_REQUIRE_CUDA pin)
+FROM ubuntu:22.04 AS runtime
+
+ENV NVIDIA_VISIBLE_DEVICES=all \
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \

@@ -2,7 +2,8 @@
 
 use crate::gguf::{Gguf, Value};
 use crate::unicode_tables::*;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 pub struct Tokenizer {
     id_to_tok: Vec<String>,
@@ -154,24 +155,70 @@ impl Tokenizer {
         spans
     }
 
+    fn bpe_merge(merges: &HashMap<(u32, u32), (u32, u32)>, mut sym: Vec<u32>, out: &mut Vec<u32>) {
+        let n = sym.len();
+        if n < 2 {
+            out.extend_from_slice(&sym);
+            return;
+        }
+        const NONE: usize = usize::MAX;
+        let mut prev: Vec<usize> = (0..n).map(|i| if i == 0 { NONE } else { i - 1 }).collect();
+        let mut next: Vec<usize> = (0..n).map(|i| if i + 1 < n { i + 1 } else { NONE }).collect();
+        let mut alive = vec![true; n];
+        // Min-heap keyed by (merge_rank, left_index): preserves exact leftmost tie-breaking
+        // of the naive scan in O(L log L) time.
+        let mut heap: BinaryHeap<Reverse<(u32, usize)>> = BinaryHeap::new();
+        for i in 0..n - 1 {
+            if let Some(&(rank, _)) = merges.get(&(sym[i], sym[i + 1])) {
+                heap.push(Reverse((rank, i)));
+            }
+        }
+        while let Some(Reverse((rank, i))) = heap.pop() {
+            if !alive[i] {
+                continue;
+            }
+            let j = next[i];
+            if j == NONE || !alive[j] {
+                continue;
+            }
+            let Some(&(cur_rank, merged)) = merges.get(&(sym[i], sym[j])) else {
+                continue;
+            };
+            if cur_rank != rank {
+                continue;
+            }
+            sym[i] = merged;
+            alive[j] = false;
+            let nj = next[j];
+            next[i] = nj;
+            if nj != NONE {
+                prev[nj] = i;
+            }
+            let pi = prev[i];
+            if pi != NONE {
+                if let Some(&(r, _)) = merges.get(&(sym[pi], sym[i])) {
+                    heap.push(Reverse((r, pi)));
+                }
+            }
+            if nj != NONE {
+                if let Some(&(r, _)) = merges.get(&(sym[i], sym[nj])) {
+                    heap.push(Reverse((r, i)));
+                }
+            }
+        }
+        let mut cur = 0usize;
+        while cur != NONE {
+            out.push(sym[cur]);
+            cur = next[cur];
+        }
+    }
+
     fn bpe(&self, piece: &str, out: &mut Vec<u32>) {
         // fast path: whole piece is a token
         let mapped: String = piece.bytes().map(|b| self.id_to_tok[self.byte_to_id[b as usize] as usize].as_str()).collect();
         if let Some(&id) = self.tok_to_id.get(&mapped) { out.push(id); return; }
-        let mut sym: Vec<u32> = piece.bytes().map(|b| self.byte_to_id[b as usize]).collect();
-        loop {
-            let mut best: Option<(u32, usize, u32)> = None;
-            for j in 0..sym.len().saturating_sub(1) {
-                if let Some(&(rank, merged)) = self.merges.get(&(sym[j], sym[j + 1])) {
-                    if best.map_or(true, |b| rank < b.0) { best = Some((rank, j, merged)); }
-                }
-            }
-            match best {
-                Some((_, j, m)) => { sym[j] = m; sym.remove(j + 1); }
-                None => break,
-            }
-        }
-        out.extend_from_slice(&sym);
+        let sym: Vec<u32> = piece.bytes().map(|b| self.byte_to_id[b as usize]).collect();
+        Self::bpe_merge(&self.merges, sym, out);
     }
 
     fn encode_plain(&self, text: &str, out: &mut Vec<u32>) {
@@ -203,5 +250,78 @@ impl Tokenizer {
         }
         self.encode_plain(&text[plain_start..], &mut out);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bpe_naive(merges: &HashMap<(u32, u32), (u32, u32)>, mut sym: Vec<u32>) -> Vec<u32> {
+        loop {
+            let mut best: Option<(u32, usize, u32)> = None;
+            for j in 0..sym.len().saturating_sub(1) {
+                if let Some(&(rank, merged)) = merges.get(&(sym[j], sym[j + 1])) {
+                    if best.map_or(true, |b| rank < b.0) {
+                        best = Some((rank, j, merged));
+                    }
+                }
+            }
+            match best {
+                Some((_, j, m)) => {
+                    sym[j] = m;
+                    sym.remove(j + 1);
+                }
+                None => break,
+            }
+        }
+        sym
+    }
+
+    #[test]
+    fn test_bpe_heap_matches_naive_exact_tie_breaking() {
+        let mut merges = HashMap::new();
+        // a=1, b=2, c=3; aa=10 (rank 0), ab=11 (rank 1), ba=12 (rank 2), aab=13 (rank 3),
+        // aaaa=14 (rank 4), abab=15 (rank 5), bc=16 (rank 1)
+        merges.insert((1, 1), (0, 10));
+        merges.insert((1, 2), (1, 11));
+        merges.insert((2, 3), (1, 16));
+        merges.insert((2, 1), (2, 12));
+        merges.insert((10, 2), (3, 13));
+        merges.insert((10, 10), (4, 14));
+        merges.insert((11, 11), (5, 15));
+        merges.insert((12, 11), (6, 17));
+
+        let cases: &[&[u32]] = &[
+            &[],
+            &[1],
+            &[1, 1, 1],
+            &[1, 1, 1, 1, 1],
+            &[1, 2, 1, 2, 1, 2],
+            &[1, 2, 3, 1, 1, 2, 1, 2, 3, 1, 1, 1, 2, 2, 1],
+            &[2, 1, 2, 1, 1, 1, 2, 3, 2, 1, 1, 2],
+        ];
+        for &c in cases {
+            let expected = bpe_naive(&merges, c.to_vec());
+            let mut got = Vec::new();
+            Tokenizer::bpe_merge(&merges, c.to_vec(), &mut got);
+            assert_eq!(got, expected, "mismatch on input {c:?}");
+        }
+    }
+
+    #[test]
+    fn test_bpe_large_run_linearithmic() {
+        // 100 KB run of repeated token ids (F18 quadratic worst case)
+        let mut merges = HashMap::new();
+        merges.insert((1, 1), (0, 2));
+        merges.insert((2, 2), (1, 3));
+        merges.insert((3, 3), (2, 4));
+        let input = vec![1u32; 100_000];
+        let t0 = std::time::Instant::now();
+        let mut out = Vec::new();
+        Tokenizer::bpe_merge(&merges, input, &mut out);
+        assert_eq!(out.len(), 100_000 / 8);
+        assert!(out.iter().all(|&x| x == 4));
+        assert!(t0.elapsed().as_secs() < 2, "BPE took {:?}", t0.elapsed());
     }
 }

@@ -7,7 +7,7 @@ A hand-fused **Rust + CUDA** inference engine for Thinking Machines' **Inkling 2
 AWS Lambda Managed Instances with GPU (`g4dn`, `g5`, `g6`, `g6e`) impose strict per-environment boundaries: **1 GPU**, **32 GB system RAM**, **32 GB OCI container image**, **32 GB `/tmp` NVMe**, and **no EFS / S3 Files mount** — while supporting **up to 48 concurrent requests per execution environment** and **Scale-to-Zero**.
 
 Replacing a 10–15 GB Python + PyTorch + vLLM container with a zero-dependency Rust binary + compiled CUDA fatbin gives:
-* **Sub-500 MB container runtime** (binary + embedded multi-arch fatbin is a few MB; only `libcuda.so.1` needed at runtime).
+* **Slim container runtime** (`ubuntu:22.04` base + few-MB Rust binary with embedded multi-arch fatbin; only host-injected `libcuda.so.1` needed at runtime).
 * **Near-zero host RAM overhead**, preserving host memory and VRAM for long-context KV caches and multi-lane serving.
 * **Single fatbin covering every AWS G-series spot GPU** (`sm_75` T4, `sm_86` A10G, `sm_89` L4/L40S + `compute_89` PTX forward-compat).
 * **Native LoopCD (`--loopcd`)** support right inside the looped `inkling2_loop` decoder (contrasting full 3-pass logits against read-only early-exit pass-1 coda logits).
@@ -23,20 +23,24 @@ Replacing a 10–15 GB Python + PyTorch + vLLM container with a zero-dependency 
 
 ## Quickstart on an AWS Spot GPU EC2 Instance
 
-### 1. Launch a Spot GPU Box (with Automatic Fallback)
+### 1. Launch a Spot GPU Box in a Dedicated VPC (with Automatic Multi-AZ & GPU Fallback)
 
 ```bash
-# Automatically falls back across g6e.xlarge -> g5.xlarge -> g6.xlarge -> g5.2xlarge -> g6.2xlarge -> g4dn.xlarge
-./deploy/ec2/launch.sh --region eu-west-1 --key-name my-key --key-file /path/to/my-key.pem
+# Automatically creates/reuses a dedicated VPC (never the default VPC!) with public multi-AZ subnets,
+# an S3 VPC Gateway Endpoint, and an SSH security group locked to your current public IP (/32).
+# Falls back across g6e.xlarge -> g5.xlarge -> g6.xlarge -> g5.2xlarge -> g6.2xlarge:
+./deploy/ec2/launch.sh --region eu-north-1 --profile inky-playground --key-name my-key --key-file /path/to/my-key.pem
 
-# Or reuse an existing EC2 launch template / force a specific GPU:
-./deploy/ec2/launch.sh --region eu-west-1 --template devbox --type g5.xlarge
+# Or force a specific GPU / allow 16 GB g4dn.xlarge fallback for smaller GGUF quants + --kv8:
+./deploy/ec2/launch.sh --region us-east-2 --type g6e.xlarge --key-name my-key --key-file /path/to/my-key.pem
+./deploy/ec2/launch.sh --region eu-north-1 --key-name my-key --allow-16gb
 
-# Tear down cleanly when done (reads gitignored .last-instance.json):
-./deploy/ec2/terminate.sh
+# Tear down cleanly when done (reads gitignored .last-instance.json; add --destroy-vpc to remove the VPC too):
+./deploy/ec2/terminate.sh --wait
+./deploy/ec2/terminate.sh --destroy-vpc
 ```
 
-`deploy/ec2/user-data.sh` formats & mounts the local NVMe instance store at `/mnt/nvme` (`~/work`), installs Rust, and clones this repo automatically.
+`deploy/ec2/vpc.sh` manages the dedicated VPC (`ensure` / `status` / `destroy`). `deploy/ec2/user-data.sh` safely attaches local NVMe instance storage (reusing `/opt/dlami/nvme` or filtering strictly on `"Amazon EC2 NVMe Instance Storage"` with a `nofail` fstab entry), installs Rust + `huggingface_hub`, and clones this repo automatically.
 
 ### 2. Build & Benchmark on the Instance
 

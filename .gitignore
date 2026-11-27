@@ -11,3 +11,4 @@
 *.swp
 *.pem
 .last-instance.json
+.instances.jsonl

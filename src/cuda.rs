@@ -79,14 +79,12 @@ mod imp {
         fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult;
         fn cuMemAllocHost_v2(pp: *mut *mut c_void, bytesize: usize) -> CUresult;
         fn cuMemFreeHost(p: *mut c_void) -> CUresult;
-        fn cuMemcpyHtoD_v2(dst: CUdeviceptr, src: *const c_void, bytecount: usize) -> CUresult;
         fn cuMemcpyHtoDAsync_v2(
             dst: CUdeviceptr,
             src: *const c_void,
             bytecount: usize,
             stream: CUstream,
         ) -> CUresult;
-        fn cuMemcpyDtoH_v2(dst: *mut c_void, src: CUdeviceptr, bytecount: usize) -> CUresult;
         fn cuMemcpyDtoHAsync_v2(
             dst: *mut c_void,
             src: CUdeviceptr,
@@ -278,7 +276,7 @@ mod imp {
                 assert!(count > ordinal, "no CUDA device #{ordinal} (found {count})");
                 let mut dev = 0;
                 check(cuDeviceGet(&mut dev, ordinal), "cuDeviceGet");
-                let mut name_buf = [0i8; 256];
+                let mut name_buf = [0 as c_char; 256];
                 check(
                     cuDeviceGetName(name_buf.as_mut_ptr(), 256, dev),
                     "cuDeviceGetName",
@@ -338,8 +336,16 @@ mod imp {
                 let mut ctx: CUcontext = ptr::null_mut();
                 check(cuCtxCreate_v2(&mut ctx, 0, dev), "cuCtxCreate");
                 let mut module: CUmodule = ptr::null_mut();
+                // Copy fatbin into an 8-byte aligned buffer so cuModuleLoadData never
+                // sees an unaligned pointer from include_bytes!().
+                let mut aligned = vec![0u64; fatbin.len().div_ceil(8)];
+                std::ptr::copy_nonoverlapping(
+                    fatbin.as_ptr(),
+                    aligned.as_mut_ptr() as *mut u8,
+                    fatbin.len(),
+                );
                 check(
-                    cuModuleLoadData(&mut module, fatbin.as_ptr() as *const c_void),
+                    cuModuleLoadData(&mut module, aligned.as_ptr() as *const c_void),
                     "cuModuleLoadData",
                 );
                 let mut stream: CUstream = ptr::null_mut();
@@ -402,12 +408,7 @@ mod imp {
         pub fn buffer_with(&self, data: &[u8]) -> Buf {
             let b = self.buffer(data.len());
             if !data.is_empty() {
-                unsafe {
-                    check(
-                        cuMemcpyHtoD_v2(b.ptr, data.as_ptr() as *const c_void, data.len()),
-                        "cuMemcpyHtoD",
-                    );
-                }
+                self.upload_at(&b, 0, data);
             }
             b
         }
@@ -449,39 +450,67 @@ mod imp {
             }
         }
 
+        /// Stream-ordered host-to-device copy (syncs `self.stream` so `src` may be freed on return
+        /// and subsequent kernels on `self.stream` observe the write without touching legacy stream 0).
         pub fn upload_at(&self, dst: &Buf, dst_off: usize, src: &[u8]) {
+            assert!(
+                dst_off.checked_add(src.len()).is_some_and(|end| end <= dst.len),
+                "upload_at out of bounds: dst_off={dst_off} len={} dst.len={}",
+                src.len(),
+                dst.len
+            );
             if src.is_empty() {
                 return;
             }
             unsafe {
                 check(
-                    cuMemcpyHtoD_v2(
+                    cuMemcpyHtoDAsync_v2(
                         dst.ptr + dst_off as u64,
                         src.as_ptr() as *const c_void,
                         src.len(),
+                        self.stream,
                     ),
-                    "cuMemcpyHtoD(at)",
+                    "cuMemcpyHtoDAsync(at)",
                 );
             }
+            self.sync();
         }
 
+        /// Stream-ordered device-to-host copy (waits for prior kernels on `self.stream`).
         pub fn download_at(&self, src: &Buf, src_off: usize, dst: &mut [u8]) {
+            assert!(
+                src_off.checked_add(dst.len()).is_some_and(|end| end <= src.len),
+                "download_at out of bounds: src_off={src_off} len={} src.len={}",
+                dst.len(),
+                src.len
+            );
             if dst.is_empty() {
                 return;
             }
             unsafe {
                 check(
-                    cuMemcpyDtoH_v2(
+                    cuMemcpyDtoHAsync_v2(
                         dst.as_mut_ptr() as *mut c_void,
                         src.ptr + src_off as u64,
                         dst.len(),
+                        self.stream,
                     ),
-                    "cuMemcpyDtoH(at)",
+                    "cuMemcpyDtoHAsync(at)",
                 );
             }
+            self.sync();
         }
 
         pub fn download_at_async(&self, src: &Buf, src_off: usize, dst: &mut PinnedBuf, len: usize) {
+            assert!(
+                len <= dst.len && src_off.checked_add(len).is_some_and(|end| end <= src.len),
+                "download_at_async out of bounds: src_off={src_off} len={len} src.len={} dst.len={}",
+                src.len,
+                dst.len
+            );
+            if len == 0 {
+                return;
+            }
             unsafe {
                 check(
                     cuMemcpyDtoHAsync_v2(
@@ -496,6 +525,13 @@ mod imp {
         }
 
         pub fn copy_d2d_async(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, len: usize) {
+            assert!(
+                src_off.checked_add(len).is_some_and(|end| end <= src.len)
+                    && dst_off.checked_add(len).is_some_and(|end| end <= dst.len),
+                "copy_d2d_async out of bounds: src_off={src_off} dst_off={dst_off} len={len} src.len={} dst.len={}",
+                src.len,
+                dst.len
+            );
             if len == 0 {
                 return;
             }
@@ -559,6 +595,9 @@ mod imp {
             unsafe { check(cuStreamSynchronize(self.stream), "cuStreamSynchronize") };
         }
 
+        /// Capture a sequence of kernel launches into an executable CUDA Graph.
+        /// Note: captured graphs bake device buffer pointers; callers must invalidate
+        /// and re-capture whenever KV or activation buffers are reallocated.
         pub fn capture_graph(&self, record: impl FnOnce()) -> CudaGraph {
             unsafe {
                 check(
@@ -676,10 +715,39 @@ mod imp {
         pub fn pinned(&self, len: usize) -> PinnedBuf {
             PinnedBuf { data: vec![0; len] }
         }
-        pub fn upload_at(&self, _dst: &Buf, _dst_off: usize, _src: &[u8]) {}
-        pub fn download_at(&self, _src: &Buf, _src_off: usize, _dst: &mut [u8]) {}
-        pub fn download_at_async(&self, _src: &Buf, _src_off: usize, _dst: &mut PinnedBuf, _len: usize) {}
-        pub fn copy_d2d_async(&self, _src: &Buf, _src_off: usize, _dst: &Buf, _dst_off: usize, _len: usize) {}
+        pub fn upload_at(&self, dst: &Buf, dst_off: usize, src: &[u8]) {
+            assert!(
+                dst_off.checked_add(src.len()).is_some_and(|end| end <= dst.len),
+                "upload_at out of bounds: dst_off={dst_off} len={} dst.len={}",
+                src.len(),
+                dst.len
+            );
+        }
+        pub fn download_at(&self, src: &Buf, src_off: usize, dst: &mut [u8]) {
+            assert!(
+                src_off.checked_add(dst.len()).is_some_and(|end| end <= src.len),
+                "download_at out of bounds: src_off={src_off} len={} src.len={}",
+                dst.len(),
+                src.len
+            );
+        }
+        pub fn download_at_async(&self, src: &Buf, src_off: usize, dst: &mut PinnedBuf, len: usize) {
+            assert!(
+                len <= dst.data.len() && src_off.checked_add(len).is_some_and(|end| end <= src.len),
+                "download_at_async out of bounds: src_off={src_off} len={len} src.len={} dst.len={}",
+                src.len,
+                dst.data.len()
+            );
+        }
+        pub fn copy_d2d_async(&self, src: &Buf, src_off: usize, dst: &Buf, dst_off: usize, len: usize) {
+            assert!(
+                src_off.checked_add(len).is_some_and(|end| end <= src.len)
+                    && dst_off.checked_add(len).is_some_and(|end| end <= dst.len),
+                "copy_d2d_async out of bounds: src_off={src_off} dst_off={dst_off} len={len} src.len={} dst.len={}",
+                src.len,
+                dst.len
+            );
+        }
         pub fn zero_async(&self, _dst: &Buf) {}
         pub fn launch<T>(&self, _name: &str, _ptrs: &DevPtrs, _args: &T, _grid: (usize, usize, usize), _block: usize) {}
         pub fn sync(&self) {}

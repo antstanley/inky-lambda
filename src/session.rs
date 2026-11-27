@@ -81,6 +81,10 @@ impl<'a> Session<'a> {
         let eos = self.tk.eos;
         eng.release_batch();
 
+        if max == 0 {
+            return 0;
+        }
+
         let lcd = eng.loopcd.get();
         let mut blend_buf = Vec::new();
         let is_greedy = sampler.greedy();
@@ -192,24 +196,77 @@ impl Renderer {
 
     fn emit(&mut self, bytes: &[u8], out: &mut impl std::io::Write) {
         self.buf.extend_from_slice(bytes);
-        let valid = match std::str::from_utf8(&self.buf) {
-            Ok(_) => self.buf.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        if valid > 0 {
-            let _ = out.write_all(&self.buf[..valid]);
-            let _ = out.flush();
-            self.buf.drain(..valid);
+        let mut wrote = false;
+        loop {
+            match std::str::from_utf8(&self.buf) {
+                Ok(_) => {
+                    if !self.buf.is_empty() {
+                        let _ = out.write_all(&self.buf);
+                        self.buf.clear();
+                        wrote = true;
+                    }
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let _ = out.write_all(&self.buf[..valid]);
+                        self.buf.drain(..valid);
+                        wrote = true;
+                    }
+                    match e.error_len() {
+                        Some(invalid_len) => {
+                            let _ = out.write_all("\u{FFFD}".as_bytes());
+                            self.buf.drain(..invalid_len);
+                            wrote = true;
+                        }
+                        None => break, // incomplete trailing UTF-8 sequence; wait for more bytes
+                    }
+                }
+            }
         }
-        if self.buf.len() > 8 {
-            self.buf.clear();
+        if wrote {
+            let _ = out.flush();
         }
     }
 
     pub fn end(&mut self, out: &mut impl std::io::Write) {
+        if !self.buf.is_empty() {
+            let _ = out.write_all("\u{FFFD}".as_bytes());
+            self.buf.clear();
+        }
         if self.thinking && self.show_thinking {
             let _ = write!(out, "\x1b[0m");
         }
         let _ = out.flush();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_renderer_preserves_valid_text_after_invalid_utf8_byte() {
+        // Reproduces F10: lone invalid byte 0x80 followed by valid ASCII must not drop the ASCII.
+        let mut r = Renderer::new(true, true);
+        let mut out = Vec::new();
+        r.emit(&[0x80], &mut out);
+        r.emit(b" hello", &mut out);
+        r.emit(b" world", &mut out);
+        r.end(&mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "\u{FFFD} hello world");
+    }
+
+    #[test]
+    fn test_renderer_handles_split_multibyte_utf8() {
+        let mut r = Renderer::new(true, true);
+        let mut out = Vec::new();
+        let crab = "🦀".as_bytes();
+        r.emit(&crab[..2], &mut out);
+        assert!(out.is_empty());
+        r.emit(&crab[2..], &mut out);
+        r.end(&mut out);
+        assert_eq!(String::from_utf8(out).unwrap(), "🦀");
     }
 }

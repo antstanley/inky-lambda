@@ -2,6 +2,12 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+const PROBED_NVCC_PATHS: &[&str] = &[
+    "/usr/local/cuda/bin/nvcc",
+    "/usr/local/cuda-12/bin/nvcc",
+    "/usr/local/cuda-13/bin/nvcc",
+];
+
 fn find_nvcc() -> Option<PathBuf> {
     if let Ok(p) = env::var("NVCC") {
         let pb = PathBuf::from(p);
@@ -12,11 +18,7 @@ fn find_nvcc() -> Option<PathBuf> {
     if Command::new("nvcc").arg("--version").output().is_ok() {
         return Some(PathBuf::from("nvcc"));
     }
-    for candidate in [
-        "/usr/local/cuda/bin/nvcc",
-        "/usr/local/cuda-12/bin/nvcc",
-        "/usr/local/cuda-13/bin/nvcc",
-    ] {
+    for candidate in PROBED_NVCC_PATHS {
         let p = Path::new(candidate);
         if p.exists() {
             return Some(p.to_path_buf());
@@ -47,20 +49,19 @@ fn compile_fatbin(nvcc: &Path, src: &Path, out: &Path, kv8: bool) {
     // Override with INKY_CUDA_ARCH=sm_89 for faster single-arch dev builds.
     if let Ok(arch) = env::var("INKY_CUDA_ARCH") {
         let arch = arch.trim();
-        let compute = arch.replace("sm_", "compute_");
-        cmd.arg("-gencode")
-            .arg(format!("arch={compute},code={arch}"));
-        cmd.arg("-gencode")
-            .arg(format!("arch={compute},code={compute}"));
-    } else {
-        for (c, s) in [
-            ("compute_75", "sm_75"),
-            ("compute_86", "sm_86"),
-            ("compute_89", "sm_89"),
-            ("compute_89", "compute_89"),
-        ] {
-            cmd.arg("-gencode").arg(format!("arch={c},code={s}"));
+        if let Some(rest) = arch.strip_prefix("sm_") {
+            let compute = format!("compute_{rest}");
+            cmd.arg("-gencode")
+                .arg(format!("arch={compute},code=[{arch},{compute}]"));
+        } else {
+            cmd.arg("-gencode")
+                .arg(format!("arch={arch},code={arch}"));
         }
+    } else {
+        cmd.arg("-gencode").arg("arch=compute_75,code=sm_75");
+        cmd.arg("-gencode").arg("arch=compute_86,code=sm_86");
+        cmd.arg("-gencode")
+            .arg("arch=compute_89,code=[sm_89,compute_89]");
     }
 
     cmd.arg(src).arg("-o").arg(out);
@@ -75,6 +76,13 @@ fn compile_fatbin(nvcc: &Path, src: &Path, out: &Path, kv8: bool) {
     );
 }
 
+fn env_truthy(name: &str) -> bool {
+    matches!(
+        env::var(name).ok().as_deref().map(str::trim),
+        Some(v) if !v.is_empty() && v != "0" && !v.eq_ignore_ascii_case("false")
+    )
+}
+
 fn main() {
     println!("cargo::rustc-check-cfg=cfg(cuda_enabled)");
     println!("cargo:rerun-if-changed=src/kernels.cu");
@@ -83,14 +91,19 @@ fn main() {
     println!("cargo:rerun-if-env-changed=INKY_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=INKY_FORCE_CUDA");
     println!("cargo:rerun-if-env-changed=NVCC");
+    println!("cargo:rerun-if-env-changed=PATH");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let force_cuda = env::var("INKY_FORCE_CUDA").is_ok();
+    let force_cuda = env_truthy("INKY_FORCE_CUDA");
     let nvcc = if target_os == "linux" || force_cuda {
         find_nvcc()
     } else {
         None
     };
+
+    if force_cuda && nvcc.is_none() {
+        panic!("INKY_FORCE_CUDA is enabled but nvcc was not found in NVCC, PATH, or /usr/local/cuda*/bin/nvcc");
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let fp16_out = out_dir.join("kernels_fp16.fatbin");
@@ -114,6 +127,11 @@ fn main() {
             }
         }
     } else {
+        if target_os == "linux" {
+            for candidate in PROBED_NVCC_PATHS {
+                println!("cargo:rerun-if-changed={candidate}");
+            }
+        }
         println!(
             "cargo:warning=nvcc not detected (target_os={target_os}); compiling with CUDA stub backend. Build on a Linux+CUDA EC2 GPU instance to enable GPU execution."
         );
