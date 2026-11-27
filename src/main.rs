@@ -528,7 +528,7 @@ fn prof(o: &Opts) {
         ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
         ts[reps / 2]
     };
-    time(0, 5);
+    time(0, 20);
     let base = time(0, 15);
     println!("full step at pos {pos}: {base:.3} ms GPU ({:.1} tok/s)", 1e3 / base);
     let mut tot = 0.0;

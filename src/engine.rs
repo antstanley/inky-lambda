@@ -69,6 +69,7 @@ pub const KERNELS: &[&str] = &[
     "k_moe_down",
     "k_argmax1",
     "k_argmax2",
+    "k_set_step",
     "k_kv_grow",
     "k_loopcd_blend",
     "k_gemm",
@@ -300,6 +301,19 @@ struct ArgmaxArgs {
     nparts: u32,
     out_index: u32,
     pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StepArgs {
+    pos: u32,
+    swa_nkeys: u32,
+    swa_first_pos: u32,
+    swa_kps: u32,
+    full_nkeys: u32,
+    full_kps: u32,
+    full_tau_bits: u32,
+    out_index: u32,
 }
 
 #[repr(C)]
@@ -840,6 +854,21 @@ impl LoopCdConfig {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct GraphKey {
+    kv_swa_ptr: u64,
+    kv_full_ptr: u64,
+    act_ptr: u64,
+    swa_cap: usize,
+    full_cap: usize,
+    swa_nsplit: usize,
+    full_nsplit: usize,
+    logits: bool,
+    argmax: bool,
+    loopcd_bits: u32,
+    loopcd_adaptive: bool,
+}
+
 pub struct Engine {
     pub g: Gguf,
     w: Buf,
@@ -850,6 +879,8 @@ pub struct Engine {
     act: RefCell<Buf>,
     kv_swa: RefCell<Buf>,
     kv_full: RefCell<Buf>,
+    decode_graph: RefCell<Option<(GraphKey, CudaGraph)>>,
+    use_graph: bool,
     swa_cap: Cell<usize>,
     full_cap: Cell<usize>,
     slot_kind: Vec<(bool, usize)>,
@@ -1108,6 +1139,8 @@ impl Engine {
             act: RefCell::new(act),
             kv_swa: RefCell::new(kv_swa),
             kv_full: RefCell::new(kv_full),
+            decode_graph: RefCell::new(None),
+            use_graph: std::env::var("INK_NO_GRAPH").is_err(),
             swa_cap: Cell::new(cap0),
             full_cap: Cell::new(cap0),
             slot_kind,
@@ -1186,6 +1219,8 @@ impl Engine {
             if need <= old {
                 return;
             }
+            // Invalidate any cached CUDA Graph before replacing KV device pointers
+            self.decode_graph.borrow_mut().take();
             let want = if headroom { need + (need / 16).max(64) } else { need };
             let cap = (want.div_ceil(64) * 64).min(limit);
             let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * self.kvb);
@@ -1230,6 +1265,7 @@ impl Engine {
     }
 
     fn realloc_act(&self, bytes: usize) {
+        self.decode_graph.borrow_mut().take();
         let nb = self.gpu.buffer(bytes);
         self.gpu
             .copy_d2d_async(&self.act.borrow(), 0, &nb, 0, self.ar.total as usize * 4);
@@ -1460,12 +1496,78 @@ impl Engine {
         KPS_CHUNK * nk.div_ceil(KPS_CHUNK * target).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT))
     }
 
+    fn graph_nsplit(cap: usize) -> usize {
+        let target: usize = std::env::var("INK_SPLITS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8)
+            .max(1);
+        target.max(cap.div_ceil(KPS_CHUNK * 32)).min(MAX_SPLIT)
+    }
+
     // -------------------------------------------------------------------------
-    // Decode step (with optional LoopCD early-exit pass-1 contrastive branch)
+    // Decode step (with optional CUDA Graph capture & LoopCD early-exit branch)
 
     pub fn encode_step(&self, pos: usize, logits: bool, argmax: bool) {
         assert!(pos < self.kv_capacity(), "K/V capacity exceeded: call reserve() first");
+        let graph_ok = cfg!(cuda_enabled)
+            && self.use_graph
+            && self.skip.get() == 0
+            && self.stop.get() == usize::MAX;
+        if graph_ok {
+            let swa_nsplit = Self::graph_nsplit(self.swa_cap.get());
+            let full_nsplit = Self::graph_nsplit(self.full_cap.get());
+            let swa_nkeys = (pos + 1).min(EXT);
+            let swa_first_pos = pos + 1 - swa_nkeys;
+            let swa_kps = KPS_CHUNK * swa_nkeys.div_ceil(KPS_CHUNK * swa_nsplit).max(1);
+            let full_nkeys = pos + 1;
+            let full_kps = KPS_CHUNK * full_nkeys.div_ceil(KPS_CHUNK * full_nsplit).max(1);
+            let full_tau = 1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln();
+            let sa = StepArgs {
+                pos: pos as u32,
+                swa_nkeys: swa_nkeys as u32,
+                swa_first_pos: swa_first_pos as u32,
+                swa_kps: swa_kps as u32,
+                full_nkeys: full_nkeys as u32,
+                full_kps: full_kps as u32,
+                full_tau_bits: full_tau.to_bits(),
+                out_index: (pos + 1) as u32,
+            };
+            let p = self.ptrs_default();
+            self.gpu.launch("k_set_step", &p, &sa, (1, 1, 1), 1);
+
+            let lcd = self.loopcd.get();
+            let key = GraphKey {
+                kv_swa_ptr: self.kv_swa.borrow().ptr,
+                kv_full_ptr: self.kv_full.borrow().ptr,
+                act_ptr: self.act.borrow().ptr,
+                swa_cap: self.swa_cap.get(),
+                full_cap: self.full_cap.get(),
+                swa_nsplit,
+                full_nsplit,
+                logits,
+                argmax,
+                loopcd_bits: lcd.omega.to_bits(),
+                loopcd_adaptive: lcd.adaptive,
+            };
+            let mut slot = self.decode_graph.borrow_mut();
+            let hit = slot.as_ref().is_some_and(|(k, _)| *k == key);
+            if !hit {
+                *slot = None;
+                let g = self.gpu.capture_graph(|| {
+                    self.encode_step_inner(pos, logits, argmax, Some((swa_nsplit, full_nsplit)));
+                });
+                *slot = Some((key, g));
+            }
+            slot.as_ref().unwrap().1.launch(&self.gpu);
+            return;
+        }
+        self.encode_step_inner(pos, logits, argmax, None);
+    }
+
+    fn encode_step_inner(&self, pos: usize, logits: bool, argmax: bool, graph_splits: Option<(usize, usize)>) {
         let ar = self.ar;
+        let dyn_pos = graph_splits.is_some();
         let ea = EmbedArgs {
             emb_lo: self.tok_embd.off as u32,
             emb_hi: (self.tok_embd.off >> 32) as u32,
@@ -1473,7 +1575,7 @@ impl Engine {
             norm_off: self.tok_norm,
             out0: Arena::vec(0),
             out1: Arena::vec(0),
-            tok_index: pos as u32,
+            tok_index: if dyn_pos { u32::MAX } else { pos as u32 },
             eps: self.eps,
         };
         self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (1, 1, 1), 256);
@@ -1484,7 +1586,7 @@ impl Engine {
         let mut cur = 0usize;
 
         for ip in 0..LOOP_START {
-            cur = self.layer(pos, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
+            cur = self.layer(pos, ip, ip, cur, &mut blocks, None, &mut va, &[], false, graph_splits);
         }
         let prelude = cur;
         let prelude_blocks = blocks.clone();
@@ -1507,7 +1609,7 @@ impl Engine {
                 p
             };
             for ip in LOOP_START..LOOP_END {
-                cur = self.layer(pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, false);
+                cur = self.layer(pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, false, graph_splits);
             }
             bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
 
@@ -1518,7 +1620,7 @@ impl Engine {
                 let mut e_va = VecAlloc { next: va.next, n: N_VEC };
                 let e_pinned = [prelude, bank.0, bank.1];
                 for ip in LOOP_END..N_PHYS {
-                    e_cur = self.layer(pos, ip, ip, e_cur, &mut e_blocks, None, &mut e_va, &e_pinned, true);
+                    e_cur = self.layer(pos, ip, ip, e_cur, &mut e_blocks, None, &mut e_va, &e_pinned, true, graph_splits);
                 }
                 let mut est = e_blocks;
                 est.push(e_cur);
@@ -1529,7 +1631,7 @@ impl Engine {
         }
 
         for ip in LOOP_END..N_PHYS {
-            cur = self.layer(pos, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
+            cur = self.layer(pos, ip, ip, cur, &mut blocks, None, &mut va, &[], false, graph_splits);
         }
 
         if logits {
@@ -1564,7 +1666,7 @@ impl Engine {
                 n: self.n_vocab as u32,
                 part_off: ar.amax,
                 nparts,
-                out_index: pos as u32 + 1,
+                out_index: if dyn_pos { u32::MAX } else { pos as u32 + 1 },
                 pad: [0; 3],
             };
             self.go(C_ARGMAX, "k_argmax1", self.kv_swa.borrow().ptr, &am, (nparts as usize, 1, 1), 1024);
@@ -1584,6 +1686,7 @@ impl Engine {
         va: &mut VecAlloc,
         pinned: &[usize],
         ro_state: bool,
+        graph_splits: Option<(usize, usize)>,
     ) -> usize {
         if !ro_state {
             if self.done.get() >= self.stop.get() {
@@ -1668,8 +1771,13 @@ impl Engine {
             1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln()
         };
         let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
-        let kps = Self::split_kps(nkeys);
-        let nsplit = nkeys.div_ceil(kps);
+        let (kps, nsplit) = if let Some((swa_sp, full_sp)) = graph_splits {
+            let sp = if l.swa { swa_sp } else { full_sp };
+            (KPS_CHUNK * nkeys.div_ceil(KPS_CHUNK * sp).max(1), sp)
+        } else {
+            let k = Self::split_kps(nkeys);
+            (k, nkeys.div_ceil(k))
+        };
         let kv_ptr = if l.swa {
             self.kv_swa.borrow().ptr
         } else {
@@ -1703,7 +1811,7 @@ impl Engine {
             ctr: 0,
             gate_off: ar.gate,
             out_off: ar.attn_g,
-            pad: 1u32 | ((ro_state as u32) << 1),
+            pad: 1u32 | ((ro_state as u32) << 1) | ((graph_splits.is_some() as u32) << 2),
             sp0: 0,
             noown: 0,
             gstr: kcap * HD as u32,
@@ -2296,6 +2404,7 @@ mod tests {
         assert_eq!(size_of::<CombineArgs>(), 16);
         assert_eq!(size_of::<MoeArgs>(), 28 * 4);
         assert_eq!(size_of::<ArgmaxArgs>(), 32);
+        assert_eq!(size_of::<StepArgs>(), 32);
         assert_eq!(size_of::<KvGrowArgs>(), 32);
         assert_eq!(size_of::<LoopCdArgs>(), 16);
         assert_eq!(size_of::<GSeg>(), 48);

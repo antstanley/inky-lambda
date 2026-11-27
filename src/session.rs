@@ -104,7 +104,11 @@ impl<'a> Session<'a> {
         } else {
             let gpu_greedy = is_greedy && !(lcd.enabled() && lcd.adaptive);
             while !stop {
-                eng.set_tokens(self.n_past, &[tok]);
+                // In gpu_greedy mode, k_argmax2 already wrote `tok` to toks[self.n_past] on GPU,
+                // avoiding an extra host-to-device upload + stream sync every token.
+                if !gpu_greedy {
+                    eng.set_tokens(self.n_past, &[tok]);
+                }
                 eng.reserve(self.n_past + 2, true);
                 eng.encode_step(self.n_past, true, gpu_greedy);
                 if gpu_greedy {

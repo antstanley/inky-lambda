@@ -320,7 +320,8 @@ extern "C" __global__ void k_embed(DevPtrs D, EmbedArgs a) {
     const int sg   = tid >> 5;
     const int lane = tid & 31;
 
-    const int t = toks[a.tok_index + tok];
+    const uint32_t base_idx = (a.tok_index == 0xFFFFFFFFu) ? ((const uint32_t*)D.ctr)[0] : a.tok_index;
+    const int t = toks[base_idx + tok];
     const uint64_t off = (((uint64_t)a.emb_hi) << 32 | a.emb_lo) + (uint64_t)t * a.row_bytes;
     const block_q4_K* row = (const block_q4_K*)(W + off);
 
@@ -716,8 +717,25 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
     const int sg   = tid >> 5;
     const int lane = tid & 31;
 
-    const uint32_t j0 = sp * a.kps, j1 = min(a.nkeys, j0 + a.kps);
-    const bool owns = (j1 == a.nkeys) && (a.noown == 0);
+    const bool dyn_pos = (a.pad & 4u) != 0u;
+    const uint32_t* C  = (const uint32_t*)D.ctr;
+    const uint32_t pos       = dyn_pos ? C[0] : a.pos;
+    const uint32_t nkeys     = dyn_pos ? (a.ring ? C[1] : C[4]) : a.nkeys;
+    const uint32_t first_pos = dyn_pos ? (a.ring ? C[2] : 0u)   : a.first_pos;
+    const uint32_t kps       = dyn_pos ? (a.ring ? C[3] : C[5]) : a.kps;
+    const float    tau       = dyn_pos ? (a.ring ? 1.0f : __uint_as_float(C[6])) : a.tau;
+
+    const uint32_t j0 = sp * kps, j1 = min(nkeys, j0 + kps);
+    if (j0 >= j1) {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            float* P = A + a.part_off + ((g * 3 + h) * a.nsplit + a.sp0 + sp) * (HD + 2);
+            if (tid == 0) { P[0] = NEG_SENTINEL; P[1] = 0.0f; }
+            P[2 + tid] = 0.0f;
+        }
+        return;
+    }
+    const bool owns = (j1 == nkeys) && (a.noown == 0);
     const bool ro_state = (a.pad & 2u) != 0u;
 
     const float* qclip = (const float*)(PB + a.qclip_w);
@@ -785,17 +803,17 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
 
     #pragma unroll
     for (int h = 0; h < 3; ++h) {
-        const float f = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[h]) + 1e-6f))) * a.tau * 0.08838834764831845f;
+        const float f = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[h]) + 1e-6f))) * tau * 0.08838834764831845f;
         ((float*)qs4[h])[tid] = q[h] * f;
     }
     if (tid < 48) {
-        rs[tid / 16][tid % 16] = r * fminf(1.0f, fmaxf(0.0f, REL_CLIP / (sqrtf(rn) + 1e-6f))) * a.tau;
+        rs[tid / 16][tid % 16] = r * fminf(1.0f, fmaxf(0.0f, REL_CLIP / (sqrtf(rn) + 1e-6f))) * tau;
     }
     if (owns) {
         const float kf = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[3]) + 1e-6f)));
         const float vf = rsqrtf(tot[4] / (float)HD + 1e-6f);
         const float k = kx * kf, v = vx * vf;
-        const uint32_t idx = KVIDX(a.pos);
+        const uint32_t idx = KVIDX(pos);
 #ifdef KV8
         const float kmx = fmaxf(fmaxf(red[0][5], red[1][5]), fmaxf(red[2][5], red[3][5])) * kf;
         const float vmx = fmaxf(fmaxf(red[0][6], red[1][6]), fmaxf(red[2][6], red[3][6])) * vf;
@@ -835,10 +853,10 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
     for (uint32_t jb = j0 + sg * 8; jb < j1; jb += 32) {
         const uint32_t j = jb + kk;
         const bool valid = j < j1;
-        const uint32_t p = a.first_pos + min(j, j1 - 1);
+        const uint32_t p = first_pos + min(j, j1 - 1);
         const uint32_t idx = KVIDX(p);
         float acc[3] = {0.0f, 0.0f, 0.0f};
-        if (p == a.pos) {
+        if (p == pos) {
             #pragma unroll
             for (int c = 0; c < 8; ++c) {
                 const float4 kf = *(const float4*)(&kc[pp * 32 + c * 4]);
@@ -871,13 +889,13 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
 #endif
         }
 
-        const uint32_t d = a.pos - p;
+        const uint32_t d = pos - p;
         if (d < EXT) {
             const float4 bb = *(const float4*)(relb + d * NREL + pp * 4);
             #pragma unroll
             for (int h = 0; h < 3; ++h) acc[h] += dot4(rl[h], bb);
         }
-        if (a.lastbias != 0.0f && j == a.nkeys - 1) {
+        if (a.lastbias != 0.0f && j == nkeys - 1) {
             #pragma unroll
             for (int h = 0; h < 3; ++h) acc[h] += a.lastbias * 0.25f;
         }
@@ -898,7 +916,7 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
         }
 #ifdef KV8
         {
-            const float vsc = (p == a.pos) ? 1.0f : kv_vscale(KV + a.v_base + KVROW(g, idx));
+            const float vsc = (p == pos) ? 1.0f : kv_vscale(KV + a.v_base + KVROW(g, idx));
             #pragma unroll
             for (int h = 0; h < 3; ++h) pr[h] *= vsc;
         }
@@ -906,10 +924,10 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
         for (int qk = 0; qk < 8; ++qk) {
             const uint32_t jq = jb + qk;
             if (jq >= j1) break;
-            const uint32_t pq = a.first_pos + jq;
+            const uint32_t pq = first_pos + jq;
             const uint32_t iq = KVIDX(pq);
             float4 v;
-            if (pq == a.pos) {
+            if (pq == pos) {
                 v = *(const float4*)(&vc[lane * 4]);
             } else {
 #ifdef KV8
@@ -970,7 +988,8 @@ extern "C" __global__ void k_attn_combine(DevPtrs D, CombineArgs a) {
     for (uint32_t s = 0; s < a.nsplit; ++s) M = fmaxf(M, P[s * (HD + 2)]);
     float L = __expf(-M), o = 0.0f;
     for (uint32_t s = 0; s < a.nsplit; ++s) {
-        const float w = __expf(P[s * (HD + 2)] - M);
+        const float ps = P[s * (HD + 2)];
+        const float w = (ps <= NEG_THRESH) ? 0.0f : __expf(ps - M);
         L += w * P[s * (HD + 2) + 1];
         o += w * P[s * (HD + 2) + 2 + tid];
     }
@@ -1212,7 +1231,30 @@ extern "C" __global__ void k_argmax2(DevPtrs D, ArgmaxArgs a) {
     const float m = warp_max(best);
     int c = (best == m) ? idx : 0x7fffffff;
     c = warp_min(c);
-    if (lane == 0) toks[a.out_index] = (c == 0x7fffffff) ? 0 : c;
+    if (lane == 0) {
+        const uint32_t out_idx = (a.out_index == 0xFFFFFFFFu) ? ((const uint32_t*)D.ctr)[7] : a.out_index;
+        toks[out_idx] = (c == 0x7fffffff) ? 0 : c;
+    }
+}
+
+// -----------------------------------------------------------------------------
+// k_set_step: write dynamic per-token metadata into D.ctr[0..8] for CUDA Graph decode replay
+
+struct StepArgs {
+    uint32_t pos, swa_nkeys, swa_first_pos, swa_kps;
+    uint32_t full_nkeys, full_kps, full_tau_bits, out_index;
+};
+
+extern "C" __global__ void k_set_step(DevPtrs D, StepArgs a) {
+    uint32_t* C = (uint32_t*)D.ctr;
+    C[0] = a.pos;
+    C[1] = a.swa_nkeys;
+    C[2] = a.swa_first_pos;
+    C[3] = a.swa_kps;
+    C[4] = a.full_nkeys;
+    C[5] = a.full_kps;
+    C[6] = a.full_tau_bits;
+    C[7] = a.out_index;
 }
 
 // -----------------------------------------------------------------------------
@@ -1270,5 +1312,6 @@ static_assert(sizeof(AttnArgs)    == 136, "AttnArgs ABI");
 static_assert(sizeof(CombineArgs) == 16,  "CombineArgs ABI");
 static_assert(sizeof(MoeArgs)     == 112, "MoeArgs ABI");
 static_assert(sizeof(ArgmaxArgs)  == 32,  "ArgmaxArgs ABI");
+static_assert(sizeof(StepArgs)    == 32,  "StepArgs ABI");
 static_assert(sizeof(KvGrowArgs)  == 32,  "KvGrowArgs ABI");
 static_assert(sizeof(LoopCdArgs)  == 16,  "LoopCdArgs ABI");
