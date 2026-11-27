@@ -1,0 +1,32 @@
+# Multi-stage CUDA container skeleton for AWS Lambda Managed Instances (GPU).
+# Produces a slim runtime image containing only the static-ish Rust binary
+# (with embedded multi-arch sm_75/sm_86/sm_89 fatbins) and minimal runtime libs;
+# AWS LMI-GPU injects the host NVIDIA driver (libcuda.so.1) at runtime.
+
+FROM nvidia/cuda:12.6.2-devel-ubuntu22.04 AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    curl ca-certificates build-essential pkg-config \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+ENV PATH="/root/.cargo/bin:/usr/local/cuda/bin:${PATH}"
+
+WORKDIR /src
+COPY Cargo.toml build.rs LICENSE ./
+COPY src ./src
+
+# Build multi-arch fatbin (sm_75, sm_86, sm_89 + compute_89 PTX)
+RUN cargo build --release
+
+# Minimal runtime stage (will be paired with lambda_runtime entrypoint in Phase 4)
+FROM nvidia/cuda:12.6.2-base-ubuntu22.04 AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /src/target/release/inky-lambda /usr/local/bin/inky-lambda
+
+ENTRYPOINT ["/usr/local/bin/inky-lambda"]
+CMD ["info"]

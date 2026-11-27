@@ -1,0 +1,17 @@
+[package]
+name = "inky-lambda"
+version = "0.1.0"
+edition = "2021"
+description = "Hand-fused Rust + CUDA inference engine for Thinking Machines Inkling 2 Mini (inkling2_loop), targeting EC2 spot GPUs and AWS Lambda Managed Instances"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/antstanley/inky-lambda"
+
+[dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1

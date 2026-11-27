@@ -1,0 +1,11 @@
+/target
+/reference
+*.gguf
+*.logits
+*.swa
+*.full
+*.bin
+*.fatbin
+*.ptx
+.DS_Store
+*.swp

@@ -1,0 +1,2282 @@
+//! Inkling 2 Mini CUDA inference engine: VRAM weight binding, lazy GPU KV growth,
+//! decode & WMMA Tensor Core prefill schedules, and native LoopCD contrastive decoding.
+//! Ported from Eriskii/erisinky (GPL-3.0-or-later).
+
+use crate::cuda::*;
+use crate::gguf::*;
+use std::cell::{Cell, RefCell};
+use std::sync::atomic::AtomicBool;
+
+pub const E: usize = 2304;
+pub const NH: usize = 24;
+pub const NKV: usize = 8;
+pub const HD: usize = 128;
+pub const NREL: usize = 16;
+pub const EXT: usize = 1024;
+pub const NEXP: usize = 128;
+pub const TOPK: usize = 8;
+pub const FF: usize = 1152;
+pub const NCH: usize = 2 * NKV * HD + 2 * E; // conv-state channels per slot
+pub const N_PHYS: usize = 24;
+pub const LOOP_START: usize = 6;
+pub const LOOP_END: usize = 18;
+pub const N_PASS: usize = 3;
+pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
+pub const BLOCK: usize = 6;
+pub const KPS_CHUNK: usize = 32;
+pub const MAX_SPLIT: usize = 256;
+const KGUARD: usize = 64;
+const KV_CAP0: usize = 64;
+
+pub static KV8: AtomicBool = AtomicBool::new(false);
+
+pub const CLS_NAMES: &[&str] = &[
+    "embed", "mix_attn", "qkv", "attn", "combine", "wo", "mix_ffn", "router",
+    "moe_gu", "moe_down", "ctrl_down", "ctrl_apply", "out_mix", "lm_head", "argmax",
+    "kvprep", "wo_post", "gather", "moe_comb", "ffn_post", "ctrl_norm", "topk_route",
+];
+const C_EMBED: u32 = 0;
+const C_MIXA: u32 = 1;
+const C_QKV: u32 = 2;
+const C_ATTN: u32 = 3;
+const C_COMB: u32 = 4;
+const C_WO: u32 = 5;
+const C_MIXF: u32 = 6;
+const C_ROUTER: u32 = 7;
+const C_GU: u32 = 8;
+const C_DOWN: u32 = 9;
+const C_CTRLD: u32 = 10;
+const C_CTRLA: u32 = 11;
+const C_OMIX: u32 = 12;
+const C_LMHEAD: u32 = 13;
+const C_ARGMAX: u32 = 14;
+const C_KVPREP: u32 = 15;
+const C_WOPOST: u32 = 16;
+const C_FFNPOST: u32 = 19;
+const C_CTRLN: u32 = 20;
+const C_TOPK: u32 = 21;
+
+pub const KERNELS: &[&str] = &[
+    "k_embed",
+    "k_mix",
+    "k_mv",
+    "k_norm",
+    "k_ctrl_apply",
+    "k_attn",
+    "k_attn_combine",
+    "k_topk",
+    "k_moe_gu",
+    "k_moe_down",
+    "k_argmax1",
+    "k_argmax2",
+    "k_kv_grow",
+    "k_loopcd_blend",
+    "k_gemm",
+    "k_moe_gemm",
+    "k_topk_b",
+    "k_moe_route",
+    "k_moe_comb_b",
+    "k_postconv_b",
+    "k_state_upd",
+    "k_kvcopy",
+    "k_kvprep_b",
+    "k_attn_b",
+    "k_ctrl_apply_b",
+];
+
+static FATBIN_FP16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels_fp16.fatbin"));
+static FATBIN_KV8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels_kv8.fatbin"));
+
+// -----------------------------------------------------------------------------
+// Kernel argument structs (mirror src/kernels.cu & src/prefill.cu bit-for-bit)
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct EmbedArgs {
+    emb_lo: u32,
+    emb_hi: u32,
+    row_bytes: u32,
+    norm_off: u32,
+    out0: u32,
+    out1: u32,
+    tok_index: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MixJob {
+    n_s: u32,
+    n_q: u32,
+    s_off: [u32; 6],
+    q_off: i32,
+    out_off: [u32; 4],
+    norm_off: [i32; 4],
+    eps: f32,
+    tstride: u32,
+    ncopy: [[i32; 3]; 4],
+    ntok: u32,
+    hcopy: [[i32; 3]; 4],
+    hout: [i32; 4],
+    hstride: u32,
+    nof32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MixArgs {
+    njobs: u32,
+    pad0: u32,
+    pad1: u32,
+    pad2: u32,
+    jobs: [MixJob; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Seg {
+    w_lo: u32,
+    w_hi: u32,
+    row_bytes: u32,
+    wtype: u32,
+    nrows: u32,
+    k: u32,
+    tg_start: u32,
+    in_off: u32,
+    in2_off: i32,
+    norm_off: i32,
+    ss_off: i32,
+    ss_n: i32,
+    out_off: u32,
+    epi: u32,
+    res_off: i32,
+    cs_off: u32,
+    convw_off: u32,
+    pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MvArgs {
+    nseg: u32,
+    eps: f32,
+    post: u32,
+    ctr: u32,
+    bias_off: u32,
+    sel_off: u32,
+    wscale: f32,
+    pad: u32,
+    seg: [Seg; 12],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NormJob {
+    in_off: u32,
+    out_off: u32,
+    w_off: u32,
+    ss_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NormArgs {
+    n: u32,
+    nparts: u32,
+    eps: f32,
+    tstride: u32,
+    job: [NormJob; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CtrlJob {
+    u_off: u32,
+    m_off: u32,
+    d_off: u32,
+    out_off: u32,
+    gain_off: u32,
+    forget_off: u32,
+    res_out: u32,
+    ss_off: u32,
+    norm_w: i32,
+    ctr: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CtrlArgs {
+    n_c: u32,
+    tstride: u32,
+    pad: [u32; 2],
+    job: [CtrlJob; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AttnArgs {
+    pos: u32,
+    nkeys: u32,
+    first_pos: u32,
+    ring: u32,
+    cap: u32,
+    k_base: u32,
+    v_base: u32,
+    cs_off: u32,
+    q_off: u32,
+    k_off: u32,
+    v_off: u32,
+    r_off: u32,
+    sink_off: u32,
+    kdyn_off: i32,
+    vdyn_off: i32,
+    part_off: u32,
+    kconv_w: u32,
+    vconv_w: u32,
+    qclip_w: u32,
+    relclip_w: u32,
+    relbias_w: u32,
+    tau: f32,
+    kps: u32,
+    nsplit: u32,
+    ctr: u32,
+    gate_off: u32,
+    out_off: u32,
+    pad: u32,
+    sp0: u32,
+    noown: u32,
+    gstr: u32,
+    istr: u32,
+    idx0: u32,
+    lastbias: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CombineArgs {
+    part_off: u32,
+    nsplit: u32,
+    gate_off: u32,
+    out_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MoeArgs {
+    logits_off: u32,
+    bias_off: u32,
+    sel_off: u32,
+    x_off: u32,
+    norm_off: i32,
+    ss_off: i32,
+    ss_n: i32,
+    eps: f32,
+    gu_lo: u32,
+    gu_hi: u32,
+    gu_expert_bytes: u32,
+    gu_row_bytes: u32,
+    act_off: u32,
+    wscale: f32,
+    beta: f32,
+    lbeta: f32,
+    dn_lo: u32,
+    dn_hi: u32,
+    dn_expert_bytes: u32,
+    dn_row_bytes: u32,
+    dn_type: u32,
+    out_off: u32,
+    res_off: i32,
+    cs_off: u32,
+    convw_off: u32,
+    pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ArgmaxArgs {
+    logits_off: u32,
+    n: u32,
+    part_off: u32,
+    nparts: u32,
+    out_index: u32,
+    pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvGrowArgs {
+    src_ptr: u64,
+    dst_ptr: u64,
+    old_cap: u32,
+    new_cap: u32,
+    row_bytes: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LoopCdArgs {
+    final_off: u32,
+    early_off: u32,
+    n: u32,
+    omega: f32,
+}
+
+// Prefill arg structs
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GSeg {
+    w_lo: u32,
+    w_hi: u32,
+    row_bytes: u32,
+    wtype: u32,
+    nrows: u32,
+    k: u32,
+    tile_start: u32,
+    in_off: u32,
+    out_off: u32,
+    ldo: u32,
+    wsrc: u32,
+    in2: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct GemmArgs {
+    nseg: u32,
+    t: u32,
+    pad: [u32; 2],
+    seg: [GSeg; 10],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MoeGemmArgs {
+    w_lo: u32,
+    w_hi: u32,
+    expert_bytes: u32,
+    row_bytes: u32,
+    wtype: u32,
+    nrows: u32,
+    k: u32,
+    x_off: u32,
+    gather: u32,
+    perm_off: u32,
+    tiles_off: u32,
+    ntiles_off: u32,
+    out_off: u32,
+    ldo: u32,
+    situ: u32,
+    pad: u32,
+    beta: f32,
+    lbeta: f32,
+    pad2: [f32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TopkBArgs {
+    logits_off: u32,
+    bias_off: u32,
+    sel_off: u32,
+    t: u32,
+    wscale: f32,
+    pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RouteArgs {
+    sel_off: u32,
+    t: u32,
+    perm_off: u32,
+    inv_off: u32,
+    tiles_off: u32,
+    ntiles_off: u32,
+    tile: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MoeCombArgs {
+    yd_off: u32,
+    inv_off: u32,
+    sel_off: u32,
+    out_off: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ConvBArgs {
+    y_off: u32,
+    ldy: u32,
+    res_off: u32,
+    out_off: u32,
+    cs_off: u32,
+    convw_off: u32,
+    has_res: u32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct StateArgs {
+    x_off: u32,
+    ldx: u32,
+    cs_off: u32,
+    nch: u32,
+    t: u32,
+    pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvCopyArgs {
+    n: u32,
+    pos0: u32,
+    ring_k: u32,
+    ring_v: u32,
+    cap: u32,
+    sk_off: u32,
+    sv_off: u32,
+    scap: u32,
+    kpos0: i32,
+    to_ring: u32,
+    pad: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct KvPrepArgs {
+    t: u32,
+    p0: u32,
+    ring: u32,
+    cap: u32,
+    k_base: u32,
+    v_base: u32,
+    cs_off: u32,
+    q_off: u32,
+    k_off: u32,
+    v_off: u32,
+    r_off: u32,
+    kdyn_off: i32,
+    vdyn_off: i32,
+    qp_off: u32,
+    rp_off: u32,
+    qhalf: u32,
+    kconv_w: u32,
+    vconv_w: u32,
+    qclip_w: u32,
+    relclip_w: u32,
+    log_alpha: f32,
+    log_floor: f32,
+    is_full: u32,
+    kpos0: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AttnBArgs {
+    t: u32,
+    p0: u32,
+    ring: u32,
+    cap: u32,
+    k_base: u32,
+    v_base: u32,
+    window: u32,
+    qp_off: u32,
+    rp_off: u32,
+    sink_off: u32,
+    gate_off: u32,
+    out_off: u32,
+    relbias_w: u32,
+    ghalf: u32,
+    kpos0: i32,
+    pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CtrlBJob {
+    u_off: u32,
+    m_off: u32,
+    g_off: u32,
+    f_off: u32,
+    out_off: u32,
+    norm_w: u32,
+    h_off: i32,
+    nof32: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CtrlBArgs {
+    n: u32,
+    pad: [u32; 3],
+    job: [CtrlBJob; 4],
+}
+
+// -----------------------------------------------------------------------------
+// Arenas & Weights
+
+const N_VEC: usize = 16;
+const B_NVEC: usize = 10;
+
+#[derive(Clone, Copy)]
+pub struct Arena {
+    pub q: u32,
+    pub gate: u32,
+    pub k: u32,
+    pub v: u32,
+    pub rel: u32,
+    pub sink: u32,
+    pub kdyn: u32,
+    pub vdyn: u32,
+    pub attn_g: u32,
+    pub inp: [u32; 3],
+    pub msg: [u32; 4],
+    pub cin: [u32; 3],
+    pub ctrlg: [u32; 4],
+    pub ssp: [u32; 4],
+    pub cat: [u32; 4],
+    pub fin: u32,
+    pub finc: u32,
+    pub fout: u32,
+    pub rlog: u32,
+    pub sel: u32,
+    pub sel_log: u32,
+    pub act: u32,
+    pub part: u32,
+    pub logits: u32,
+    pub logits_early: u32,
+    pub amax: u32,
+    pub total: u32,
+}
+
+impl Arena {
+    fn new(max_split: usize, vocab_pad: usize) -> Arena {
+        let mut o = (N_VEC * E) as u32;
+        let mut take = |n: usize| {
+            let r = o;
+            o += (n.div_ceil(64) * 64) as u32;
+            r
+        };
+        let q = take(NH * HD);
+        let gate = take(NH * HD);
+        let k = take(NKV * HD);
+        let v = take(NKV * HD);
+        let rel = take(NH * NREL);
+        let sink = take(NH);
+        let kdyn = take(32);
+        let vdyn = take(32);
+        let attn_g = take(NH * HD);
+        let inp = [take(E), take(E), take(E)];
+        let msg = [take(E), take(E), take(E), take(E)];
+        let cin = [take(E), take(E), take(E)];
+        let ctrlg = [take(64), take(64), take(64), take(64)];
+        let ssp = [take(128), take(128), take(128), take(128)];
+        let cat = [take(2 * E), take(2 * E), take(2 * E), take(2 * E)];
+        let fin = take(E);
+        let finc = take(E);
+        let fout = take(E);
+        let rlog = take(NEXP);
+        let sel = take(2 * TOPK);
+        let sel_log = take(64 * 16);
+        let act = take(TOPK * FF);
+        let part = take(NH * max_split * (HD + 2));
+        let logits = take(vocab_pad);
+        let logits_early = take(vocab_pad);
+        let amax = take(2 * 256);
+        Arena {
+            q, gate, k, v, rel, sink, kdyn, vdyn, attn_g, inp, msg, cin, ctrlg, ssp, cat,
+            fin, finc, fout, rlog, sel, sel_log, act, part, logits, logits_early, amax, total: o,
+        }
+    }
+    pub fn vec(i: usize) -> u32 {
+        (i * E) as u32
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct BArena {
+    vec0: u32,
+    q: u32,
+    gate: u32,
+    k: u32,
+    v: u32,
+    rel: u32,
+    sink: u32,
+    kdyn: u32,
+    vdyn: u32,
+    qp: u32,
+    rp: u32,
+    attn_g: u32,
+    inp: [u32; 3],
+    msg: [u32; 4],
+    cin: [u32; 3],
+    fin: u32,
+    finc: u32,
+    ctrlg: [u32; 4],
+    cat_u: [u32; 4],
+    cat_m: [u32; 4],
+    gain_o: [u32; 4],
+    forget_o: [u32; 4],
+    sk: u32,
+    sv: u32,
+    wo_y: u32,
+    ffn_y: u32,
+    rlog: u32,
+    sel: u32,
+    perm: u32,
+    inv: u32,
+    tiles: u32,
+    ntiles: u32,
+    act: u32,
+    yd: u32,
+    end: u32,
+    cap: usize,
+}
+
+impl BArena {
+    fn new(start: u32, t: usize, kvb: usize) -> BArena {
+        let mut o = start;
+        let mut take = |n: usize| {
+            let r = o;
+            o += (n.div_ceil(64) * 64) as u32;
+            r
+        };
+        let mut b = BArena { cap: t, ..Default::default() };
+        b.vec0 = take(B_NVEC * t * E);
+        b.q = take(t * NH * HD);
+        b.gate = take(t * NH * HD);
+        b.k = take(t * NKV * HD);
+        b.v = take(t * NKV * HD);
+        b.rel = take(t * NH * NREL);
+        b.sink = take(t * NH);
+        b.kdyn = take(t * 32);
+        b.vdyn = take(t * 32);
+        b.qp = take(t * NH * HD);
+        b.rp = take(t * NH * NREL);
+        b.attn_g = take(t * NH * HD);
+        for i in 0..3 { b.inp[i] = take(t * E); }
+        for i in 0..4 { b.msg[i] = take(t * E); }
+        for i in 0..3 { b.cin[i] = take(t * E); }
+        b.fin = take(t * E);
+        b.finc = take(t * E);
+        for i in 0..4 {
+            b.cat_u[i] = take(t * E);
+            b.cat_m[i] = take(t * E);
+            b.gain_o[i] = take(t * E);
+            b.forget_o[i] = take(t * E);
+            b.ctrlg[i] = take(t * 64);
+        }
+        b.wo_y = take(t * E);
+        b.ffn_y = take(t * E);
+        b.rlog = take(t * NEXP);
+        b.sel = take(t * 16);
+        b.sk = take((NKV * (EXT + t + 2 * KGUARD) * HD * kvb).div_ceil(4));
+        b.sv = take((NKV * (EXT + t + 2 * KGUARD) * HD * kvb).div_ceil(4));
+        b.perm = take(t * TOPK);
+        b.inv = take(t * TOPK);
+        b.tiles = take((t * TOPK / 32 + NEXP + 1) * 4);
+        b.ntiles = take(64);
+        b.act = take(t * TOPK * FF);
+        b.yd = take(t * TOPK * E);
+        b.end = o;
+        b
+    }
+    fn vec(&self, i: usize) -> u32 {
+        self.vec0 + (i * self.cap * E) as u32
+    }
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct QW {
+    pub off: u64,
+    pub row_bytes: u32,
+    pub ty: u32,
+    pub rows: u32,
+    pub k: u32,
+    pub expert_bytes: u64,
+}
+
+fn qw(g: &Gguf, name: &str) -> QW {
+    let t = g.tensor(name);
+    let rb = t.row_bytes();
+    QW {
+        off: t.file_off,
+        row_bytes: rb as u32,
+        ty: t.ty,
+        rows: t.ne[1] as u32,
+        k: t.ne[0] as u32,
+        expert_bytes: rb * t.ne[1],
+    }
+}
+
+pub struct Layer {
+    pub swa: bool,
+    pub wq: QW,
+    pub wgate: QW,
+    pub wk: QW,
+    pub wv: QW,
+    pub wo: QW,
+    pub wrel: QW,
+    pub wsink: QW,
+    pub kconvp: Option<QW>,
+    pub vconvp: Option<QW>,
+    pub attn_norm: i32,
+    pub q_inp_norm: i32,
+    pub k_inp_norm: i32,
+    pub v_inp_norm: i32,
+    pub attn_res_query: i32,
+    pub n_attn_q: u32,
+    pub ffn_res_query: u32,
+    pub ffn_norm: u32,
+    pub q_clip: u32,
+    pub rel_clip: u32,
+    pub rel_bias: u32,
+    pub k_conv: u32,
+    pub v_conv: u32,
+    pub attn_post_conv: u32,
+    pub ffn_post_conv: u32,
+    pub router: u32,
+    pub exp_bias: u32,
+    pub gu: QW,
+    pub dn: QW,
+}
+
+pub struct LoopW {
+    pub msg_query: u32,
+    pub down: [u32; 4],
+    pub gain: [u32; 4],
+    pub forget: [u32; 4],
+}
+
+struct Pb {
+    data: Vec<u8>,
+}
+
+impl Pb {
+    fn align(&mut self) {
+        while self.data.len() % 256 != 0 {
+            self.data.push(0);
+        }
+    }
+    fn f32(&mut self, g: &Gguf, name: &str) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = g.tensor(name);
+        assert_eq!(t.ty, T_F32, "{name} expected F32, got {}", type_name(t.ty));
+        self.data.extend_from_slice(g.bytes(t));
+        off
+    }
+    fn bf16(&mut self, g: &Gguf, name: &str) -> u32 {
+        self.align();
+        let off = self.data.len() as u32;
+        let t = g.tensor(name);
+        assert_eq!(t.ty, T_F32, "{name} expected F32, got {}", type_name(t.ty));
+        for c in g.bytes(t).chunks_exact(4) {
+            let u = u32::from_le_bytes(c.try_into().unwrap());
+            let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
+            self.data.extend_from_slice(&(r as u16).to_le_bytes());
+        }
+        off
+    }
+}
+
+struct VecAlloc {
+    next: usize,
+    n: usize,
+}
+impl VecAlloc {
+    fn alloc(&mut self, live: &[usize]) -> usize {
+        for _ in 0..self.n {
+            let c = self.next;
+            self.next = (self.next + 1) % self.n;
+            if c != 0 && !live.contains(&c) {
+                return c;
+            }
+        }
+        panic!("vector pool exhausted");
+    }
+}
+
+fn slot_of(pass: usize, ip: usize) -> usize {
+    if pass == 0 || !(LOOP_START..LOOP_END).contains(&ip) {
+        ip
+    } else {
+        N_PHYS + (pass - 1) * (LOOP_END - LOOP_START) + (ip - LOOP_START)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoopCdConfig {
+    pub omega: f32,
+    pub adaptive: bool,
+}
+
+impl LoopCdConfig {
+    pub fn enabled(&self) -> bool {
+        self.omega > 0.0
+    }
+}
+
+pub struct Engine {
+    pub g: Gguf,
+    pub gpu: Gpu,
+    w: Buf,
+    pub pb: Buf,
+    cs: Buf,
+    pub toks: Buf,
+    ctr: Buf,
+    act: RefCell<Buf>,
+    kv_swa: RefCell<Buf>,
+    kv_full: RefCell<Buf>,
+    swa_cap: Cell<usize>,
+    full_cap: Cell<usize>,
+    slot_kind: Vec<(bool, usize)>,
+    tok_readback: RefCell<PinnedBuf>,
+    logits_host: RefCell<Vec<f32>>,
+    logits_early_host: RefCell<Vec<f32>>,
+    pub layers: Vec<Layer>,
+    loops: Vec<LoopW>,
+    tok_embd: QW,
+    tok_norm: u32,
+    output: QW,
+    output_norm: u32,
+    output_res_query: u32,
+    pub ar: Arena,
+    #[allow(dead_code)]
+    pub kv8: bool,
+    kvb: usize,
+    ba: Cell<BArena>,
+    pub chunk: usize,
+    pub skip: Cell<u32>,
+    pub stop: Cell<usize>,
+    done: Cell<usize>,
+    pub last_out: Cell<usize>,
+    pub last_mid: Cell<usize>,
+    pub max_ctx: usize,
+    pub n_vocab: usize,
+    pub loopcd: Cell<LoopCdConfig>,
+    eps: f32,
+    log_alpha: f32,
+    log_floor: f32,
+    situ_beta: f32,
+    situ_lbeta: f32,
+    wscale: f32,
+    pub softcap: f32,
+}
+
+impl Engine {
+    pub fn load(path: &str, max_ctx: usize) -> Engine {
+        Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed))
+    }
+
+    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+        let t0 = std::time::Instant::now();
+        let g = Gguf::open(path).expect("open gguf");
+        let arch = match &g.kv["general.architecture"] {
+            Value::S(s) => s.clone(),
+            _ => String::new(),
+        };
+        assert_eq!(arch, "inkling2_loop", "unsupported architecture {arch} (expected inkling2_loop)");
+        let a = |k: &str| format!("inkling2_loop.{k}");
+        assert_eq!(g.u(&a("embedding_length")) as usize, E);
+        assert_eq!(g.u(&a("block_count")) as usize, N_PHYS);
+        assert_eq!(g.u(&a("expert_count")) as usize, NEXP);
+        assert_eq!(g.u(&a("expert_used_count")) as usize, TOPK);
+        assert_eq!(g.u(&a("loop.start")) as usize, LOOP_START);
+        assert_eq!(g.u(&a("loop.end")) as usize, LOOP_END);
+        assert_eq!(g.u(&a("loop.count")) as usize, N_PASS);
+        assert_eq!(g.u(&a("attn_res.block_size")) as usize, BLOCK);
+        assert_eq!(g.u(&a("attention.sliding_window")) as usize, EXT);
+        assert_eq!(g.u(&a("attention.relative_extent")) as usize, EXT);
+        let swa_pat = match &g.kv[&a("attention.sliding_window_pattern")] {
+            Value::AB(v) => v.clone(),
+            _ => panic!("missing sliding_window_pattern"),
+        };
+
+        let mut pb = Pb { data: Vec::new() };
+        let mut layers = Vec::with_capacity(N_PHYS);
+        for i in 0..N_PHYS {
+            let n = |s: &str| format!("blk.{i}.{s}");
+            let swa = swa_pat[i];
+            let opt_f32 = |pb: &mut Pb, s: &str| -> i32 {
+                if g.opt(&n(s)).is_some() { pb.f32(&g, &n(s)) as i32 } else { -1 }
+            };
+            let attn_norm = opt_f32(&mut pb, "attn_norm.weight");
+            let q_inp_norm = opt_f32(&mut pb, "attn_q_inp_norm.weight");
+            let k_inp_norm = opt_f32(&mut pb, "attn_k_inp_norm.weight");
+            let v_inp_norm = opt_f32(&mut pb, "attn_v_inp_norm.weight");
+            let attn_res_query = opt_f32(&mut pb, "attn_res_query.weight");
+            let n_attn_q = g
+                .opt(&n("attn_res_query.weight"))
+                .map(|t| if t.ne.len() > 1 { t.ne[1] as u32 } else { 1 })
+                .unwrap_or(0);
+            let layer = Layer {
+                swa,
+                wq: qw(&g, &n("attn_q.weight")),
+                wgate: qw(&g, &n("attn_gate.weight")),
+                wk: qw(&g, &n("attn_k.weight")),
+                wv: qw(&g, &n("attn_v.weight")),
+                wo: qw(&g, &n("attn_output.weight")),
+                wrel: qw(&g, &n("attn_rel.weight")),
+                wsink: qw(&g, &n("attn_sink_proj.weight")),
+                kconvp: g.opt(&n("attn_k_conv_proj.weight")).map(|_| qw(&g, &n("attn_k_conv_proj.weight"))),
+                vconvp: g.opt(&n("attn_v_conv_proj.weight")).map(|_| qw(&g, &n("attn_v_conv_proj.weight"))),
+                attn_norm,
+                q_inp_norm,
+                k_inp_norm,
+                v_inp_norm,
+                attn_res_query,
+                n_attn_q,
+                ffn_res_query: pb.f32(&g, &n("ffn_res_query.weight")),
+                ffn_norm: pb.f32(&g, &n("ffn_norm.weight")),
+                q_clip: pb.f32(&g, &n("attn_q_clip.weight")),
+                rel_clip: pb.f32(&g, &n("attn_rel_clip.weight")),
+                rel_bias: pb.f32(&g, &n("attn_rel_bias.weight")),
+                k_conv: pb.f32(&g, &n("attn_k_conv.weight")),
+                v_conv: pb.f32(&g, &n("attn_v_conv.weight")),
+                attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight")),
+                ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight")),
+                router: pb.bf16(&g, &n("ffn_gate_inp.weight")),
+                exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
+                gu: qw(&g, &n("ffn_gate_up_exps.weight")),
+                dn: qw(&g, &n("ffn_down_exps.weight")),
+            };
+            assert!(layer.swa == (layer.attn_norm >= 0));
+            assert_eq!(layer.gu.ty, T_Q4_K, "layer {i} gate_up expected Q4_K, got {}", type_name(layer.gu.ty));
+            assert!(
+                layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0,
+                "layer {i} down expected Q8_0/Q5_0, got {}",
+                type_name(layer.dn.ty)
+            );
+            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wv, &layer.wo, &layer.wrel, &layer.wsink] {
+                assert!(w.ty == T_Q4_K || w.ty == T_Q6_K, "unsupported dense weight type {}", type_name(w.ty));
+            }
+            layers.push(layer);
+        }
+
+        let mut loops = Vec::new();
+        for i in LOOP_START..LOOP_END {
+            let n = |s: &str| format!("blk.{i}.{s}");
+            let names = ["q", "k", "v", "ffn"];
+            let mut lw = LoopW {
+                msg_query: pb.f32(&g, &n("loop_msg_query.weight")),
+                down: [0; 4],
+                gain: [0; 4],
+                forget: [0; 4],
+            };
+            for c in 0..4 {
+                lw.down[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_down.weight", names[c])));
+                lw.gain[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_gain.weight", names[c])));
+                lw.forget[c] = pb.bf16(&g, &n(&format!("loop_{}_ctrl_forget.weight", names[c])));
+            }
+            loops.push(lw);
+        }
+
+        let tok_norm = pb.f32(&g, "token_embd_norm.weight");
+        let output_norm = pb.f32(&g, "output_norm.weight");
+        let output_res_query = pb.f32(&g, "output_res_query.weight");
+        let tok_embd = qw(&g, "token_embd.weight");
+        let output = qw(&g, "output.weight");
+        assert_eq!(tok_embd.ty, T_Q4_K, "token_embd expected Q4_K, got {}", type_name(tok_embd.ty));
+        assert!(output.ty == T_Q6_K || output.ty == T_Q4_K, "output expected Q6_K/Q4_K, got {}", type_name(output.ty));
+        let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
+        let n_vocab_pad = output.rows as usize;
+
+        let fatbin = if kv8 { FATBIN_KV8 } else { FATBIN_FP16 };
+        let kvb = if kv8 { 1 } else { 2 };
+        let gpu = Gpu::new(fatbin, KERNELS);
+        let (free_vram, total_vram) = gpu.free_vram();
+        eprintln!(
+            "[inky-lambda] GPU: {} (SM {}.{}, {} SMs, {:.2}/{:.2} GiB VRAM free)",
+            gpu.info.name,
+            gpu.info.sm_major,
+            gpu.info.sm_minor,
+            gpu.info.sm_count,
+            free_vram as f64 / (1u64 << 30) as f64,
+            total_vram as f64 / (1u64 << 30) as f64
+        );
+        let need_min = g.file_len + pb.data.len() + (256 << 20);
+        if free_vram > 0 && free_vram < need_min {
+            panic!(
+                "insufficient GPU VRAM: need at least {:.2} GiB for weights+overhead, only {:.2} GiB free on {}. \
+                 Use a 24+ GiB GPU (g5/g6/g6e) or a smaller GGUF quant on 16 GiB g4dn.",
+                need_min as f64 / (1u64 << 30) as f64,
+                free_vram as f64 / (1u64 << 30) as f64,
+                gpu.info.name
+            );
+        }
+
+        let t_up = std::time::Instant::now();
+        let w = gpu.buffer_streamed(g.raw_slice());
+        let up_s = t_up.elapsed().as_secs_f64().max(1e-6);
+        pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));
+        let pbuf = gpu.buffer_with(&pb.data);
+
+        let ar = Arena::new(MAX_SPLIT, n_vocab_pad);
+        let default_chunk = if total_vram > (32usize << 30) { 1024 } else { 512 };
+        let chunk: usize = std::env::var("INK_CHUNK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(default_chunk)
+            .min(max_ctx);
+        assert!(chunk % 32 == 0 && chunk <= 4096);
+        assert!(max_ctx % 64 == 0, "context size must be a multiple of 64");
+
+        let act = gpu.buffer_zeroed(ar.total as usize * 4);
+        let mut slot_kind = Vec::with_capacity(N_SLOT);
+        let (mut n_swa, mut n_full) = (0usize, 0usize);
+        for s in 0..N_SLOT {
+            let phys = if s < N_PHYS { s } else { LOOP_START + (s - N_PHYS) % (LOOP_END - LOOP_START) };
+            if layers[phys].swa {
+                slot_kind.push((true, n_swa));
+                n_swa += 1;
+            } else {
+                slot_kind.push((false, n_full));
+                n_full += 1;
+            }
+        }
+        assert!(n_full * 2 * NKV * max_ctx * HD < u32::MAX as usize, "KV cache exceeds 32-bit offsets");
+        let cap0 = KV_CAP0.min(max_ctx);
+        let kv_swa = gpu.buffer_zeroed(n_swa * 2 * NKV * cap0 * HD * kvb);
+        let kv_full = gpu.buffer_zeroed(n_full * 2 * NKV * cap0 * HD * kvb);
+        let cs = gpu.buffer_zeroed(N_SLOT * NCH * 3 * 4);
+        let toks = gpu.buffer_zeroed((max_ctx + 8) * 4);
+        let ctr = gpu.buffer_zeroed(4096 * 4);
+        let tok_readback = gpu.pinned(16);
+
+        eprintln!(
+            "[inky-lambda] loaded {} ({:.2} GiB -> VRAM @ {:.1} GiB/s, {:.1} MiB params, kv={}) in {:.2?}",
+            path.rsplit('/').next().unwrap_or(path),
+            g.file_len as f64 / (1u64 << 30) as f64,
+            (g.file_len as f64 / (1u64 << 30) as f64) / up_s,
+            pb.data.len() as f64 / (1 << 20) as f64,
+            if kv8 { "int8" } else { "fp16" },
+            t0.elapsed()
+        );
+
+        Engine {
+            eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
+            log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
+            log_floor: g.f(&a("attention.log_scale_floor")) as f32,
+            situ_beta: g.f(&a("activation.situ_beta")) as f32,
+            situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
+            wscale: g.f(&a("expert_weights_scale")) as f32,
+            softcap: g.f(&a("final_logit_softcapping")) as f32,
+            g,
+            gpu,
+            w,
+            pb: pbuf,
+            cs,
+            toks,
+            ctr,
+            act: RefCell::new(act),
+            kv_swa: RefCell::new(kv_swa),
+            kv_full: RefCell::new(kv_full),
+            swa_cap: Cell::new(cap0),
+            full_cap: Cell::new(cap0),
+            slot_kind,
+            tok_readback: RefCell::new(tok_readback),
+            logits_host: RefCell::new(vec![0.0; n_vocab]),
+            logits_early_host: RefCell::new(vec![0.0; n_vocab]),
+            layers,
+            loops,
+            tok_embd,
+            tok_norm,
+            output,
+            output_norm,
+            output_res_query,
+            ar,
+            kv8,
+            kvb,
+            ba: Default::default(),
+            chunk,
+            skip: Default::default(),
+            stop: Cell::new(usize::MAX),
+            done: Cell::new(0),
+            last_out: Default::default(),
+            last_mid: Default::default(),
+            max_ctx,
+            n_vocab,
+            loopcd: Cell::new(LoopCdConfig::default()),
+        }
+    }
+
+    fn ptrs(&self, kv_ptr: u64) -> DevPtrs {
+        DevPtrs {
+            w: self.w.ptr,
+            pb: self.pb.ptr,
+            act: self.act.borrow().ptr,
+            kv: kv_ptr,
+            cs: self.cs.ptr,
+            toks: self.toks.ptr,
+            ctr: self.ctr.ptr,
+        }
+    }
+
+    fn ptrs_default(&self) -> DevPtrs {
+        self.ptrs(self.kv_swa.borrow().ptr)
+    }
+
+    fn kv_slot(&self, slot: usize) -> (u32, u32, u32) {
+        let (swa, i) = self.slot_kind[slot];
+        let cap = if swa { self.swa_cap.get() } else { self.full_cap.get() };
+        (
+            (i * 2 * NKV * cap * HD) as u32,
+            ((i * 2 + 1) * NKV * cap * HD) as u32,
+            cap as u32,
+        )
+    }
+
+    pub fn kv_capacity(&self) -> usize {
+        if self.swa_cap.get() >= EXT {
+            self.full_cap.get()
+        } else {
+            self.swa_cap.get().min(self.full_cap.get())
+        }
+    }
+
+    pub fn kv_bytes(&self) -> usize {
+        self.kv_swa.borrow().len() + self.kv_full.borrow().len()
+    }
+
+    pub fn mem(&self) -> (usize, usize) {
+        (self.kv_bytes(), self.act.borrow().len())
+    }
+
+    pub fn reserve(&self, n: usize, headroom: bool) {
+        assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        let grow = |buf: &RefCell<Buf>, capc: &Cell<usize>, need: usize, limit: usize, nslots: usize| {
+            let old = capc.get();
+            if need <= old {
+                return;
+            }
+            let want = if headroom { need + (need / 16).max(64) } else { need };
+            let cap = (want.div_ceil(64) * 64).min(limit);
+            let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * self.kvb);
+            let ka = KvGrowArgs {
+                src_ptr: buf.borrow().ptr,
+                dst_ptr: nb.ptr,
+                old_cap: old as u32,
+                new_cap: cap as u32,
+                row_bytes: (HD * self.kvb) as u32,
+                pad: 0,
+            };
+            let p = self.ptrs_default();
+            self.gpu.launch("k_kv_grow", &p, &ka, (nslots * 2 * NKV, 1, 1), 256);
+            self.gpu.sync();
+            *buf.borrow_mut() = nb;
+            capc.set(cap);
+        };
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
+        grow(&self.kv_full, &self.full_cap, n, self.max_ctx, N_SLOT - n_swa);
+    }
+
+    pub fn ensure_batch(&self, t: usize) {
+        let t = t.div_ceil(64) * 64;
+        if t <= self.ba.get().cap {
+            return;
+        }
+        let nb = BArena::new(self.ar.total, t, self.kvb);
+        self.realloc_act(nb.end as usize * 4);
+        self.ba.set(nb);
+    }
+
+    pub fn release_batch(&self) {
+        if self.ba.get().cap == 0 {
+            return;
+        }
+        self.realloc_act(self.ar.total as usize * 4);
+        self.ba.set(BArena::default());
+    }
+
+    fn realloc_act(&self, bytes: usize) {
+        let nb = self.gpu.buffer(bytes);
+        self.gpu
+            .copy_d2d_async(&self.act.borrow(), 0, &nb, 0, self.ar.total as usize * 4);
+        self.gpu.sync();
+        *self.act.borrow_mut() = nb;
+    }
+
+    pub fn reset(&self) {
+        self.gpu.zero_async(&self.cs);
+        self.gpu.sync();
+    }
+
+    pub fn set_tokens(&self, start: usize, toks: &[u32]) {
+        let raw: Vec<u8> = toks.iter().flat_map(|&t| (t as i32).to_le_bytes()).collect();
+        self.gpu.upload_at(&self.toks, start * 4, &raw);
+    }
+
+    pub fn token_at(&self, i: usize) -> u32 {
+        let mut rb = self.tok_readback.borrow_mut();
+        self.gpu.download_at_async(&self.toks, i * 4, &mut rb, 4);
+        self.gpu.sync();
+        let b = rb.as_slice();
+        i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u32
+    }
+
+    pub fn fetch_logits(&self) -> Vec<f32> {
+        let mut buf = self.logits_host.borrow_mut();
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, self.n_vocab * 4) };
+        self.gpu
+            .download_at(&self.act.borrow(), self.ar.logits as usize * 4, bytes);
+        buf.clone()
+    }
+
+    pub fn fetch_logits_early(&self) -> Vec<f32> {
+        let mut buf = self.logits_early_host.borrow_mut();
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, self.n_vocab * 4) };
+        self.gpu
+            .download_at(&self.act.borrow(), self.ar.logits_early as usize * 4, bytes);
+        buf.clone()
+    }
+
+    pub fn arena(&self, off: u32, n: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; n];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, n * 4) };
+        self.gpu
+            .download_at(&self.act.borrow(), off as usize * 4, bytes);
+        v
+    }
+
+    // -------------------------------------------------------------------------
+    // Kernel dispatch helpers
+
+    #[inline]
+    fn go<T>(&self, cls: u32, name: &str, kv_ptr: u64, args: &T, grid: (usize, usize, usize), block: usize) {
+        if self.skip.get() & (1 << cls) != 0 {
+            return;
+        }
+        let p = self.ptrs(kv_ptr);
+        self.gpu.launch(name, &p, args, grid, block);
+    }
+
+    fn seg(w: &QW, in_off: u32, out_off: u32) -> Seg {
+        Seg {
+            w_lo: w.off as u32,
+            w_hi: (w.off >> 32) as u32,
+            row_bytes: w.row_bytes,
+            wtype: w.ty,
+            nrows: w.rows,
+            k: w.k,
+            in_off,
+            in2_off: -1,
+            norm_off: -1,
+            ss_off: -1,
+            ss_n: 0,
+            out_off,
+            ..Default::default()
+        }
+    }
+
+    fn seg_pb(off: u32, rows: u32, k: u32, in_off: u32, out_off: u32) -> Seg {
+        Seg {
+            w_lo: off,
+            w_hi: 0,
+            row_bytes: k * 2,
+            wtype: T_BF16,
+            nrows: rows,
+            k,
+            in_off,
+            in2_off: -1,
+            norm_off: -1,
+            ss_off: -1,
+            ss_n: 0,
+            out_off,
+            ..Default::default()
+        }
+    }
+
+    fn mv(&self, cls: u32, segs: &[Seg]) {
+        let mut a = MvArgs {
+            nseg: segs.len() as u32,
+            eps: self.eps,
+            ..Default::default()
+        };
+        let mut tg = 0u32;
+        for (i, s) in segs.iter().enumerate() {
+            a.seg[i] = *s;
+            a.seg[i].tg_start = tg;
+            tg += s.nrows.div_ceil(8);
+        }
+        self.go(cls, "k_mv", self.kv_swa.borrow().ptr, &a, (tg as usize, 1, 1), 128);
+    }
+
+    fn mix(&self, cls: u32, jobs: &[MixJob]) {
+        self.mix_t(cls, jobs, 1);
+    }
+
+    fn mix_t(&self, cls: u32, jobs: &[MixJob], t: usize) {
+        assert!(jobs.len() <= 2);
+        let mut ma = MixArgs {
+            njobs: jobs.len() as u32,
+            ..Default::default()
+        };
+        for (i, &j) in jobs.iter().enumerate() {
+            ma.jobs[i] = j;
+        }
+        self.go(cls, "k_mix", self.kv_swa.borrow().ptr, &ma, (jobs.len(), t, 1), 768);
+    }
+
+    fn mix_job(&self, states: &[usize], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32]) -> MixJob {
+        let offs: Vec<u32> = states.iter().map(|&s| Arena::vec(s)).collect();
+        self.mix_job_off(&offs, q_off, n_q, outs, norms, 0)
+    }
+
+    fn mix_job_off(&self, states: &[u32], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32], tstride: u32) -> MixJob {
+        let mut j = MixJob {
+            n_s: states.len() as u32,
+            n_q,
+            q_off,
+            eps: self.eps,
+            tstride,
+            ..Default::default()
+        };
+        assert!(states.len() <= 6);
+        for (i, &s) in states.iter().enumerate() {
+            j.s_off[i] = s;
+        }
+        for i in 0..4 {
+            j.norm_off[i] = -1;
+            j.ncopy[i] = [-1; 3];
+            j.hcopy[i] = [-1; 3];
+            j.hout[i] = -1;
+        }
+        j.hstride = (2 * E) as u32;
+        for (i, &o) in outs.iter().enumerate() {
+            j.out_off[i] = o;
+        }
+        for (i, &n) in norms.iter().enumerate() {
+            j.norm_off[i] = n;
+        }
+        j
+    }
+
+    fn ctrl_dec(&self, jobs: &[CtrlJob]) {
+        let ar = self.ar;
+        let segs: Vec<Seg> = jobs
+            .iter()
+            .map(|j| {
+                let c = ar.ctrlg.iter().position(|&o| o == j.out_off).unwrap();
+                Self::seg_pb(j.d_off, 64, (2 * E) as u32, ar.cat[c], j.out_off)
+            })
+            .collect();
+        self.mv(C_CTRLD, &segs);
+
+        let mut ca = CtrlArgs {
+            n_c: jobs.len() as u32,
+            ..Default::default()
+        };
+        for (i, &j) in jobs.iter().enumerate() {
+            ca.job[i] = j;
+        }
+        let nparts = E / 32;
+        self.go(C_CTRLA, "k_ctrl_apply", self.kv_swa.borrow().ptr, &ca, (nparts, jobs.len(), 1), 256);
+
+        // Separate k_norm avoids cross-SM L1 coherence hazards on CUDA and captures cleanly in CUDA Graphs
+        let mut na = NormArgs {
+            n: jobs.len() as u32,
+            nparts: nparts as u32,
+            eps: 1e-6,
+            tstride: 0,
+            ..Default::default()
+        };
+        let mut n_norm = 0usize;
+        for j in jobs {
+            if j.norm_w >= 0 {
+                na.job[n_norm] = NormJob {
+                    in_off: j.res_out,
+                    out_off: j.res_out,
+                    w_off: j.norm_w as u32,
+                    ss_off: j.ss_off,
+                };
+                n_norm += 1;
+            }
+        }
+        if n_norm > 0 {
+            na.n = n_norm as u32;
+            self.go(C_CTRLN, "k_norm", self.kv_swa.borrow().ptr, &na, (n_norm, 1, 1), 256);
+        }
+    }
+
+    fn split_kps(nk: usize) -> usize {
+        let target: usize = std::env::var("INK_SPLITS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(8);
+        KPS_CHUNK * nk.div_ceil(KPS_CHUNK * target).max(nk.div_ceil(KPS_CHUNK * MAX_SPLIT))
+    }
+
+    // -------------------------------------------------------------------------
+    // Decode step (with optional LoopCD early-exit pass-1 contrastive branch)
+
+    pub fn encode_step(&self, pos: usize, logits: bool, argmax: bool) {
+        assert!(pos < self.kv_capacity(), "K/V capacity exceeded: call reserve() first");
+        let ar = self.ar;
+        let ea = EmbedArgs {
+            emb_lo: self.tok_embd.off as u32,
+            emb_hi: (self.tok_embd.off >> 32) as u32,
+            row_bytes: self.tok_embd.row_bytes,
+            norm_off: self.tok_norm,
+            out0: Arena::vec(0),
+            out1: Arena::vec(0),
+            tok_index: pos as u32,
+            eps: self.eps,
+        };
+        self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (1, 1, 1), 256);
+
+        self.done.set(0);
+        let mut va = VecAlloc { next: 1, n: N_VEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+
+        for ip in 0..LOOP_START {
+            cur = self.layer(pos, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        let lcd = self.loopcd.get();
+        let do_loopcd = logits && lcd.enabled();
+
+        for pass in 0..N_PASS {
+            if pass > 0 {
+                cur = prelude;
+                blocks = prelude_blocks.clone();
+            }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = {
+                let mut p = vec![prelude];
+                if pass > 0 {
+                    p.push(bank.0);
+                    p.push(bank.1);
+                }
+                p
+            };
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer(pos, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, false);
+            }
+            bank = (*blocks.get(prelude_blocks.len() + 1).unwrap_or(&0), cur);
+
+            // LoopCD early-exit branch after pass 0 (read-only KV/CS on coda layers 18..23!)
+            if pass == 0 && do_loopcd {
+                let mut e_blocks = blocks.clone();
+                let mut e_cur = cur;
+                let mut e_va = VecAlloc { next: va.next, n: N_VEC };
+                let e_pinned = [prelude, bank.0, bank.1];
+                for ip in LOOP_END..N_PHYS {
+                    e_cur = self.layer(pos, ip, ip, e_cur, &mut e_blocks, None, &mut e_va, &e_pinned, true);
+                }
+                let mut est = e_blocks;
+                est.push(e_cur);
+                let j = self.mix_job(&est, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+                self.mix(C_OMIX, &[j]);
+                self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits_early)]);
+            }
+        }
+
+        for ip in LOOP_END..N_PHYS {
+            cur = self.layer(pos, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
+        }
+
+        if logits {
+            let mut st = blocks;
+            st.push(cur);
+            let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
+            self.mix(C_OMIX, &[j]);
+            self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+
+            // Static GPU-side LoopCD blend when greedy (keeps greedy decode 100% GPU-pipelined!)
+            if do_loopcd && !lcd.adaptive && argmax {
+                let la = LoopCdArgs {
+                    final_off: ar.logits,
+                    early_off: ar.logits_early,
+                    n: self.n_vocab as u32,
+                    omega: lcd.omega,
+                };
+                self.go(
+                    C_ARGMAX,
+                    "k_loopcd_blend",
+                    self.kv_swa.borrow().ptr,
+                    &la,
+                    (self.n_vocab.div_ceil(256), 1, 1),
+                    256,
+                );
+            }
+        }
+        if logits && argmax {
+            let nparts = 128u32;
+            let am = ArgmaxArgs {
+                logits_off: ar.logits,
+                n: self.n_vocab as u32,
+                part_off: ar.amax,
+                nparts,
+                out_index: pos as u32 + 1,
+                pad: [0; 3],
+            };
+            self.go(C_ARGMAX, "k_argmax1", self.kv_swa.borrow().ptr, &am, (nparts as usize, 1, 1), 1024);
+            self.go(C_ARGMAX, "k_argmax2", self.kv_swa.borrow().ptr, &am, (1, 1, 1), 32);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer(
+        &self,
+        pos: usize,
+        slot: usize,
+        ip: usize,
+        cur: usize,
+        blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>,
+        va: &mut VecAlloc,
+        pinned: &[usize],
+        ro_state: bool,
+    ) -> usize {
+        if !ro_state {
+            if self.done.get() >= self.stop.get() {
+                return cur;
+            }
+            self.done.set(self.done.get() + 1);
+        }
+        let l = &self.layers[ip];
+        let ar = self.ar;
+        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let cs_slot = (slot * NCH * 3) as u32;
+
+        // ---- attention inputs
+        let norms: [i32; 3] = if l.swa {
+            [l.attn_norm; 3]
+        } else {
+            [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm]
+        };
+        let mut st = blocks.clone();
+        st.push(cur);
+        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
+        let xin: [u32; 3];
+        if let Some(lw) = ctl {
+            let (b0, b1) = msg.unwrap();
+            let mut ja = self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &[]);
+            if l.swa {
+                ja.ncopy[0] = [ar.cat[0] as i32, ar.cat[1] as i32, ar.cat[2] as i32];
+            } else {
+                for j in 0..3 {
+                    ja.ncopy[j][0] = ar.cat[j] as i32;
+                }
+            }
+            let mut jm = self.mix_job(&[b0, b1], lw.msg_query as i32, 4, &ar.msg, &[]);
+            for j in 0..4 {
+                jm.ncopy[j][0] = (ar.cat[j] + E as u32) as i32;
+            }
+            self.mix(C_MIXA, &[ja, jm]);
+            let mut cj = Vec::with_capacity(3);
+            for j in 0..3 {
+                let u = if l.swa { ar.inp[0] } else { ar.inp[j] };
+                cj.push(CtrlJob {
+                    u_off: u,
+                    m_off: ar.msg[j],
+                    d_off: lw.down[j],
+                    out_off: ar.ctrlg[j],
+                    gain_off: lw.gain[j],
+                    forget_off: lw.forget[j],
+                    res_out: ar.cin[j],
+                    ss_off: ar.ssp[j],
+                    norm_w: norms[j],
+                    ctr: 8 + j as u32,
+                });
+            }
+            self.ctrl_dec(&cj);
+            xin = ar.cin;
+        } else {
+            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
+            self.mix(C_MIXA, &[self.mix_job(&st, l.attn_res_query, nq, &ar.inp[..nq as usize], &nn)]);
+            xin = if l.swa { [ar.inp[0]; 3] } else { [ar.inp[0], ar.inp[1], ar.inp[2]] };
+        }
+
+        // ---- QKV + gate + rel + sink (+ dynamic conv taps on full layers)
+        let mut segs = vec![
+            Self::seg(&l.wq, xin[0], ar.q),
+            Self::seg(&l.wgate, xin[0], ar.gate),
+            Self::seg(&l.wrel, xin[0], ar.rel),
+            Self::seg(&l.wsink, xin[0], ar.sink),
+            Self::seg(&l.wk, xin[1], ar.k),
+            Self::seg(&l.wv, xin[2], ar.v),
+        ];
+        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
+            segs.push(Self::seg(kp, xin[1], ar.kdyn));
+            segs.push(Self::seg(vp, xin[2], ar.vdyn));
+        }
+        self.mv(C_QKV, &segs);
+
+        // ---- Flash-Decoding split-K attention + combine
+        let (kb, vb, kcap) = self.kv_slot(slot);
+        let tau = if l.swa {
+            1.0
+        } else {
+            1.0 + self.log_alpha * (((pos + 1) as f32 / self.log_floor).max(1.0)).ln()
+        };
+        let nkeys = if l.swa { (pos + 1).min(EXT) } else { pos + 1 };
+        let kps = Self::split_kps(nkeys);
+        let nsplit = nkeys.div_ceil(kps);
+        let kv_ptr = if l.swa {
+            self.kv_swa.borrow().ptr
+        } else {
+            self.kv_full.borrow().ptr
+        };
+        let aa = AttnArgs {
+            pos: pos as u32,
+            nkeys: nkeys as u32,
+            first_pos: (pos + 1 - nkeys) as u32,
+            ring: l.swa as u32,
+            cap: kcap,
+            k_base: kb,
+            v_base: vb,
+            cs_off: cs_slot,
+            q_off: ar.q,
+            k_off: ar.k,
+            v_off: ar.v,
+            r_off: ar.rel,
+            sink_off: ar.sink,
+            kdyn_off: if l.swa { -1 } else { ar.kdyn as i32 },
+            vdyn_off: if l.swa { -1 } else { ar.vdyn as i32 },
+            part_off: ar.part,
+            kconv_w: l.k_conv,
+            vconv_w: l.v_conv,
+            qclip_w: l.q_clip,
+            relclip_w: l.rel_clip,
+            relbias_w: l.rel_bias,
+            tau,
+            kps: kps as u32,
+            nsplit: nsplit as u32,
+            ctr: 0,
+            gate_off: ar.gate,
+            out_off: ar.attn_g,
+            pad: 1u32 | ((ro_state as u32) << 1),
+            sp0: 0,
+            noown: 0,
+            gstr: kcap * HD as u32,
+            istr: HD as u32,
+            idx0: 0,
+            lastbias: 0.0,
+        };
+        self.go(C_ATTN, "k_attn", kv_ptr, &aa, (nsplit, NKV, 1), 128);
+        let ca = CombineArgs {
+            part_off: ar.part,
+            nsplit: nsplit as u32,
+            gate_off: ar.gate,
+            out_off: ar.attn_g,
+        };
+        self.go(C_COMB, "k_attn_combine", kv_ptr, &ca, (NH, 1, 1), 128);
+
+        // ---- Output projection + post-conv + residual
+        let block_start = ip % BLOCK == 0;
+        let mut live: Vec<usize> = blocks.clone();
+        live.push(cur);
+        live.extend_from_slice(pinned);
+        let mid = va.alloc(&live);
+        let mut so = Self::seg(&l.wo, ar.attn_g, Arena::vec(mid));
+        so.epi = if ro_state { 2 } else { 1 };
+        so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
+        so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32;
+        so.convw_off = l.attn_post_conv;
+        self.mv(C_WO, &[so]);
+        if block_start {
+            blocks.push(cur);
+        }
+
+        // ---- FFN input
+        let mut st = blocks.clone();
+        st.push(mid);
+        let x_off = if let Some(lw) = ctl {
+            let mut jf = self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[]);
+            jf.ncopy[0][0] = ar.cat[3] as i32;
+            self.mix(C_MIXF, &[jf]);
+            self.ctrl_dec(&[CtrlJob {
+                u_off: ar.fin,
+                m_off: ar.msg[3],
+                d_off: lw.down[3],
+                out_off: ar.ctrlg[3],
+                gain_off: lw.gain[3],
+                forget_off: lw.forget[3],
+                res_out: ar.finc,
+                ss_off: ar.ssp[3],
+                norm_w: l.ffn_norm as i32,
+                ctr: 11,
+            }]);
+            ar.finc
+        } else {
+            self.mix(C_MIXF, &[self.mix_job(&st, l.ffn_res_query as i32, 1, &[ar.fin], &[l.ffn_norm as i32])]);
+            ar.fin
+        };
+
+        // ---- Router + top-k + MoE experts
+        let sel = if ro_state {
+            ar.sel
+        } else {
+            ar.sel_log + ((self.done.get() - 1) * 16) as u32
+        };
+        self.mv(C_ROUTER, &[Self::seg_pb(l.router, NEXP as u32, E as u32, x_off, ar.rlog)]);
+        let mut live: Vec<usize> = blocks.clone();
+        live.push(mid);
+        live.extend_from_slice(pinned);
+        let out = va.alloc(&live);
+        let ma = MoeArgs {
+            logits_off: ar.rlog,
+            bias_off: l.exp_bias,
+            sel_off: sel,
+            x_off,
+            norm_off: -1,
+            ss_off: -1,
+            ss_n: 0,
+            eps: self.eps,
+            gu_lo: l.gu.off as u32,
+            gu_hi: (l.gu.off >> 32) as u32,
+            gu_expert_bytes: l.gu.expert_bytes as u32,
+            gu_row_bytes: l.gu.row_bytes,
+            act_off: ar.act,
+            wscale: self.wscale,
+            beta: self.situ_beta,
+            lbeta: self.situ_lbeta,
+            dn_lo: l.dn.off as u32,
+            dn_hi: (l.dn.off >> 32) as u32,
+            dn_expert_bytes: l.dn.expert_bytes as u32,
+            dn_row_bytes: l.dn.row_bytes,
+            dn_type: l.dn.ty,
+            out_off: Arena::vec(out),
+            res_off: Arena::vec(mid) as i32,
+            cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+            convw_off: l.ffn_post_conv,
+            pad: [ro_state as u32, 0, 0],
+        };
+        self.go(C_TOPK, "k_topk", kv_ptr, &ma, (1, 1, 1), 32);
+        self.go(C_GU, "k_moe_gu", kv_ptr, &ma, (FF / 4, TOPK, 1), 128);
+        self.go(C_DOWN, "k_moe_down", kv_ptr, &ma, (E / 4, 1, 1), 64);
+
+        if !ro_state {
+            self.last_out.set(out);
+            self.last_mid.set(mid);
+        }
+        out
+    }
+
+    // -------------------------------------------------------------------------
+    // Batched WMMA Tensor Core prefill
+
+    fn gseg(w: &QW, in_off: u32, out_off: u32) -> GSeg {
+        GSeg {
+            w_lo: w.off as u32,
+            w_hi: (w.off >> 32) as u32,
+            row_bytes: w.row_bytes,
+            wtype: w.ty,
+            nrows: w.rows,
+            k: w.k,
+            in_off,
+            out_off,
+            ldo: w.rows,
+            ..Default::default()
+        }
+    }
+
+    fn gemm(&self, cls: u32, segs: &[GSeg], t: usize) {
+        let mut a = GemmArgs {
+            nseg: segs.len() as u32,
+            t: t as u32,
+            ..Default::default()
+        };
+        let mut tiles = 0u32;
+        for (i, &sg) in segs.iter().enumerate() {
+            a.seg[i] = sg;
+            a.seg[i].tile_start = tiles;
+            tiles += sg.nrows.div_ceil(64);
+        }
+        self.go(
+            cls,
+            "k_gemm",
+            self.kv_swa.borrow().ptr,
+            &a,
+            (tiles as usize, t.div_ceil(32), 1),
+            128,
+        );
+    }
+
+    fn ctrl_b(&self, lw: &LoopW, jobs: &[(usize, u32, u32, u32, u32)], t: usize) {
+        let b = self.ba.get();
+        let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
+            w_lo: off,
+            w_hi: 0,
+            row_bytes: k * 2,
+            wtype: T_BF16,
+            nrows: rows,
+            k,
+            in_off,
+            out_off: out,
+            ldo: rows,
+            wsrc: 1,
+            in2,
+            ..Default::default()
+        };
+        let down: Vec<GSeg> = jobs
+            .iter()
+            .map(|&(c, _, _, _, _)| pb(lw.down[c], 64, (2 * E) as u32, b.cat_u[c], b.cat_m[c], b.ctrlg[c]))
+            .collect();
+        self.gemm(C_CTRLD, &down, t);
+
+        let mut gf = Vec::with_capacity(jobs.len() * 2);
+        for &(c, _, _, _, _) in jobs {
+            gf.push(pb(lw.gain[c], E as u32, 64, b.ctrlg[c], 0, b.gain_o[c]));
+            gf.push(pb(lw.forget[c], E as u32, 64, b.ctrlg[c], 0, b.forget_o[c]));
+        }
+        self.gemm(C_CTRLA, &gf, t);
+
+        let mut a = CtrlBArgs {
+            n: jobs.len() as u32,
+            ..Default::default()
+        };
+        for (i, &(c, u, m, out, nw)) in jobs.iter().enumerate() {
+            a.job[i] = CtrlBJob {
+                u_off: u,
+                m_off: m,
+                g_off: b.gain_o[c],
+                f_off: b.forget_o[c],
+                out_off: out,
+                norm_w: nw,
+                h_off: -1,
+                nof32: 0,
+            };
+        }
+        self.go(C_CTRLN, "k_ctrl_apply_b", self.kv_swa.borrow().ptr, &a, (t, jobs.len(), 1), 256);
+    }
+
+    pub fn encode_prefill(&self, p0: usize, t: usize, logits: bool, argmax: bool) {
+        assert!(t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(), "K/V capacity exceeded");
+        assert!(t <= self.ba.get().cap, "batch arena not allocated");
+        let b = self.ba.get();
+        let ea = EmbedArgs {
+            emb_lo: self.tok_embd.off as u32,
+            emb_hi: (self.tok_embd.off >> 32) as u32,
+            row_bytes: self.tok_embd.row_bytes,
+            norm_off: self.tok_norm,
+            out0: b.vec(0),
+            out1: b.vec(0),
+            tok_index: p0 as u32,
+            eps: self.eps,
+        };
+        self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (t, 1, 1), 256);
+
+        let mut va = VecAlloc { next: 1, n: B_NVEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+
+        for ip in 0..LOOP_START {
+            cur = self.layer_b(p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..N_PASS {
+            if pass > 0 {
+                cur = prelude;
+                blocks = prelude_blocks.clone();
+            }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = {
+                let mut p = vec![prelude];
+                if pass > 0 {
+                    p.push(bank.0);
+                    p.push(bank.1);
+                }
+                p
+            };
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer_b(p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+            }
+            bank = (blocks[prelude_blocks.len() + 1], cur);
+        }
+        for ip in LOOP_END..N_PHYS {
+            cur = self.layer_b(p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+
+        if logits {
+            let ar = self.ar;
+            let last = ((t - 1) * E) as u32;
+            let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v) + last).collect();
+            st.push(b.vec(cur) + last);
+            let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
+            self.mix(C_OMIX, &[j]);
+            self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            if argmax {
+                let nparts = 128u32;
+                let am = ArgmaxArgs {
+                    logits_off: ar.logits,
+                    n: self.n_vocab as u32,
+                    part_off: ar.amax,
+                    nparts,
+                    out_index: (p0 + t) as u32,
+                    pad: [0; 3],
+                };
+                self.go(C_ARGMAX, "k_argmax1", self.kv_swa.borrow().ptr, &am, (nparts as usize, 1, 1), 1024);
+                self.go(C_ARGMAX, "k_argmax2", self.kv_swa.borrow().ptr, &am, (1, 1, 1), 32);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_b(
+        &self,
+        p0: usize,
+        t: usize,
+        slot: usize,
+        ip: usize,
+        cur: usize,
+        blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>,
+        va: &mut VecAlloc,
+        pinned: &[usize],
+    ) -> usize {
+        let l = &self.layers[ip];
+        let b = self.ba.get();
+        let vo = |i: usize| b.vec(i);
+        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let cs_slot = (slot * NCH * 3) as u32;
+        let tt = t as u32;
+        let es = E as u32;
+
+        // ---- attention inputs
+        let norms: [i32; 3] = if l.swa {
+            [l.attn_norm; 3]
+        } else {
+            [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm]
+        };
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect();
+        st.push(vo(cur));
+        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
+        let xin: [u32; 3];
+        if let Some(lw) = ctl {
+            let (b0, b1) = msg.unwrap();
+            let mut ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &[], es);
+            let mut jm = self.mix_job_off(&[vo(b0), vo(b1)], lw.msg_query as i32, 4, &b.msg, &[], es);
+            if l.swa {
+                ja.ncopy[0] = [b.cat_u[0] as i32, b.cat_u[1] as i32, b.cat_u[2] as i32];
+            } else {
+                for j in 0..3 {
+                    ja.ncopy[j][0] = b.cat_u[j] as i32;
+                }
+            }
+            for j in 0..4 {
+                jm.ncopy[j][0] = b.cat_m[j] as i32;
+            }
+            self.mix_t(C_MIXA, &[ja, jm], t);
+            let jobs: Vec<(usize, u32, u32, u32, u32)> = (0..3)
+                .map(|j| (j, if l.swa { b.inp[0] } else { b.inp[j] }, b.msg[j], b.cin[j], norms[j] as u32))
+                .collect();
+            self.ctrl_b(lw, &jobs, t);
+            xin = b.cin;
+        } else {
+            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
+            let ja = self.mix_job_off(&st, l.attn_res_query, nq, &b.inp[..nq as usize], &nn, es);
+            self.mix_t(C_MIXA, &[ja], t);
+            xin = if l.swa { [b.inp[0]; 3] } else { [b.inp[0], b.inp[1], b.inp[2]] };
+        }
+
+        // ---- QKV projections
+        let mut segs = vec![
+            Self::gseg(&l.wq, xin[0], b.q),
+            Self::gseg(&l.wgate, xin[0], b.gate),
+            Self::gseg(&l.wrel, xin[0], b.rel),
+            Self::gseg(&l.wsink, xin[0], b.sink),
+            Self::gseg(&l.wk, xin[1], b.k),
+            Self::gseg(&l.wv, xin[2], b.v),
+        ];
+        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
+            segs.push(Self::gseg(kp, xin[1], b.kdyn));
+            segs.push(Self::gseg(vp, xin[2], b.vdyn));
+        }
+        self.gemm(C_QKV, &segs, t);
+
+        // ---- KV prep + sliding-window scratch sync
+        let (kb, vb, kcap) = self.kv_slot(slot);
+        let scap = (EXT + b.cap + 2 * KGUARD) as u32;
+        let (pk, pv, cap, kpos0) = if l.swa {
+            (b.sk * (4 / self.kvb) as u32, b.sv * (4 / self.kvb) as u32, scap, p0 as i32 - (EXT + KGUARD) as i32)
+        } else {
+            (kb, vb, kcap, 0)
+        };
+        let kcopy = |n: usize, pos0: usize, to_ring: u32| {
+            let a = KvCopyArgs {
+                n: n as u32,
+                pos0: pos0 as u32,
+                ring_k: kb,
+                ring_v: vb,
+                cap: kcap,
+                sk_off: b.sk,
+                sv_off: b.sv,
+                scap,
+                kpos0,
+                to_ring,
+                pad: [0; 2],
+            };
+            self.go(C_KVPREP, "k_kvcopy", self.kv_swa.borrow().ptr, &a, (n, NKV, 1), 32);
+        };
+        let kv_ptr = if l.swa {
+            if p0 > 0 {
+                kcopy(p0.min(EXT), p0 - p0.min(EXT), 0);
+            }
+            self.act.borrow().ptr
+        } else {
+            self.kv_full.borrow().ptr
+        };
+        let ka = KvPrepArgs {
+            t: tt,
+            p0: p0 as u32,
+            ring: 0,
+            cap,
+            k_base: pk,
+            v_base: pv,
+            cs_off: cs_slot,
+            q_off: b.q,
+            k_off: b.k,
+            v_off: b.v,
+            r_off: b.rel,
+            kdyn_off: if l.swa { -1 } else { b.kdyn as i32 },
+            vdyn_off: if l.swa { -1 } else { b.vdyn as i32 },
+            qp_off: b.qp,
+            rp_off: b.rp,
+            qhalf: 0,
+            kconv_w: l.k_conv,
+            vconv_w: l.v_conv,
+            qclip_w: l.q_clip,
+            relclip_w: l.rel_clip,
+            log_alpha: self.log_alpha,
+            log_floor: self.log_floor,
+            is_full: (!l.swa) as u32,
+            kpos0,
+        };
+        self.go(C_KVPREP, "k_kvprep_b", kv_ptr, &ka, (t, NKV, 1), 128);
+        if l.swa {
+            kcopy(t.min(EXT), p0 + t - t.min(EXT), 1);
+        }
+        let su_k = StateArgs { x_off: b.k, ldx: (NKV * HD) as u32, cs_off: cs_slot, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
+        self.go(C_KVPREP, "k_state_upd", kv_ptr, &su_k, (NKV * HD / 256, 1, 1), 256);
+        let su_v = StateArgs { x_off: b.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
+        self.go(C_KVPREP, "k_state_upd", kv_ptr, &su_v, (NKV * HD / 256, 1, 1), 256);
+
+        // ---- Causal batched attention
+        let aa = AttnBArgs {
+            t: tt,
+            p0: p0 as u32,
+            ring: 0,
+            cap,
+            k_base: pk,
+            v_base: pv,
+            window: if l.swa { EXT as u32 } else { 0 },
+            qp_off: b.qp,
+            rp_off: b.rp,
+            sink_off: b.sink,
+            gate_off: b.gate,
+            out_off: b.attn_g,
+            relbias_w: l.rel_bias,
+            ghalf: 0,
+            kpos0,
+            pad: 0,
+        };
+        self.go(C_ATTN, "k_attn_b", kv_ptr, &aa, (t.div_ceil(8), NKV, 1), 128);
+
+        // ---- Output projection + post-conv + residual
+        self.gemm(C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
+        let block_start = ip % BLOCK == 0;
+        let mut live: Vec<usize> = blocks.clone();
+        live.push(cur);
+        live.extend_from_slice(pinned);
+        let mid = va.alloc(&live);
+        let cv = ConvBArgs {
+            y_off: b.wo_y,
+            ldy: es,
+            res_off: vo(cur),
+            out_off: vo(mid),
+            cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
+            convw_off: l.attn_post_conv,
+            has_res: (!block_start) as u32,
+            pad: 0,
+        };
+        self.go(C_WOPOST, "k_postconv_b", kv_ptr, &cv, (E / 256, t, 1), 256);
+        let su_o = StateArgs { x_off: b.wo_y, ldx: es, cs_off: cs_slot + (2 * NKV * HD * 3) as u32, nch: es, t: tt, pad: [0; 3] };
+        self.go(C_WOPOST, "k_state_upd", kv_ptr, &su_o, (E / 256, 1, 1), 256);
+        if block_start {
+            blocks.push(cur);
+        }
+
+        // ---- FFN input
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect();
+        st.push(vo(mid));
+        let x = if let Some(lw) = ctl {
+            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[], es);
+            jf.ncopy[0][0] = b.cat_u[3] as i32;
+            self.mix_t(C_MIXF, &[jf], t);
+            self.ctrl_b(lw, &[(3, b.fin, b.msg[3], b.finc, l.ffn_norm)], t);
+            b.finc
+        } else {
+            let jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[b.fin], &[l.ffn_norm as i32], es);
+            self.mix_t(C_MIXF, &[jf], t);
+            b.fin
+        };
+
+        // ---- Router + top-k + counting sort + MoE grouped WMMA GEMM
+        let rs = GSeg {
+            w_lo: l.router,
+            w_hi: 0,
+            row_bytes: es * 2,
+            wtype: T_BF16,
+            nrows: NEXP as u32,
+            k: es,
+            in_off: x,
+            out_off: b.rlog,
+            ldo: NEXP as u32,
+            wsrc: 1,
+            ..Default::default()
+        };
+        self.gemm(C_ROUTER, &[rs], t);
+        let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
+        self.go(C_TOPK, "k_topk_b", kv_ptr, &ta, (t, 1, 1), 32);
+        let tile = 32usize;
+        let ra = RouteArgs {
+            sel_off: b.sel,
+            t: tt,
+            perm_off: b.perm,
+            inv_off: b.inv,
+            tiles_off: b.tiles,
+            ntiles_off: b.ntiles,
+            tile: tile as u32,
+            pad: 0,
+        };
+        self.go(C_TOPK, "k_moe_route", kv_ptr, &ra, (1, 1, 1), 1024);
+
+        let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
+        let gu = MoeGemmArgs {
+            w_lo: l.gu.off as u32,
+            w_hi: (l.gu.off >> 32) as u32,
+            expert_bytes: l.gu.expert_bytes as u32,
+            row_bytes: l.gu.row_bytes,
+            wtype: l.gu.ty,
+            nrows: (2 * FF) as u32,
+            k: es,
+            x_off: x,
+            gather: 1,
+            perm_off: b.perm,
+            tiles_off: b.tiles,
+            ntiles_off: b.ntiles,
+            out_off: b.act,
+            ldo: FF as u32,
+            situ: 1,
+            pad: 0,
+            beta: self.situ_beta,
+            lbeta: self.situ_lbeta,
+            pad2: [0.0; 2],
+        };
+        self.go(C_GU, "k_moe_gemm", kv_ptr, &gu, (FF / 32, max_tiles, 1), 128);
+
+        let dn = MoeGemmArgs {
+            w_lo: l.dn.off as u32,
+            w_hi: (l.dn.off >> 32) as u32,
+            expert_bytes: l.dn.expert_bytes as u32,
+            row_bytes: l.dn.row_bytes,
+            wtype: l.dn.ty,
+            nrows: es,
+            k: FF as u32,
+            x_off: b.act,
+            gather: 0,
+            perm_off: b.perm,
+            tiles_off: b.tiles,
+            ntiles_off: b.ntiles,
+            out_off: b.yd,
+            ldo: es,
+            situ: 0,
+            pad: 0,
+            beta: 0.0,
+            lbeta: 0.0,
+            pad2: [0.0; 2],
+        };
+        self.go(C_DOWN, "k_moe_gemm", kv_ptr, &dn, (E / 64, max_tiles, 1), 128);
+
+        let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y };
+        self.go(C_DOWN, "k_moe_comb_b", kv_ptr, &ca, (E / 256, t, 1), 256);
+
+        let mut live: Vec<usize> = blocks.clone();
+        live.push(mid);
+        live.extend_from_slice(pinned);
+        let out = va.alloc(&live);
+        let cv = ConvBArgs {
+            y_off: b.ffn_y,
+            ldy: es,
+            res_off: vo(mid),
+            out_off: vo(out),
+            cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+            convw_off: l.ffn_post_conv,
+            has_res: 1,
+            pad: 0,
+        };
+        self.go(C_FFNPOST, "k_postconv_b", kv_ptr, &cv, (E / 256, t, 1), 256);
+        let su_f = StateArgs { x_off: b.ffn_y, ldx: es, cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32, nch: es, t: tt, pad: [0; 3] };
+        self.go(C_FFNPOST, "k_state_upd", kv_ptr, &su_f, (E / 256, 1, 1), 256);
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::mem::size_of;
+
+    #[test]
+    fn test_cuda_abi_struct_sizes() {
+        // Verify every #[repr(C)] kernel argument struct matches src/kernels.cu & src/prefill.cu
+        // and fits well within CUDA's 4096-byte legacy kernel-param limit (with 56-byte DevPtrs).
+        assert_eq!(size_of::<DevPtrs>(), 56);
+        assert_eq!(size_of::<EmbedArgs>(), 32);
+        assert_eq!(size_of::<MixJob>(), 200);
+        assert_eq!(size_of::<MixArgs>(), 16 + 2 * 200);
+        assert_eq!(size_of::<Seg>(), 80);
+        assert_eq!(size_of::<MvArgs>(), 32 + 12 * 80);
+        assert_eq!(size_of::<NormJob>(), 16);
+        assert_eq!(size_of::<NormArgs>(), 16 + 4 * 16);
+        assert_eq!(size_of::<CtrlJob>(), 40);
+        assert_eq!(size_of::<CtrlArgs>(), 16 + 4 * 40);
+        assert_eq!(size_of::<AttnArgs>(), 34 * 4);
+        assert_eq!(size_of::<CombineArgs>(), 16);
+        assert_eq!(size_of::<MoeArgs>(), 28 * 4);
+        assert_eq!(size_of::<ArgmaxArgs>(), 32);
+        assert_eq!(size_of::<KvGrowArgs>(), 32);
+        assert_eq!(size_of::<LoopCdArgs>(), 16);
+        assert_eq!(size_of::<GSeg>(), 48);
+        assert_eq!(size_of::<GemmArgs>(), 16 + 10 * 48);
+        assert_eq!(size_of::<MoeGemmArgs>(), 80);
+        assert_eq!(size_of::<TopkBArgs>(), 32);
+        assert_eq!(size_of::<RouteArgs>(), 32);
+        assert_eq!(size_of::<MoeCombArgs>(), 16);
+        assert_eq!(size_of::<ConvBArgs>(), 32);
+        assert_eq!(size_of::<StateArgs>(), 32);
+        assert_eq!(size_of::<KvCopyArgs>(), 48);
+        assert_eq!(size_of::<KvPrepArgs>(), 24 * 4);
+        assert_eq!(size_of::<AttnBArgs>(), 16 * 4);
+        assert_eq!(size_of::<CtrlBJob>(), 32);
+        assert_eq!(size_of::<CtrlBArgs>(), 16 + 4 * 32);
+
+        // Max param payload (DevPtrs + MvArgs) must stay << 4096 bytes
+        assert!(size_of::<DevPtrs>() + size_of::<MvArgs>() < 2048);
+    }
+
+    #[test]
+    fn test_loop_slot_mapping() {
+        assert_eq!(N_SLOT, 48);
+        assert_eq!(slot_of(0, 0), 0);
+        assert_eq!(slot_of(0, 6), 6);
+        assert_eq!(slot_of(1, 6), 24);
+        assert_eq!(slot_of(2, 6), 36);
+        assert_eq!(slot_of(2, 17), 47);
+        assert_eq!(slot_of(0, 23), 23);
+    }
+}
