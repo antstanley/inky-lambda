@@ -55,7 +55,7 @@ impl Default for InferenceRequest {
             loopcd_omega: 0.0,
             loopcd_adaptive: false,
             raw: false,
-            include_thinking: false,
+            include_thinking: true,
         }
     }
 }

@@ -37,7 +37,15 @@ pub fn ensure_model_local(model_path: &str, s3_uri: Option<&str>) -> Result<(Str
     eprintln!("[inky-lambda] downloading model from {uri} -> {model_path}...");
     let status = if Command::new("s5cmd").arg("version").output().is_ok() {
         Command::new("s5cmd")
-            .args(["--numworkers", "32", "cp", uri, model_path])
+            .args([
+                "cp",
+                "--concurrency",
+                "32",
+                "--part-size",
+                "64",
+                uri,
+                model_path,
+            ])
             .status()
             .map_err(|e| format!("failed to spawn s5cmd: {e}"))?
     } else {
@@ -169,7 +177,7 @@ pub fn parse_inference_event(body: &str, default_effort: &str) -> Result<EventKi
         include_thinking: payload
             .get("include_thinking")
             .and_then(JsonValue::as_bool)
-            .unwrap_or(false),
+            .unwrap_or(true),
     };
     Ok(EventKind::Generate(req))
 }
@@ -318,6 +326,7 @@ impl HttpResponse {
 fn read_http_body<R: BufRead>(
     reader: &mut R,
     headers: &[(String, String)],
+    eof_delimited: bool,
 ) -> Result<Vec<u8>, String> {
     let chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
@@ -347,18 +356,27 @@ fn read_http_body<R: BufRead>(
         }
         return Ok(out);
     }
-    let content_len = headers
+    if let Some(content_len) = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let mut body = vec![0u8; content_len];
-    if content_len > 0 {
-        reader
-            .read_exact(&mut body)
-            .map_err(|e| format!("body read: {e}"))?;
+    {
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader
+                .read_exact(&mut body)
+                .map_err(|e| format!("body read: {e}"))?;
+        }
+        return Ok(body);
     }
-    Ok(body)
+    if eof_delimited {
+        let mut body = Vec::new();
+        reader
+            .read_to_end(&mut body)
+            .map_err(|e| format!("body read_to_end: {e}"))?;
+        return Ok(body);
+    }
+    Ok(Vec::new())
 }
 
 fn http_request(
@@ -418,7 +436,7 @@ fn http_request(
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
-    let resp_body = read_http_body(&mut reader, &headers)?;
+    let resp_body = read_http_body(&mut reader, &headers, true)?;
     Ok(HttpResponse {
         status,
         headers,
@@ -618,7 +636,7 @@ pub fn run_http_server(
                     headers.push((k.trim().to_string(), v.trim().to_string()));
                 }
             }
-            let body = read_http_body(&mut reader, &headers).unwrap_or_default();
+            let body = read_http_body(&mut reader, &headers, false).unwrap_or_default();
             let mut stream = reader.into_inner();
             match (method, path) {
                 ("GET", "/health") | ("GET", "/info") => {
