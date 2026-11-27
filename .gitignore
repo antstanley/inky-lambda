@@ -9,3 +9,5 @@
 *.ptx
 .DS_Store
 *.swp
+*.pem
+.last-instance.json

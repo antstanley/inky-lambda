@@ -23,12 +23,28 @@ Replacing a 10–15 GB Python + PyTorch + vLLM container with a zero-dependency 
 
 ## Quickstart on an AWS Spot GPU EC2 Instance
 
-```bash
-git clone https://github.com/antstanley/inky-lambda.git
-cd inky-lambda
+### 1. Launch a Spot GPU Box (with Automatic Fallback)
 
-# Bootstrap Rust/CUDA check & release build (override arch for fast dev rebuilds with INKY_CUDA_ARCH=sm_89)
-bash tools/ec2_setup.sh
+```bash
+# Automatically falls back across g6e.xlarge -> g5.xlarge -> g6.xlarge -> g5.2xlarge -> g6.2xlarge -> g4dn.xlarge
+./deploy/ec2/launch.sh --region eu-west-1 --key-name my-key --key-file /path/to/my-key.pem
+
+# Or reuse an existing EC2 launch template / force a specific GPU:
+./deploy/ec2/launch.sh --region eu-west-1 --template devbox --type g5.xlarge
+
+# Tear down cleanly when done (reads gitignored .last-instance.json):
+./deploy/ec2/terminate.sh
+```
+
+`deploy/ec2/user-data.sh` formats & mounts the local NVMe instance store at `/mnt/nvme` (`~/work`), installs Rust, and clones this repo automatically.
+
+### 2. Build & Benchmark on the Instance
+
+```bash
+cd ~/work/inky-lambda
+
+# Bootstrap Rust/CUDA check & release build (use DEV_FAST=1 for fast single-arch dev rebuilds)
+DEV_FAST=1 bash tools/ec2_setup.sh
 
 # Probe detected GPU and VRAM recommendations
 ./target/release/inky-lambda info
