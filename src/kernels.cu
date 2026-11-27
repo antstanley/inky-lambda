@@ -222,12 +222,23 @@ __device__ __forceinline__ void dot_q4k(const uint8_t* const* w, int nb, const f
             const uint8_t* sc8 = (const uint8_t*)sc16;
             const uint8_t* q1_p = b->qs + 32 * iq + 8 * ir;
             const uint8_t* q2_p = q1_p + 64;
+            // block_q4_K is 144B (16B-aligned) and qs starts at offset 16 -> q1_p/q2_p are 8B-aligned.
+            const uint2 q1v = *(const uint2*)q1_p;
+            const uint2 q2v = *(const uint2*)q2_p;
+            const uint16_t q1a[4] = {
+                (uint16_t)(q1v.x & 0xFFFFu), (uint16_t)(q1v.x >> 16),
+                (uint16_t)(q1v.y & 0xFFFFu), (uint16_t)(q1v.y >> 16)
+            };
+            const uint16_t q2a[4] = {
+                (uint16_t)(q2v.x & 0xFFFFu), (uint16_t)(q2v.x >> 16),
+                (uint16_t)(q2v.y & 0xFFFFu), (uint16_t)(q2v.y >> 16)
+            };
             float a10 = 0.0f, a11 = 0.0f, a12 = 0.0f, a13 = 0.0f;
             float a20 = 0.0f, a21 = 0.0f, a22 = 0.0f, a23 = 0.0f;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint16_t q1 = ld_u16(q1_p + 2 * i);
-                const uint16_t q2 = ld_u16(q2_p + 2 * i);
+                const uint16_t q1 = q1a[i];
+                const uint16_t q2 = q2a[i];
                 a10 += yl[2 * i + 0] * (float)(q1 & 0x000Fu);
                 a11 += yl[2 * i + 1] * (float)(q1 & 0x0F00u);
                 a12 += yl[2 * i + 8] * (float)(q1 & 0x00F0u);
@@ -289,11 +300,12 @@ __device__ __forceinline__ void dot_bf16(const uint8_t* const* w, int K, const f
         const float4 xb = *(const float4*)(x + i + 4);
         #pragma unroll
         for (int row = 0; row < NR; ++row) {
-            const uint8_t* wp = w[row] + 2 * i;
-            const float4 wa = make_float4(bf16f(ld_u16(wp + 0)), bf16f(ld_u16(wp + 2)),
-                                          bf16f(ld_u16(wp + 4)), bf16f(ld_u16(wp + 6)));
-            const float4 wb = make_float4(bf16f(ld_u16(wp + 8)), bf16f(ld_u16(wp + 10)),
-                                          bf16f(ld_u16(wp + 12)), bf16f(ld_u16(wp + 14)));
+            // PB matrices are 256B-aligned and row stride K*2 is >=128B aligned -> 16B LDG.E.128
+            const uint4 wv = *(const uint4*)(w[row] + 2 * i);
+            const float4 wa = make_float4(bf16f(wv.x & 0xFFFFu), bf16f(wv.x >> 16),
+                                          bf16f(wv.y & 0xFFFFu), bf16f(wv.y >> 16));
+            const float4 wb = make_float4(bf16f(wv.z & 0xFFFFu), bf16f(wv.z >> 16),
+                                          bf16f(wv.w & 0xFFFFu), bf16f(wv.w >> 16));
             sumf[row] += dot4(xa, wa) + dot4(xb, wb);
         }
     }
@@ -651,14 +663,16 @@ extern "C" __global__ void k_ctrl_apply(DevPtrs D, CtrlArgs a) {
     #pragma unroll
     for (int i = 0; i < 8; ++i) g[i] = A[J.out_off + tok * 64 + p * 8 + i];
 
-    const uint8_t* gp = PB + J.gain_off   + ch * 128 + p * 16;
-    const uint8_t* fp = PB + J.forget_off + ch * 128 + p * 16;
-    float dg = 0.0f, df = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        dg += bf16f(ld_u16(gp + 2 * i)) * g[i];
-        df += bf16f(ld_u16(fp + 2 * i)) * g[i];
-    }
+    const uint4 gv = *(const uint4*)(PB + J.gain_off   + ch * 128 + p * 16);
+    const uint4 fv = *(const uint4*)(PB + J.forget_off + ch * 128 + p * 16);
+    float dg = bf16f(gv.x & 0xFFFFu) * g[0] + bf16f(gv.x >> 16) * g[1]
+             + bf16f(gv.y & 0xFFFFu) * g[2] + bf16f(gv.y >> 16) * g[3]
+             + bf16f(gv.z & 0xFFFFu) * g[4] + bf16f(gv.z >> 16) * g[5]
+             + bf16f(gv.w & 0xFFFFu) * g[6] + bf16f(gv.w >> 16) * g[7];
+    float df = bf16f(fv.x & 0xFFFFu) * g[0] + bf16f(fv.x >> 16) * g[1]
+             + bf16f(fv.y & 0xFFFFu) * g[2] + bf16f(fv.y >> 16) * g[3]
+             + bf16f(fv.z & 0xFFFFu) * g[4] + bf16f(fv.z >> 16) * g[5]
+             + bf16f(fv.w & 0xFFFFu) * g[6] + bf16f(fv.w >> 16) * g[7];
     dg += __shfl_xor_sync(FULL_MASK, dg, 1);
     dg += __shfl_xor_sync(FULL_MASK, dg, 2);
     dg += __shfl_xor_sync(FULL_MASK, dg, 4);
@@ -866,10 +880,16 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
         } else {
 #ifdef KV8
             const kv_t* krow = KV + a.k_base + KVROW(g, idx);
-            const kv_t* kp = krow + pp * 32;
+            const uint32_t* kp4 = (const uint32_t*)(krow + pp * 32);
             #pragma unroll
             for (int c = 0; c < 8; ++c) {
-                const float4 kf = make_float4((float)kp[c*4+0], (float)kp[c*4+1], (float)kp[c*4+2], (float)kp[c*4+3]);
+                const uint32_t w = kp4[c];
+                const float4 kf = make_float4(
+                    (float)(int8_t)(w & 0xFFu),
+                    (float)(int8_t)((w >> 8) & 0xFFu),
+                    (float)(int8_t)((w >> 16) & 0xFFu),
+                    (float)(int8_t)((w >> 24) & 0xFFu)
+                );
                 #pragma unroll
                 for (int h = 0; h < 3; ++h) acc[h] += dot4(qs4[h][pp * 8 + c], kf);
             }
@@ -877,14 +897,23 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
             #pragma unroll
             for (int h = 0; h < 3; ++h) acc[h] *= ks;
 #else
-            const __half2* kr = (const __half2*)(KV + a.k_base + KVROW(g, idx) + pp * 32);
+            // KVROW is 256B-aligned and pp*32 halfs is 64B-aligned -> 16B LDG.E.128 (8 halfs/load)
+            const uint4* kr4 = (const uint4*)(KV + a.k_base + KVROW(g, idx) + pp * 32);
             #pragma unroll
-            for (int c = 0; c < 8; ++c) {
-                const float2 f0 = __half22float2(kr[2 * c + 0]);
-                const float2 f1 = __half22float2(kr[2 * c + 1]);
-                const float4 kf = make_float4(f0.x, f0.y, f1.x, f1.y);
+            for (int c2 = 0; c2 < 4; ++c2) {
+                const uint4 v4 = kr4[c2];
+                const __half2* h2 = (const __half2*)&v4;
+                const float2 f0 = __half22float2(h2[0]);
+                const float2 f1 = __half22float2(h2[1]);
+                const float2 f2 = __half22float2(h2[2]);
+                const float2 f3 = __half22float2(h2[3]);
+                const float4 kf0 = make_float4(f0.x, f0.y, f1.x, f1.y);
+                const float4 kf1 = make_float4(f2.x, f2.y, f3.x, f3.y);
                 #pragma unroll
-                for (int h = 0; h < 3; ++h) acc[h] += dot4(qs4[h][pp * 8 + c], kf);
+                for (int h = 0; h < 3; ++h) {
+                    acc[h] += dot4(qs4[h][pp * 8 + 2 * c2 + 0], kf0)
+                            + dot4(qs4[h][pp * 8 + 2 * c2 + 1], kf1);
+                }
             }
 #endif
         }
@@ -931,10 +960,16 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
                 v = *(const float4*)(&vc[lane * 4]);
             } else {
 #ifdef KV8
-                const kv_t* vp = KV + a.v_base + KVROW(g, iq) + lane * 4;
-                v = make_float4((float)vp[0], (float)vp[1], (float)vp[2], (float)vp[3]);
+                const uint32_t w = *(const uint32_t*)(KV + a.v_base + KVROW(g, iq) + lane * 4);
+                v = make_float4(
+                    (float)(int8_t)(w & 0xFFu),
+                    (float)(int8_t)((w >> 8) & 0xFFu),
+                    (float)(int8_t)((w >> 16) & 0xFFu),
+                    (float)(int8_t)((w >> 24) & 0xFFu)
+                );
 #else
-                const __half2* vp = (const __half2*)(KV + a.v_base + KVROW(g, iq) + lane * 4);
+                const uint2 v2 = *(const uint2*)(KV + a.v_base + KVROW(g, iq) + lane * 4);
+                const __half2* vp = (const __half2*)&v2;
                 const float2 f0 = __half22float2(vp[0]);
                 const float2 f1 = __half22float2(vp[1]);
                 v = make_float4(f0.x, f0.y, f1.x, f1.y);
@@ -1015,8 +1050,8 @@ struct MoeArgs {
 };
 
 #define GU_NSG 4
-#define DN_NSG 2
-#define DN_NR  2
+#define DN_NSG 4
+#define DN_NR  1
 
 extern "C" __global__ void k_topk(DevPtrs D, MoeArgs a) {
     const uint8_t* PB = (const uint8_t*)D.pb;
@@ -1103,10 +1138,16 @@ __device__ __forceinline__ void down_rows(const uint8_t* eb, uint32_t row0, uint
         float sum = 0.0f;
         if (type == 8) {
             const block_q8_0* bq = (const block_q8_0*)rowp + b;
-            const int8_t* q = bq->qs;
+            const uint8_t* qp = (const uint8_t*)bq->qs;
             #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                const float4 qv = make_float4((float)q[4*i+0], (float)q[4*i+1], (float)q[4*i+2], (float)q[4*i+3]);
+                const uint32_t w = ld_u32(qp + 4 * i);
+                const float4 qv = make_float4(
+                    (float)(int8_t)(w & 0xFFu),
+                    (float)(int8_t)((w >> 8) & 0xFFu),
+                    (float)(int8_t)((w >> 16) & 0xFFu),
+                    (float)(int8_t)((w >> 24) & 0xFFu)
+                );
                 sum += dot4(xv[i], qv);
             }
             sum *= half_bits_to_f32(bq->d);
@@ -1118,7 +1159,11 @@ __device__ __forceinline__ void down_rows(const uint8_t* eb, uint32_t row0, uint
             for (int i = 0; i < 4; ++i) {
                 const uint32_t hl = qh >> (4 * i);
                 const uint32_t hh = qh >> (4 * i + 16);
-                const uint8_t q0 = qs[4*i+0], q1 = qs[4*i+1], q2 = qs[4*i+2], q3 = qs[4*i+3];
+                const uint32_t qw = ld_u32(qs + 4 * i);
+                const uint8_t q0 = (uint8_t)(qw & 0xFFu);
+                const uint8_t q1 = (uint8_t)((qw >> 8) & 0xFFu);
+                const uint8_t q2 = (uint8_t)((qw >> 16) & 0xFFu);
+                const uint8_t q3 = (uint8_t)((qw >> 24) & 0xFFu);
                 const float4 lo = make_float4(
                     (float)((int)((q0 & 0xF) | (((hl >> 0) & 1u) << 4)) - 16),
                     (float)((int)((q1 & 0xF) | (((hl >> 1) & 1u) << 4)) - 16),
@@ -1149,7 +1194,7 @@ extern "C" __global__ void k_moe_down(DevPtrs D, MoeArgs a) {
 
     const uint32_t row0 = (blockIdx.x * DN_NSG + sg) * DN_NR;
     const uint64_t base = ((uint64_t)a.dn_hi << 32) | a.dn_lo;
-    float acc[DN_NR] = {0.0f, 0.0f};
+    float acc[DN_NR] = {0.0f};
     for (int s = 0; s < 9; ++s) {
         const int f = lane + 32 * s;
         const int k = f / 36, b = f % 36;

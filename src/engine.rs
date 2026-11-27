@@ -1956,7 +1956,7 @@ impl Engine {
         };
         self.go(C_TOPK, "k_topk", kv_ptr, &ma, (1, 1, 1), 32);
         self.go(C_GU, "k_moe_gu", kv_ptr, &ma, (FF / 4, TOPK, 1), 128);
-        self.go(C_DOWN, "k_moe_down", kv_ptr, &ma, (E / 4, 1, 1), 64);
+        self.go(C_DOWN, "k_moe_down", kv_ptr, &ma, (E / 4, 1, 1), 128);
 
         if !ro_state {
             self.last_out.set(out);
