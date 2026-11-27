@@ -40,7 +40,7 @@ Replacing a 10–15 GB Python + PyTorch + vLLM container with a zero-dependency 
 ./deploy/ec2/terminate.sh --destroy-vpc
 ```
 
-`deploy/ec2/vpc.sh` manages the dedicated VPC (`ensure` / `status` / `destroy`). `deploy/ec2/user-data.sh` safely attaches local NVMe instance storage (reusing `/opt/dlami/nvme` or filtering strictly on `"Amazon EC2 NVMe Instance Storage"` with a `nofail` fstab entry), installs Rust + `huggingface_hub`, and clones this repo automatically.
+`deploy/ec2/vpc.sh` manages the dedicated VPC (`ensure` / `status` / `destroy`). `deploy/ec2/user-data.sh` arms an **8-hour safety auto-termination timer** (`--max-runtime-hours 8`, paired with `--instance-initiated-shutdown-behavior terminate`), safely attaches local NVMe instance storage (reusing `/opt/dlami/nvme` or filtering strictly on `"Amazon EC2 NVMe Instance Storage"` with a `nofail` fstab entry), installs Rust + `huggingface_hub`, and clones this repo automatically.
 
 ### 2. Build & Benchmark on the Instance
 

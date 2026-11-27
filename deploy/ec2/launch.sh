@@ -42,6 +42,7 @@ AMI_ID=""
 SSH_USER="ubuntu"
 ON_DEMAND=0
 NO_USER_DATA=0
+MAX_RUNTIME_HOURS=8
 TERMINATE_ON_FAIL=0
 TIMEOUT=300
 INTERVAL=5
@@ -65,6 +66,7 @@ while [[ $# -gt 0 ]]; do
     --ssh-user)             SSH_USER="$2"; shift 2 ;;
     --on-demand)            ON_DEMAND=1; shift ;;
     --no-user-data)         NO_USER_DATA=1; shift ;;
+    --max-runtime-hours)    MAX_RUNTIME_HOURS="$2"; shift 2 ;;
     --terminate-on-failure) TERMINATE_ON_FAIL=1; shift ;;
     --timeout)              TIMEOUT="$2"; shift 2 ;;
     -h|--help)
@@ -78,6 +80,11 @@ done
 
 if [[ "$ALLOW_16GB" == "1" ]]; then
   INSTANCE_TYPES="${INSTANCE_TYPES},g4dn.xlarge"
+fi
+
+if [[ ! "$MAX_RUNTIME_HOURS" =~ ^[0-9]+$ ]]; then
+  echo "Error: --max-runtime-hours must be a non-negative integer (got '$MAX_RUNTIME_HOURS')." >&2
+  exit 2
 fi
 
 # Preflight tool checks BEFORE any AWS API calls (fixes F1b)
@@ -231,6 +238,16 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
+# Render user-data with configured MAX_RUNTIME_HOURS (default 8h safety auto-termination)
+RENDERED_USER_DATA="$TMP_DIR/user-data.sh"
+if [[ "$NO_USER_DATA" != "1" ]]; then
+  {
+    head -n 1 "$SCRIPT_DIR/user-data.sh"
+    echo "MAX_RUNTIME_HOURS=$MAX_RUNTIME_HOURS"
+    tail -n +2 "$SCRIPT_DIR/user-data.sh"
+  } > "$RENDERED_USER_DATA"
+fi
+
 IFS=',' read -r -a CANDIDATES <<< "$INSTANCE_TYPES"
 
 for ITYPE in "${CANDIDATES[@]}"; do
@@ -239,7 +256,7 @@ for ITYPE in "${CANDIDATES[@]}"; do
 
   for SUB in "${SUBNET_CANDIDATES[@]}"; do
     MODE_LABEL=$([[ "$ON_DEMAND" == "1" ]] && echo "on-demand" || echo "spot")
-    echo "Attempting $MODE_LABEL launch: type=$ITYPE region=$REGION${SUB:+ subnet=$SUB}..."
+    echo "Attempting $MODE_LABEL launch: type=$ITYPE region=$REGION${SUB:+ subnet=$SUB} (auto-terminate: ${MAX_RUNTIME_HOURS}h)..."
 
     CMD=(aws "${AWS_ARGS[@]}" ec2 run-instances
       --instance-type "$ITYPE"
@@ -262,7 +279,7 @@ for ITYPE in "${CANDIDATES[@]}"; do
     [[ -n "$SECURITY_GROUP" ]] && CMD+=(--security-group-ids "$SECURITY_GROUP")
     [[ -n "$SUB" ]]            && CMD+=(--subnet-id "$SUB")
     if [[ "$NO_USER_DATA" != "1" ]]; then
-      CMD+=(--user-data "file://$SCRIPT_DIR/user-data.sh")
+      CMD+=(--user-data "file://$RENDERED_USER_DATA")
     fi
 
     OUT_FILE="$TMP_DIR/launch.stdout"

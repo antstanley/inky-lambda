@@ -6,6 +6,13 @@ set -euxo pipefail
 
 exec > >(tee /var/log/inky-init.log | logger -t inky-init -s 2>/dev/console) 2>&1
 
+# Arm safety self-termination timer immediately (default 8h = 480m; triggers EC2 terminate via
+# --instance-initiated-shutdown-behavior terminate; cancel on host with `sudo shutdown -c`).
+MAX_RUNTIME_HOURS="${MAX_RUNTIME_HOURS:-8}"
+if [[ "$MAX_RUNTIME_HOURS" =~ ^[0-9]+$ ]] && (( MAX_RUNTIME_HOURS > 0 )); then
+  shutdown -h "+$((MAX_RUNTIME_HOURS * 60))" "inky-lambda ${MAX_RUNTIME_HOURS}h safety auto-termination"
+fi
+
 WORK_DIR="/home/ubuntu/work"
 FAIL_MARKER="/home/ubuntu/inky-init.failed"
 rm -f "$FAIL_MARKER"
