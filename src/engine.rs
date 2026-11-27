@@ -859,6 +859,8 @@ struct GraphKey {
     kv_swa_ptr: u64,
     kv_full_ptr: u64,
     act_ptr: u64,
+    cs_ptr: u64,
+    toks_ptr: u64,
     swa_cap: usize,
     full_cap: usize,
     swa_nsplit: usize,
@@ -869,12 +871,24 @@ struct GraphKey {
     loopcd_adaptive: bool,
 }
 
+/// Isolated per-lane GPU sequence state (KV caches, short-conv history, token tape, CUDA Graph).
+/// Multiple lanes share a single Engine's quantized weights in VRAM and swap in O(1) with zero copies.
+pub struct LaneState {
+    cs: Buf,
+    toks: Buf,
+    kv_swa: Buf,
+    kv_full: Buf,
+    swa_cap: usize,
+    full_cap: usize,
+    decode_graph: Option<(GraphKey, CudaGraph)>,
+}
+
 pub struct Engine {
     pub g: Gguf,
     w: Buf,
     pub pb: Buf,
-    cs: Buf,
-    pub toks: Buf,
+    cs: RefCell<Buf>,
+    pub toks: RefCell<Buf>,
     ctr: Buf,
     act: RefCell<Buf>,
     kv_swa: RefCell<Buf>,
@@ -1133,8 +1147,8 @@ impl Engine {
             gpu,
             w,
             pb: pbuf,
-            cs,
-            toks,
+            cs: RefCell::new(cs),
+            toks: RefCell::new(toks),
             ctr,
             act: RefCell::new(act),
             kv_swa: RefCell::new(kv_swa),
@@ -1170,14 +1184,44 @@ impl Engine {
         }
     }
 
+    /// Allocate a fresh VRAM-resident sequence lane sharing this Engine's weights.
+    /// Drop all `LaneState`s before dropping `Engine` so CUDA buffers free before `cuCtxDestroy_v2`.
+    pub fn alloc_lane(&self) -> LaneState {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let n_full = N_SLOT - n_swa;
+        let cap0 = KV_CAP0.min(self.max_ctx);
+        LaneState {
+            kv_swa: self.gpu.buffer_zeroed(n_swa * 2 * NKV * cap0 * HD * self.kvb),
+            kv_full: self.gpu.buffer_zeroed(n_full * 2 * NKV * cap0 * HD * self.kvb),
+            cs: self.gpu.buffer_zeroed(N_SLOT * NCH * 3 * 4),
+            toks: self.gpu.buffer_zeroed((self.max_ctx + 8) * 4),
+            swa_cap: cap0,
+            full_cap: cap0,
+            decode_graph: None,
+        }
+    }
+
+    /// O(1) pointer swap binding `lane`'s KV/conv/token/graph state onto this Engine (zero GPU copy).
+    pub fn swap_lane(&self, lane: &mut LaneState) {
+        std::mem::swap(&mut *self.cs.borrow_mut(), &mut lane.cs);
+        std::mem::swap(&mut *self.toks.borrow_mut(), &mut lane.toks);
+        std::mem::swap(&mut *self.kv_swa.borrow_mut(), &mut lane.kv_swa);
+        std::mem::swap(&mut *self.kv_full.borrow_mut(), &mut lane.kv_full);
+        let sc = self.swa_cap.replace(lane.swa_cap);
+        lane.swa_cap = sc;
+        let fc = self.full_cap.replace(lane.full_cap);
+        lane.full_cap = fc;
+        std::mem::swap(&mut *self.decode_graph.borrow_mut(), &mut lane.decode_graph);
+    }
+
     fn ptrs(&self, kv_ptr: u64) -> DevPtrs {
         DevPtrs {
             w: self.w.ptr,
             pb: self.pb.ptr,
             act: self.act.borrow().ptr,
             kv: kv_ptr,
-            cs: self.cs.ptr,
-            toks: self.toks.ptr,
+            cs: self.cs.borrow().ptr,
+            toks: self.toks.borrow().ptr,
             ctr: self.ctr.ptr,
         }
     }
@@ -1274,7 +1318,7 @@ impl Engine {
     }
 
     pub fn reset(&self) {
-        self.gpu.zero_async(&self.cs);
+        self.gpu.zero_async(&self.cs.borrow());
         self.gpu.sync();
     }
 
@@ -1286,13 +1330,13 @@ impl Engine {
             self.max_ctx + 8
         );
         let raw: Vec<u8> = toks.iter().flat_map(|&t| (t as i32).to_le_bytes()).collect();
-        self.gpu.upload_at(&self.toks, start * 4, &raw);
+        self.gpu.upload_at(&self.toks.borrow(), start * 4, &raw);
     }
 
     pub fn token_at(&self, i: usize) -> u32 {
         assert!(i < self.max_ctx + 8, "token_at out of bounds: index={i}");
         let mut rb = self.tok_readback.borrow_mut();
-        self.gpu.download_at_async(&self.toks, i * 4, &mut rb, 4);
+        self.gpu.download_at_async(&self.toks.borrow(), i * 4, &mut rb, 4);
         self.gpu.sync();
         let b = rb.as_slice();
         i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u32
@@ -1541,6 +1585,8 @@ impl Engine {
                 kv_swa_ptr: self.kv_swa.borrow().ptr,
                 kv_full_ptr: self.kv_full.borrow().ptr,
                 act_ptr: self.act.borrow().ptr,
+                cs_ptr: self.cs.borrow().ptr,
+                toks_ptr: self.toks.borrow().ptr,
                 swa_cap: self.swa_cap.get(),
                 full_cap: self.full_cap.get(),
                 swa_nsplit,

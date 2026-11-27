@@ -1,6 +1,9 @@
 mod cuda;
 mod engine;
 mod gguf;
+mod json;
+mod lambda;
+mod lanes;
 mod sampler;
 mod session;
 mod tokenizer;
@@ -24,6 +27,9 @@ commands:
   run -p TEXT       single prompt, streamed output
   chat              interactive multi-turn chat (KV cache reused across turns)
   bench             greedy prefill + decode throughput benchmark
+  bench-lanes       multi-lane concurrent throughput & tail-latency benchmark
+  serve             OpenAI-compatible multi-lane HTTP server (/v1/chat/completions)
+  lambda            AWS Lambda Managed Instances (GPU) multi-concurrency runtime
   check --ref P     verify logits position-by-position against tools/ref_logits.cpp
   prof              per-kernel-class GPU timing breakdown (via CUDA Events)
   debug             dump intermediate layer tensors for numerical bring-up
@@ -34,6 +40,8 @@ options:
   -f, --file FILE         read prompt text from file
   -n N                    max new tokens (default 2048, bench 128)
   -c, --ctx N             max context length (default 16384)
+  --lanes N               concurrent VRAM lanes for serve/bench-lanes (default 4, max 48)
+  --bind HOST:PORT        listen address for serve (default 0.0.0.0:8080)
   --effort E              reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high)
   --system TEXT           system prompt
   --temp T                temperature (default 1.0; 0 = greedy)
@@ -62,6 +70,8 @@ struct Opts {
     seed: Option<u64>,
     hide_thinking: bool,
     n_set: bool,
+    lanes: usize,
+    bind: String,
     loopcd: LoopCdConfig,
 }
 
@@ -85,6 +95,8 @@ fn parse() -> (String, Opts) {
         seed: None,
         hide_thinking: false,
         n_set: false,
+        lanes: 4,
+        bind: "0.0.0.0:8080".into(),
         loopcd: LoopCdConfig::default(),
     };
     while let Some(a) = args.next() {
@@ -139,6 +151,8 @@ fn parse() -> (String, Opts) {
             "--ref" => o.reference = v(),
             "-q" => o.quiet = true,
             "--stop" => o.stop = v().parse().unwrap(),
+            "--lanes" => o.lanes = v().parse::<usize>().unwrap().clamp(1, 48),
+            "--bind" => o.bind = v(),
             "-h" | "--help" => {
                 println!("{USAGE}");
                 std::process::exit(0)
@@ -544,13 +558,77 @@ fn prof(o: &Opts) {
     println!("  empty overhead: {rest:.3} ms | sum of classes {tot:.3} ms");
 }
 
+fn bench_lanes(o: &Opts) {
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let n_tokens = if o.n_set { o.n } else { 128 };
+    let n_lanes = o.lanes;
+    let (handle, gpu_thread) = lanes::spawn_scheduler(o.model.clone(), o.ctx, kv8, n_lanes, 0.0)
+        .unwrap_or_else(|e| panic!("failed to start scheduler: {e}"));
+    // Warmup single request
+    let _ = handle.generate(lanes::InferenceRequest {
+        prompt: "Say hi.".into(),
+        effort: "none".into(),
+        max_tokens: 8,
+        temp: 0.0,
+        ..Default::default()
+    });
+    let prompts = [
+        "Explain attention sinks in 3 sentences.",
+        "Write a concise Rust function that reverses a linked list.",
+        "Summarize why Mixture-of-Experts models improve inference efficiency.",
+        "List 4 practical tips for reducing cold starts on AWS Lambda.",
+    ];
+    let t0 = std::time::Instant::now();
+    let mut threads = Vec::with_capacity(n_lanes);
+    for i in 0..n_lanes {
+        let h = handle.clone();
+        let prompt = prompts[i % prompts.len()].to_string();
+        let effort = o.effort.clone();
+        let lcd = o.loopcd;
+        threads.push(std::thread::spawn(move || {
+            h.generate(lanes::InferenceRequest {
+                prompt,
+                effort,
+                max_tokens: n_tokens,
+                temp: 0.0,
+                loopcd_omega: lcd.omega,
+                loopcd_adaptive: lcd.adaptive,
+                ..Default::default()
+            })
+            .expect("lane generation failed")
+        }));
+    }
+    let mut results = Vec::with_capacity(n_lanes);
+    for th in threads {
+        results.push(th.join().expect("lane thread panicked"));
+    }
+    let wall_s = t0.elapsed().as_secs_f64().max(1e-9);
+    drop(handle);
+    let _ = gpu_thread.join();
+
+    let total_prompt: usize = results.iter().map(|r| r.prompt_tokens).sum();
+    let total_gen: usize = results.iter().map(|r| r.completion_tokens).sum();
+    let avg_ttft: f64 = results.iter().map(|r| r.ttft_ms).sum::<f64>() / n_lanes as f64;
+    let max_total: f64 = results.iter().map(|r| r.total_ms).fold(0.0, f64::max);
+    let peak = results.iter().map(|r| r.peak_active_lanes).max().unwrap_or(0);
+    println!(
+        "lanes={n_lanes} (peak_active={peak}) | wall={:.1} ms | prompt_tok={total_prompt} | gen_tok={total_gen} | agg_decode={:.2} tok/s | avg_ttft={avg_ttft:.1} ms | p100_lat={max_total:.1} ms",
+        wall_s * 1e3,
+        total_gen as f64 / wall_s
+    );
+}
+
 fn main() {
     let (cmd, o) = parse();
+    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
     match cmd.as_str() {
         "info" => info(),
         "run" => run(&o),
         "chat" => chat(&o),
         "bench" => bench(&o),
+        "bench-lanes" => bench_lanes(&o),
+        "serve" => lambda::run_http_server(&o.model, o.ctx, kv8, o.lanes, &o.bind, &o.effort),
+        "lambda" => lambda::run_lambda_runtime(&o.model, o.ctx, kv8),
         "check" => check(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),

@@ -1,0 +1,535 @@
+//! Phase 3: Multi-lane concurrent GPU scheduler.
+//! Owns the CUDA Engine + Tokenizer on a dedicated GPU thread and multiplexes up to
+//! `max_lanes` (1..=48) concurrent inference requests across VRAM-resident `LaneState`s
+//! with fair token-level round-robin interleaving (zero weight duplication, zero KV swap).
+
+use crate::engine::{Engine, LaneState, LoopCdConfig};
+use crate::sampler::{apply_loopcd, Sampler};
+use crate::tokenizer::Tokenizer;
+use std::collections::VecDeque;
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    pub gpu_name: String,
+    pub sm_major: i32,
+    pub sm_minor: i32,
+    pub sm_count: i32,
+    pub total_vram: usize,
+    pub max_ctx: usize,
+    pub max_lanes: usize,
+    pub kv8: bool,
+    pub s3_download_ms: f64,
+    pub vram_load_ms: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct InferenceRequest {
+    pub prompt: String,
+    pub system: String,
+    pub effort: String,
+    pub max_tokens: usize,
+    pub temp: f32,
+    pub top_p: f32,
+    pub top_k: usize,
+    pub seed: u64,
+    pub loopcd_omega: f32,
+    pub loopcd_adaptive: bool,
+    pub raw: bool,
+    pub include_thinking: bool,
+}
+
+impl Default for InferenceRequest {
+    fn default() -> Self {
+        Self {
+            prompt: String::new(),
+            system: String::new(),
+            effort: "low".into(),
+            max_tokens: 256,
+            temp: 0.0,
+            top_p: 0.95,
+            top_k: 64,
+            seed: 42,
+            loopcd_omega: 0.0,
+            loopcd_adaptive: false,
+            raw: false,
+            include_thinking: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct InferenceResponse {
+    pub text: String,
+    pub thinking: String,
+    pub prompt_tokens: usize,
+    pub completion_tokens: usize,
+    pub ttft_ms: f64,
+    pub prefill_ms: f64,
+    pub total_ms: f64,
+    pub decode_tok_s: f64,
+    pub lane_id: usize,
+    pub peak_active_lanes: usize,
+    pub finish_reason: String,
+}
+
+struct WorkItem {
+    req: InferenceRequest,
+    reply: mpsc::SyncSender<Result<InferenceResponse, String>>,
+    enqueued_at: Instant,
+}
+
+/// Thread-safe, Cloneable handle for submitting concurrent requests (e.g. from
+/// AWS Lambda Managed Instances worker threads or HTTP handlers) to the GPU scheduler.
+#[derive(Clone)]
+pub struct SchedulerHandle {
+    tx: mpsc::Sender<WorkItem>,
+    pub info: ModelInfo,
+}
+
+impl SchedulerHandle {
+    pub fn generate(&self, req: InferenceRequest) -> Result<InferenceResponse, String> {
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WorkItem {
+                req,
+                reply: rtx,
+                enqueued_at: Instant::now(),
+            })
+            .map_err(|_| "GPU scheduler shut down".to_string())?;
+        rrx.recv()
+            .map_err(|_| "GPU scheduler dropped response".to_string())?
+    }
+}
+
+/// Separate text and thinking streams cleanly from token bytes (UTF-8 safe).
+struct StreamSplitter {
+    thinking: bool,
+    raw: bool,
+    buf_text: Vec<u8>,
+    buf_think: Vec<u8>,
+    pub text: String,
+    pub think_text: String,
+}
+
+impl StreamSplitter {
+    fn new(raw: bool) -> Self {
+        Self {
+            thinking: false,
+            raw,
+            buf_text: Vec::new(),
+            buf_think: Vec::new(),
+            text: String::new(),
+            think_text: String::new(),
+        }
+    }
+
+    fn flush_utf8(buf: &mut Vec<u8>, dst: &mut String, force: bool) {
+        loop {
+            match std::str::from_utf8(buf) {
+                Ok(s) => {
+                    dst.push_str(s);
+                    buf.clear();
+                    break;
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        dst.push_str(std::str::from_utf8(&buf[..valid]).unwrap());
+                        buf.drain(..valid);
+                    }
+                    match e.error_len() {
+                        Some(n) => {
+                            dst.push('\u{FFFD}');
+                            buf.drain(..n);
+                        }
+                        None => {
+                            if force && !buf.is_empty() {
+                                dst.push('\u{FFFD}');
+                                buf.clear();
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, tk: &Tokenizer, tok: u32) {
+        if self.raw {
+            self.buf_text.extend_from_slice(&tk.decode_bytes(tok));
+            Self::flush_utf8(&mut self.buf_text, &mut self.text, false);
+            return;
+        }
+        if tk.is_special(tok) {
+            let raw = tk.decode_bytes(tok);
+            let s = String::from_utf8_lossy(&raw);
+            match s.as_ref() {
+                "<|content_thinking|>" => self.thinking = true,
+                "<|content_text|>" | "<|end_message|>" => self.thinking = false,
+                "<|message_model|>" | "<|content_model_end_sampling|>" => {}
+                other => {
+                    if self.thinking {
+                        self.think_text.push_str(other);
+                    } else {
+                        self.text.push_str(other);
+                    }
+                }
+            }
+            return;
+        }
+        let bytes = tk.decode_bytes(tok);
+        if self.thinking {
+            self.buf_think.extend_from_slice(&bytes);
+            Self::flush_utf8(&mut self.buf_think, &mut self.think_text, false);
+        } else {
+            self.buf_text.extend_from_slice(&bytes);
+            Self::flush_utf8(&mut self.buf_text, &mut self.text, false);
+        }
+    }
+
+    fn finish(&mut self) {
+        Self::flush_utf8(&mut self.buf_text, &mut self.text, true);
+        Self::flush_utf8(&mut self.buf_think, &mut self.think_text, true);
+    }
+}
+
+struct ActiveJob {
+    lane_id: usize,
+    lane: LaneState,
+    reply: mpsc::SyncSender<Result<InferenceResponse, String>>,
+    started_at: Instant,
+    prefill_ms: f64,
+    ttft_ms: f64,
+    decode_start: Instant,
+    prompt_tokens: usize,
+    n_past: usize,
+    gen_tokens: usize,
+    max_tokens: usize,
+    cur_tok: u32,
+    sampler: Sampler,
+    loopcd: LoopCdConfig,
+    gpu_greedy: bool,
+    splitter: StreamSplitter,
+    include_thinking: bool,
+    peak_active: usize,
+}
+
+fn format_prompt(req: &InferenceRequest) -> String {
+    if req.raw {
+        return req.prompt.clone();
+    }
+    let effort_v = match req.effort.trim() {
+        "none" => "0".to_string(),
+        "minimal" => "0.1".to_string(),
+        "low" => "0.2".to_string(),
+        "medium" => "0.7".to_string(),
+        "high" => "0.9".to_string(),
+        "xhigh" | "max" => "0.99".to_string(),
+        other => match other.parse::<f64>() {
+            Ok(v) if v.is_finite() => {
+                let c = v.clamp(0.0, 0.99);
+                if c == 0.0 { "0".into() } else { format!("{c}") }
+            }
+            _ => "0.2".into(),
+        },
+    };
+    let mut s = String::new();
+    if !req.system.is_empty() {
+        s += &format!(
+            "<|message_system|><|content_text|>{}<|end_message|>",
+            req.system
+        );
+    }
+    s += &format!(
+        "<|message_system|><|content_text|>Thinking effort level: {effort_v}<|end_message|>"
+    );
+    s += &format!(
+        "<|message_user|><|content_text|>{}<|end_message|>",
+        req.prompt
+    );
+    s
+}
+
+/// Spawn the dedicated GPU owner thread (owns Engine + Tokenizer + LaneStates) and return
+/// a thread-safe `SchedulerHandle` plus the worker thread join handle.
+pub fn spawn_scheduler(
+    model_path: String,
+    max_ctx: usize,
+    kv8: bool,
+    max_lanes: usize,
+    s3_download_ms: f64,
+) -> Result<(SchedulerHandle, thread::JoinHandle<()>), String> {
+    let max_lanes = max_lanes.clamp(1, 48);
+    let (tx, rx) = mpsc::channel::<WorkItem>();
+    let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<ModelInfo, String>>(1);
+
+    let jh = thread::spawn(move || {
+        let t_load = Instant::now();
+        let eng = Engine::load_with(&model_path, max_ctx, kv8);
+        let tk = Tokenizer::load(&eng.g);
+        let vram_load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+
+        // Allocate `max_lanes` VRAM-resident lane states (each starts at ~6 MiB KV+conv).
+        // SAFETY: `free_lanes` and `active` are declared AFTER `eng` in local scope, so Rust
+        // drops them in REVERSE declaration order — every LaneState Buf drops BEFORE `eng.gpu`!
+        let mut free_lanes: Vec<(usize, LaneState)> = (0..max_lanes)
+            .map(|id| (id, eng.alloc_lane()))
+            .collect();
+        let mut active: Vec<ActiveJob> = Vec::with_capacity(max_lanes);
+        let mut pending: VecDeque<WorkItem> = VecDeque::new();
+        let mut blend_buf: Vec<f32> = Vec::new();
+
+        let info = ModelInfo {
+            gpu_name: eng.gpu.info.name.clone(),
+            sm_major: eng.gpu.info.sm_major,
+            sm_minor: eng.gpu.info.sm_minor,
+            sm_count: eng.gpu.info.sm_count,
+            total_vram: eng.gpu.info.total_vram,
+            max_ctx: eng.max_ctx,
+            max_lanes,
+            kv8,
+            s3_download_ms,
+            vram_load_ms,
+        };
+        if ready_tx.send(Ok(info)).is_err() {
+            return;
+        }
+
+        let eos = tk.eos;
+        loop {
+            // Drain any newly arrived requests without blocking if work is active;
+            // block cleanly if completely idle.
+            if active.is_empty() && pending.is_empty() {
+                match rx.recv() {
+                    Ok(item) => pending.push_back(item),
+                    Err(_) => break,
+                }
+            }
+            while let Ok(item) = rx.try_recv() {
+                pending.push_back(item);
+            }
+
+            // Admit waiting requests into free VRAM lanes (runs WMMA prefill for each admitted job)
+            while !free_lanes.is_empty() && !pending.is_empty() {
+                let item = pending.pop_front().unwrap();
+                let (lane_id, mut lane) = free_lanes.pop().unwrap();
+                let text = format_prompt(&item.req);
+                let toks = tk.encode(&text, true);
+                if toks.is_empty() {
+                    let _ = item.reply.send(Err("prompt encoded to 0 tokens".into()));
+                    free_lanes.push((lane_id, lane));
+                    continue;
+                }
+                if toks.len() + 2 >= eng.max_ctx {
+                    let _ = item.reply.send(Err(format!(
+                        "prompt length {} exceeds max_ctx {}",
+                        toks.len(),
+                        eng.max_ctx
+                    )));
+                    free_lanes.push((lane_id, lane));
+                    continue;
+                }
+
+                let t_pf = Instant::now();
+                eng.swap_lane(&mut lane);
+                eng.reset();
+                eng.set_tokens(0, &toks);
+                let end = toks.len();
+                eng.reserve(end + 1, true);
+                eng.ensure_batch(end.min(eng.chunk));
+                let mut p0 = 0usize;
+                while p0 < end {
+                    let t = (end - p0).min(eng.chunk);
+                    eng.encode_prefill(p0, t, p0 + t == end, true);
+                    p0 += t;
+                }
+                eng.gpu.sync();
+                let first_greedy = eng.token_at(end);
+                let mut sampler = Sampler::new(
+                    item.req.temp,
+                    item.req.top_k,
+                    item.req.top_p,
+                    eng.softcap,
+                    item.req.seed,
+                );
+                let is_greedy = sampler.greedy();
+                let lcd = LoopCdConfig {
+                    omega: item.req.loopcd_omega,
+                    adaptive: item.req.loopcd_adaptive,
+                };
+                let first_tok = if is_greedy {
+                    first_greedy
+                } else {
+                    let zf = eng.fetch_logits();
+                    sampler.sample(&zf)
+                };
+                eng.release_batch();
+                eng.swap_lane(&mut lane);
+
+                let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+                let ttft_ms = item.enqueued_at.elapsed().as_secs_f64() * 1e3;
+                let mut splitter = StreamSplitter::new(item.req.raw);
+
+                if item.req.max_tokens == 0 {
+                    let resp = InferenceResponse {
+                        text: String::new(),
+                        thinking: String::new(),
+                        prompt_tokens: toks.len(),
+                        completion_tokens: 0,
+                        ttft_ms,
+                        prefill_ms,
+                        total_ms: ttft_ms,
+                        decode_tok_s: 0.0,
+                        lane_id,
+                        peak_active_lanes: active.len() + 1,
+                        finish_reason: "length".into(),
+                    };
+                    let _ = item.reply.send(Ok(resp));
+                    free_lanes.push((lane_id, lane));
+                    continue;
+                }
+
+                let mut finish_reason: Option<&'static str> = None;
+                if first_tok == eos {
+                    finish_reason = Some("stop");
+                } else {
+                    splitter.push(&tk, first_tok);
+                    if 1 >= item.req.max_tokens || end + 2 >= eng.max_ctx {
+                        finish_reason = Some("length");
+                    }
+                }
+
+                if let Some(reason) = finish_reason {
+                    splitter.finish();
+                    let resp = InferenceResponse {
+                        text: splitter.text,
+                        thinking: if item.req.include_thinking {
+                            splitter.think_text
+                        } else {
+                            String::new()
+                        },
+                        prompt_tokens: toks.len(),
+                        completion_tokens: 1,
+                        ttft_ms,
+                        prefill_ms,
+                        total_ms: item.enqueued_at.elapsed().as_secs_f64() * 1e3,
+                        decode_tok_s: 0.0,
+                        lane_id,
+                        peak_active_lanes: active.len() + 1,
+                        finish_reason: reason.into(),
+                    };
+                    let _ = item.reply.send(Ok(resp));
+                    free_lanes.push((lane_id, lane));
+                } else {
+                    let gpu_greedy = is_greedy && !(lcd.enabled() && lcd.adaptive);
+                    let cur_active = active.len() + 1;
+                    for a in active.iter_mut() {
+                        a.peak_active = a.peak_active.max(cur_active);
+                    }
+                    active.push(ActiveJob {
+                        lane_id,
+                        lane,
+                        reply: item.reply,
+                        started_at: item.enqueued_at,
+                        prefill_ms,
+                        ttft_ms,
+                        decode_start: Instant::now(),
+                        prompt_tokens: toks.len(),
+                        n_past: end,
+                        gen_tokens: 1,
+                        max_tokens: item.req.max_tokens,
+                        cur_tok: first_tok,
+                        sampler,
+                        loopcd: lcd,
+                        gpu_greedy,
+                        splitter,
+                        include_thinking: item.req.include_thinking,
+                        peak_active: cur_active,
+                    });
+                }
+            }
+
+            // Round-robin: execute 1 decode token for each active lane
+            let mut idx = 0;
+            while idx < active.len() {
+                let job = &mut active[idx];
+                eng.swap_lane(&mut job.lane);
+                eng.loopcd.set(job.loopcd);
+                if !job.gpu_greedy {
+                    eng.set_tokens(job.n_past, &[job.cur_tok]);
+                }
+                eng.reserve(job.n_past + 2, true);
+                eng.encode_step(job.n_past, true, job.gpu_greedy);
+                let next_tok = if job.gpu_greedy {
+                    eng.token_at(job.n_past + 1)
+                } else {
+                    eng.gpu.sync();
+                    let zf = eng.fetch_logits();
+                    if job.loopcd.enabled() {
+                        let ze = eng.fetch_logits_early();
+                        apply_loopcd(&zf, &ze, job.loopcd.omega, job.loopcd.adaptive, &mut blend_buf);
+                        job.sampler.sample(&blend_buf)
+                    } else {
+                        job.sampler.sample(&zf)
+                    }
+                };
+                eng.swap_lane(&mut job.lane);
+
+                job.n_past += 1;
+                job.gen_tokens += 1;
+                job.cur_tok = next_tok;
+
+                let done_reason = if next_tok == eos {
+                    Some("stop")
+                } else {
+                    job.splitter.push(&tk, next_tok);
+                    if job.gen_tokens >= job.max_tokens || job.n_past + 2 >= eng.max_ctx {
+                        Some("length")
+                    } else {
+                        None
+                    }
+                };
+
+                if let Some(reason) = done_reason {
+                    let mut finished = active.swap_remove(idx);
+                    finished.splitter.finish();
+                    let dec_s = finished
+                        .decode_start
+                        .elapsed()
+                        .max(Duration::from_nanos(1))
+                        .as_secs_f64();
+                    let resp = InferenceResponse {
+                        text: finished.splitter.text,
+                        thinking: if finished.include_thinking {
+                            finished.splitter.think_text
+                        } else {
+                            String::new()
+                        },
+                        prompt_tokens: finished.prompt_tokens,
+                        completion_tokens: finished.gen_tokens,
+                        ttft_ms: finished.ttft_ms,
+                        prefill_ms: finished.prefill_ms,
+                        total_ms: finished.started_at.elapsed().as_secs_f64() * 1e3,
+                        decode_tok_s: (finished.gen_tokens.saturating_sub(1)) as f64 / dec_s,
+                        lane_id: finished.lane_id,
+                        peak_active_lanes: finished.peak_active,
+                        finish_reason: reason.into(),
+                    };
+                    let _ = finished.reply.send(Ok(resp));
+                    free_lanes.push((finished.lane_id, finished.lane));
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+    });
+
+    let info = ready_rx
+        .recv()
+        .map_err(|_| "GPU worker exited during load".to_string())??;
+    Ok((SchedulerHandle { tx, info }, jh))
+}

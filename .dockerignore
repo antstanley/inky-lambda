@@ -12,5 +12,6 @@ reference
 *.pem
 .last-instance.json
 .instances.jsonl
+.lmi-gpu-state.json
 REVIEW_FINDINGS.md
 .DS_Store

@@ -1,14 +1,12 @@
-# Multi-stage CUDA container skeleton for AWS Lambda Managed Instances (GPU).
-# Produces a slim runtime image containing only the Rust binary (with embedded
-# multi-arch sm_75/sm_86/sm_89 + compute_89 PTX fatbins) and minimal OS certs.
+# Multi-stage CUDA container for AWS Lambda Managed Instances (GPU).
+# Produces a slim ~105 MB runtime image containing:
+#   - Zero-dependency Rust binary `inky-lambda` (~6 MB with multi-arch sm_75/sm_86/sm_89+PTX fatbins)
+#   - Static `s5cmd` binary (~15 MB) for multi-GB/s cold-start GGUF downloads over S3 VPC Gateway Endpoint
+#   - Minimal ubuntu:22.04 + ca-certificates (matches builder glibc 2.35; no strict NVIDIA_REQUIRE_CUDA pin)
 #
-# The binary dynamically links ONLY `libcuda.so.1` (provided at runtime by the
-# host NVIDIA driver), so we use plain ubuntu:22.04 instead of nvidia/cuda:*-base
-# to avoid an overly strict NVIDIA_REQUIRE_CUDA=cuda>=12.6 host-driver pin and
-# keep the runtime image minimal (~85 MB).
-#
-# Note: Phase 1/2 smoke-test entrypoint runs `inky-lambda info`. Phase 4 adds
-# the AWS Lambda Runtime API (`lambda_runtime`) event loop for LMI-GPU serving.
+# AWS LMI-GPU injects the host NVIDIA driver (`libcuda.so.1`) at runtime.
+# Entrypoint runs `inky-lambda lambda`, speaking AWS_LAMBDA_RUNTIME_API natively with
+# AWS_LAMBDA_MAX_CONCURRENCY multi-lane multiplexing.
 
 FROM nvidia/cuda:12.6.2-devel-ubuntu22.04 AS builder
 
@@ -27,17 +25,27 @@ COPY src ./src
 ENV INKY_FORCE_CUDA=1
 RUN cargo build --release --locked
 
-# Minimal runtime stage (matches builder glibc 2.35 without NVIDIA_REQUIRE_CUDA pin)
+# Fetch static s5cmd binary for fast parallel S3 -> /tmp NVMe cold-start downloads
+ARG S5CMD_VERSION=2.3.0
+RUN curl -fsSL "https://github.com/peak/s5cmd/releases/download/v${S5CMD_VERSION}/s5cmd_${S5CMD_VERSION}_Linux-64bit.tar.gz" \
+    | tar -xz -C /usr/local/bin s5cmd \
+    && chmod +x /usr/local/bin/s5cmd
+
+# Minimal runtime stage (~105 MB vs 10-15 GB Python/PyTorch/vLLM containers)
 FROM ubuntu:22.04 AS runtime
 
 ENV NVIDIA_VISIBLE_DEVICES=all \
-    NVIDIA_DRIVER_CAPABILITIES=compute,utility
+    NVIDIA_DRIVER_CAPABILITIES=compute,utility \
+    INKY_MODEL_PATH=/tmp/model.gguf \
+    INKY_CTX=8192 \
+    INKY_EFFORT=low
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /src/target/release/inky-lambda /usr/local/bin/inky-lambda
+COPY --from=builder /usr/local/bin/s5cmd /usr/local/bin/s5cmd
 
 ENTRYPOINT ["/usr/local/bin/inky-lambda"]
-CMD ["info"]
+CMD ["lambda"]
