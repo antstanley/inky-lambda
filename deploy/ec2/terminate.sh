@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
-# Terminate the last EC2 GPU instance recorded by deploy/ec2/launch.sh (or a given instance ID).
+# Terminate the last EC2 GPU instance recorded by deploy/ec2/launch.sh (or a given instance ID,
+# or every still-active instance logged in .instances.jsonl with --all).
 #
 # Usage:
-#   ./deploy/ec2/terminate.sh [instance-id] [region] [--profile P] [--wait] [--destroy-vpc]
+#   ./deploy/ec2/terminate.sh [instance-id] [region] [--profile P] [--wait] [--destroy-vpc] [--all]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 STATE_FILE="$REPO_ROOT/.last-instance.json"
+HISTORY_FILE="$REPO_ROOT/.instances.jsonl"
 
 INSTANCE_ID=""
 REGION=""
@@ -15,6 +17,7 @@ PROFILE="${AWS_PROFILE:-}"
 VPC_NAME="inky-lambda-vpc"
 WAIT=0
 DESTROY_VPC=0
+ALL=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -23,6 +26,7 @@ while [[ $# -gt 0 ]]; do
     --vpc-name)    VPC_NAME="$2"; shift 2 ;;
     --wait)        WAIT=1; shift ;;
     --destroy-vpc) DESTROY_VPC=1; WAIT=1; shift ;;
+    --all)         ALL=1; shift ;;
     -h|--help)
       sed -n '2,6p' "$0"
       exit 0 ;;
@@ -49,9 +53,48 @@ for bin in aws jq; do
   fi
 done
 
+if [[ "$ALL" == "1" ]]; then
+  if [[ ! -f "$HISTORY_FILE" ]]; then
+    echo "No $HISTORY_FILE found; nothing to terminate."
+    exit 0
+  fi
+  FOUND_ANY=0
+  while IFS=$'\t' read -r h_id h_reg h_prof _h_vpc; do
+    [[ -z "$h_id" ]] && continue
+    eff_reg="${REGION:-${h_reg:-${AWS_REGION:-${AWS_DEFAULT_REGION:-eu-north-1}}}}"
+    eff_prof="${PROFILE:-$h_prof}"
+    H_AWS=(--region "$eff_reg")
+    [[ -n "$eff_prof" ]] && H_AWS+=(--profile "$eff_prof")
+    cur_state=$(aws "${H_AWS[@]}" ec2 describe-instances \
+      --instance-ids "$h_id" \
+      --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null || echo "not-found")
+    if [[ "$cur_state" == "pending" || "$cur_state" == "running" || "$cur_state" == "stopping" || "$cur_state" == "stopped" ]]; then
+      FOUND_ANY=1
+      echo "Terminating tracked instance $h_id ($cur_state) in $eff_reg..."
+      aws "${H_AWS[@]}" ec2 terminate-instances --instance-ids "$h_id" \
+        --query 'TerminatingInstances[0].[InstanceId,CurrentState.Name]' --output text
+      if [[ "$WAIT" == "1" ]]; then
+        echo "  Waiting for $h_id to reach 'terminated'..."
+        aws "${H_AWS[@]}" ec2 wait instance-terminated --instance-ids "$h_id"
+      fi
+    fi
+  done < <(jq -rs 'unique_by(.instance_id)[] | [(.instance_id // ""), (.region // ""), (.profile // ""), (.vpc_name // "")] | @tsv' "$HISTORY_FILE")
+  rm -f "$STATE_FILE"
+  if [[ "$FOUND_ANY" == "0" ]]; then
+    echo "All instances tracked in $HISTORY_FILE are already terminated."
+  fi
+  if [[ "$DESTROY_VPC" == "1" ]]; then
+    eff_reg="${REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-eu-north-1}}}"
+    VPC_ARGS=(destroy --region "$eff_reg" --vpc-name "$VPC_NAME")
+    [[ -n "$PROFILE" ]] && VPC_ARGS+=(--profile "$PROFILE")
+    "$SCRIPT_DIR/vpc.sh" "${VPC_ARGS[@]}"
+  fi
+  exit 0
+fi
+
 if [[ -z "$INSTANCE_ID" ]]; then
   if [[ ! -f "$STATE_FILE" ]]; then
-    echo "Usage: $0 [instance-id] [region] [--profile P] [--wait] [--destroy-vpc]" >&2
+    echo "Usage: $0 [instance-id] [region] [--profile P] [--wait] [--destroy-vpc] [--all]" >&2
     echo "  (no $STATE_FILE found)" >&2
     exit 1
   fi

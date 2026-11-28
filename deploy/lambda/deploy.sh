@@ -93,8 +93,25 @@ fi
 AWS_ARGS=(--region "$REGION")
 [[ -n "$PROFILE" ]] && AWS_ARGS+=(--profile "$PROFILE")
 
+extract_s3_bucket() {
+  local uri="$1"
+  local flag="$2"
+  if [[ ! "$uri" =~ ^s3://([^/]+)/.+ ]]; then
+    echo "Error: $flag must have the form s3://<bucket>/<key> (got '$uri')." >&2
+    exit 2
+  fi
+  echo "${BASH_REMATCH[1]}"
+}
+
 ACCOUNT_ID=$(aws "${AWS_ARGS[@]}" sts get-caller-identity --query Account --output text)
-MODEL_BUCKET=$(echo "$MODEL_S3" | sed -E 's|^s3://([^/]+)/.*|\1|')
+MODEL_BUCKET=$(extract_s3_bucket "$MODEL_S3" "--model-s3")
+S3_BUCKETS=("$MODEL_BUCKET")
+if [[ -n "$IKV_S3" ]]; then
+  IKV_BUCKET=$(extract_s3_bucket "$IKV_S3" "--ikv-s3")
+  if [[ "$IKV_BUCKET" != "$MODEL_BUCKET" ]]; then
+    S3_BUCKETS+=("$IKV_BUCKET")
+  fi
+fi
 echo "Deploying AWS Lambda Managed Instances (GPU) in $REGION (account $ACCOUNT_ID)..."
 
 # 1. Dedicated VPC with S3 VPC Gateway Endpoint (never uses default VPC)
@@ -151,12 +168,13 @@ aws "${AWS_ARGS[@]}" iam attach-role-policy \
   --role-name "$EXEC_ROLE_NAME" \
   --policy-arn "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 
-S3_POLICY=$(jq -n --arg bucket "$MODEL_BUCKET" '{
+S3_RESOURCES=$(printf '%s\n' "${S3_BUCKETS[@]}" | jq -R . | jq -s '[.[] | ("arn:aws:s3:::" + .), ("arn:aws:s3:::" + . + "/*")] | unique')
+S3_POLICY=$(jq -n --argjson res "$S3_RESOURCES" '{
   Version: "2012-10-17",
   Statement: [{
     Effect: "Allow",
-    Action: ["s3:GetObject", "s3:ListBucket", "s3:HeadObject"],
-    Resource: ["arn:aws:s3:::" + $bucket, "arn:aws:s3:::" + $bucket + "/*"]
+    Action: ["s3:GetObject", "s3:ListBucket"],
+    Resource: $res
   }]
 }')
 aws "${AWS_ARGS[@]}" iam put-role-policy \
@@ -176,8 +194,16 @@ SCALE_CFG_JSON=$(jq -n --argjson maxv "$MAX_VCPU" '{MaxVCpuCount: $maxv, Scaling
 
 if aws "${AWS_ARGS[@]}" lambda get-capacity-provider --capacity-provider-name "$CP_NAME" >/dev/null 2>&1; then
   echo "Reusing existing Capacity Provider '$CP_NAME'..."
-  CP_ARN=$(aws "${AWS_ARGS[@]}" lambda get-capacity-provider \
-    --capacity-provider-name "$CP_NAME" --query 'CapacityProvider.CapacityProviderArn' --output text)
+  EXISTING_CP=$(aws "${AWS_ARGS[@]}" lambda get-capacity-provider --capacity-provider-name "$CP_NAME" --output json)
+  CP_ARN=$(echo "$EXISTING_CP" | jq -r '.CapacityProvider.CapacityProviderArn')
+  EXIST_TYPES=$(echo "$EXISTING_CP" | jq -c '(.CapacityProvider.InstanceRequirements.AllowedInstanceTypes // []) | sort')
+  REQ_TYPES=$(echo "$TYPES_JSON" | jq -c 'sort')
+  EXIST_VCPU=$(echo "$EXISTING_CP" | jq -r '.CapacityProvider.CapacityProviderScalingConfig.MaxVCpuCount // empty')
+  if [[ "$EXIST_TYPES" != "$REQ_TYPES" || "$EXIST_VCPU" != "$MAX_VCPU" ]]; then
+    echo "Error: existing Capacity Provider '$CP_NAME' has types=$EXIST_TYPES max_vcpu=$EXIST_VCPU, but requested types=$REQ_TYPES max_vcpu=$MAX_VCPU." >&2
+    echo "  Run ./deploy/lambda/destroy.sh first (or pass matching --types / --max-vcpu) so settings are not silently ignored." >&2
+    exit 1
+  fi
 else
   echo "Creating GPU Capacity Provider '$CP_NAME' ($INSTANCE_TYPES, max ${MAX_VCPU} vCPUs)..."
   CP_ARN=$(aws "${AWS_ARGS[@]}" lambda create-capacity-provider \
@@ -192,14 +218,22 @@ fi
 echo "  Capacity Provider ARN: $CP_ARN"
 
 # Wait for Capacity Provider to become Active
+CP_READY=0
 for _ in $(seq 1 60); do
   CP_STATE=$(aws "${AWS_ARGS[@]}" lambda get-capacity-provider \
     --capacity-provider-name "$CP_NAME" --query 'CapacityProvider.State' --output text)
   echo "  Capacity Provider state: $CP_STATE"
-  [[ "$CP_STATE" == "Active" ]] && break
+  if [[ "$CP_STATE" == "Active" ]]; then
+    CP_READY=1
+    break
+  fi
   [[ "$CP_STATE" == "Failed" ]] && { echo "Capacity Provider failed!" >&2; exit 1; }
   sleep 5
 done
+if [[ "$CP_READY" != "1" ]]; then
+  echo "Error: timed out waiting for Capacity Provider '$CP_NAME' to reach Active (last state: $CP_STATE)." >&2
+  exit 1
+fi
 
 # 4. Create or Update Lambda Managed Instances GPU Function
 CP_FN_CFG=$(jq -n \
@@ -230,10 +264,134 @@ ENV_JSON=$(jq -n \
       INKY_EFFORT: "low"
    }}')
 
+wait_last_update_successful() {
+  local ok=0
+  local st="InProgress"
+  for _ in $(seq 1 60); do
+    st=$(aws "${AWS_ARGS[@]}" lambda get-function-configuration \
+      --function-name "$FN_NAME" --query 'LastUpdateStatus' --output text 2>/dev/null || echo "InProgress")
+    echo "  Function LastUpdateStatus: $st"
+    if [[ "$st" == "Successful" || "$st" == "None" ]]; then
+      ok=1
+      break
+    fi
+    if [[ "$st" == "Failed" ]]; then
+      aws "${AWS_ARGS[@]}" lambda get-function-configuration --function-name "$FN_NAME" >&2
+      exit 1
+    fi
+    sleep 5
+  done
+  if [[ "$ok" != "1" ]]; then
+    echo "Error: timed out waiting for Lambda function '$FN_NAME' LastUpdateStatus=Successful (last: $st)." >&2
+    exit 1
+  fi
+}
+
 if aws "${AWS_ARGS[@]}" lambda get-function --function-name "$FN_NAME" >/dev/null 2>&1; then
-  echo "Updating existing Lambda function '$FN_NAME'..."
+  echo "Updating existing Lambda function '$FN_NAME' configuration and image..."
+  wait_last_update_successful
+
+  # Update function configuration (memory, ephemeral storage, timeout, env, capacity provider, role, accelerator)
+  UPDATE_CFG_PAYLOAD=$(jq -n \
+    --arg fn "$FN_NAME" \
+    --arg role "$EXEC_ROLE_ARN" \
+    --argjson mem "$MEMORY_MB" \
+    --argjson eph "$EPHEMERAL_MB" \
+    --argjson timeout "$TIMEOUT_S" \
+    --argjson accel "$ACCEL_GIB" \
+    --argjson env "$ENV_JSON" \
+    --argjson cpcfg "$CP_FN_CFG" \
+    '{
+      FunctionName: $fn,
+      Role: $role,
+      MemorySize: $mem,
+      EphemeralStorage: {Size: $eph},
+      Timeout: $timeout,
+      Environment: $env,
+      CapacityProviderConfig: $cpcfg,
+      AcceleratorConfig: {AcceleratorMemorySize: $accel}
+    }')
+  if aws lambda update-function-configuration help 2>/dev/null | grep -q -- "--accelerator-config"; then
+    aws "${AWS_ARGS[@]}" lambda update-function-configuration --cli-input-json "$UPDATE_CFG_PAYLOAD" >/dev/null
+  else
+    # Fallback for aws-cli builds predating Nov 2026 AcceleratorConfig schema:
+    # sign and PUT directly to Lambda UpdateFunctionConfiguration REST API (AWS SigV4).
+    CREDS_JSON=$(aws "${AWS_ARGS[@]}" configure export-credentials --format process)
+    python3 -c '
+import datetime, hashlib, hmac, json, sys, urllib.error, urllib.parse, urllib.request
+
+region = sys.argv[1]
+fn_name = sys.argv[2]
+payload = sys.argv[3].encode("utf-8")
+creds = json.loads(sys.stdin.read())
+ak, sk, st = creds["AccessKeyId"], creds["SecretAccessKey"], creds.get("SessionToken", "")
+
+service = "lambda"
+host = f"lambda.{region}.amazonaws.com"
+fn_quoted = urllib.parse.quote(fn_name, safe="")
+uri = f"/2015-03-31/functions/{fn_quoted}/configuration"
+now = datetime.datetime.now(datetime.timezone.utc)
+amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+date_stamp = now.strftime("%Y%m%d")
+
+payload_hash = hashlib.sha256(payload).hexdigest()
+headers = {
+    "content-type": "application/json",
+    "host": host,
+    "x-amz-date": amz_date,
+}
+if st:
+    headers["x-amz-security-token"] = st
+
+signed_keys = sorted(headers.keys())
+canonical_headers = "".join(f"{k}:{headers[k]}\n" for k in signed_keys)
+signed_headers = ";".join(signed_keys)
+canonical_request = "\n".join(["PUT", uri, "", canonical_headers, signed_headers, payload_hash])
+scope = f"{date_stamp}/{region}/{service}/aws4_request"
+string_to_sign = "\n".join([
+    "AWS4-HMAC-SHA256",
+    amz_date,
+    scope,
+    hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+])
+
+def sign(key, msg):
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+k_date = sign(("AWS4" + sk).encode("utf-8"), date_stamp)
+k_region = sign(k_date, region)
+k_service = sign(k_region, service)
+k_signing = sign(k_service, "aws4_request")
+signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+auth = f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+
+req = urllib.request.Request(
+    f"https://{host}{uri}",
+    data=payload,
+    method="PUT",
+    headers={
+        "Content-Type": "application/json",
+        "X-Amz-Date": amz_date,
+        "Authorization": auth,
+        **({"X-Amz-Security-Token": st} if st else {}),
+    },
+)
+try:
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+        lus = body.get("LastUpdateStatus", "?")
+        print(f"  Updated function configuration (LastUpdateStatus: {lus})")
+except urllib.error.HTTPError as e:
+    err_body = e.read().decode("utf-8", errors="replace")
+    sys.stderr.write(f"Lambda UpdateFunctionConfiguration HTTP {e.code}: {err_body}\n")
+    sys.exit(1)
+' "$REGION" "$FN_NAME" "$(echo "$UPDATE_CFG_PAYLOAD" | jq -c 'del(.FunctionName)')" <<<"$CREDS_JSON"
+  fi
+  wait_last_update_successful
+
   aws "${AWS_ARGS[@]}" lambda update-function-code \
     --function-name "$FN_NAME" --image-uri "$IMAGE_URI" --publish-to LATEST_PUBLISHED >/dev/null
+  wait_last_update_successful
 else
   echo "Creating Lambda Managed Instances GPU function '$FN_NAME' (${ACCEL_GIB} GiB GPU, ${MEMORY_MB} MB RAM, ${EPHEMERAL_MB} MB NVMe /tmp)..."
   CREATE_PAYLOAD=$(jq -n \
@@ -340,17 +498,26 @@ fi
 
 # Wait for $LATEST creation/update, then ensure $LATEST.PUBLISHED is published and Active
 QUALIFIER="\$LATEST.PUBLISHED"
+BASE_READY=0
+BASE_STATE="Pending"
 for _ in $(seq 1 60); do
   BASE_STATE=$(aws "${AWS_ARGS[@]}" lambda get-function-configuration \
     --function-name "$FN_NAME" --query 'State' --output text 2>/dev/null || echo "Pending")
   echo "  Base function state: $BASE_STATE"
-  [[ "$BASE_STATE" == "Active" || "$BASE_STATE" == "ActiveNonInvocable" ]] && break
+  if [[ "$BASE_STATE" == "Active" || "$BASE_STATE" == "ActiveNonInvocable" ]]; then
+    BASE_READY=1
+    break
+  fi
   [[ "$BASE_STATE" == "Failed" ]] && {
     aws "${AWS_ARGS[@]}" lambda get-function-configuration --function-name "$FN_NAME" >&2
     exit 1
   }
   sleep 5
 done
+if [[ "$BASE_READY" != "1" ]]; then
+  echo "Error: timed out waiting for base function '$FN_NAME' to become ready (last state: $BASE_STATE)." >&2
+  exit 1
+fi
 
 if ! aws "${AWS_ARGS[@]}" lambda get-function-configuration \
   --function-name "$FN_NAME" --qualifier "$QUALIFIER" >/dev/null 2>&1; then
@@ -359,18 +526,27 @@ if ! aws "${AWS_ARGS[@]}" lambda get-function-configuration \
     --function-name "$FN_NAME" --publish-to LATEST_PUBLISHED >/dev/null
 fi
 
+PUB_READY=0
+FN_STATE="Pending"
 for _ in $(seq 1 120); do
   FN_STATE=$(aws "${AWS_ARGS[@]}" lambda get-function-configuration \
     --function-name "$FN_NAME" --qualifier "$QUALIFIER" \
     --query 'State' --output text 2>/dev/null || echo "Pending")
   echo "  Published version state: $FN_STATE"
-  [[ "$FN_STATE" == "Active" ]] && break
+  if [[ "$FN_STATE" == "Active" ]]; then
+    PUB_READY=1
+    break
+  fi
   [[ "$FN_STATE" == "Failed" ]] && {
     aws "${AWS_ARGS[@]}" lambda get-function-configuration --function-name "$FN_NAME" --qualifier "$QUALIFIER" >&2
     exit 1
   }
   sleep 5
 done
+if [[ "$PUB_READY" != "1" ]]; then
+  echo "Error: timed out waiting for published version '$FN_NAME:$QUALIFIER' to become Active (last state: $FN_STATE)." >&2
+  exit 1
+fi
 
 # 5. Configure Scale-to-Zero (MinExecutionEnvironments=0)
 echo "Configuring function scaling (MinExecutionEnvironments=$MIN_ENVS, MaxExecutionEnvironments=$MAX_ENVS)..."

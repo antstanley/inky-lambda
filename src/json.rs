@@ -13,12 +13,15 @@ pub enum JsonValue {
     Obj(Vec<(String, JsonValue)>),
 }
 
+pub const MAX_JSON_DEPTH: usize = 128;
+
 #[allow(dead_code)]
 impl JsonValue {
     pub fn parse(input: &str) -> Result<JsonValue, String> {
         let mut p = Parser {
             b: input.as_bytes(),
             i: 0,
+            depth: 0,
         };
         p.ws();
         let v = p.val()?;
@@ -142,6 +145,7 @@ pub fn write_escaped_str(s: &str, out: &mut String) {
 struct Parser<'a> {
     b: &'a [u8],
     i: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -280,6 +284,16 @@ impl<'a> Parser<'a> {
     }
 
     fn arr(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded ({MAX_JSON_DEPTH})"));
+        }
+        self.depth += 1;
+        let res = self.arr_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn arr_inner(&mut self) -> Result<JsonValue, String> {
         self.i += 1;
         self.ws();
         let mut items = Vec::new();
@@ -302,6 +316,16 @@ impl<'a> Parser<'a> {
     }
 
     fn obj(&mut self) -> Result<JsonValue, String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err(format!("JSON nesting depth exceeded ({MAX_JSON_DEPTH})"));
+        }
+        self.depth += 1;
+        let res = self.obj_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn obj_inner(&mut self) -> Result<JsonValue, String> {
         self.i += 1;
         self.ws();
         let mut pairs = Vec::new();
@@ -353,5 +377,43 @@ mod tests {
     fn test_json_rejects_malformed() {
         assert!(JsonValue::parse("{bad}").is_err());
         assert!(JsonValue::parse("{\"a\":1} trailing").is_err());
+    }
+
+    #[test]
+    fn test_json_depth_limit_on_spawned_thread() {
+        let handle = std::thread::spawn(|| {
+            // Deeply nested arrays and objects must return Err without overflowing stack (R2-02)
+            let deep_arr = "[".repeat(100_000);
+            assert!(JsonValue::parse(&deep_arr).is_err());
+
+            let deep_obj = "{\"a\":".repeat(100_000);
+            assert!(JsonValue::parse(&deep_obj).is_err());
+
+            // Exact limit must parse cleanly; limit + 1 must be rejected
+            let ok_arr = format!("{}{}", "[".repeat(MAX_JSON_DEPTH), "]".repeat(MAX_JSON_DEPTH));
+            assert!(JsonValue::parse(&ok_arr).is_ok());
+
+            let bad_arr = format!(
+                "{}{}",
+                "[".repeat(MAX_JSON_DEPTH + 1),
+                "]".repeat(MAX_JSON_DEPTH + 1)
+            );
+            assert!(JsonValue::parse(&bad_arr).is_err());
+
+            let ok_obj = format!(
+                "{}1{}",
+                "{\"a\":".repeat(MAX_JSON_DEPTH),
+                "}".repeat(MAX_JSON_DEPTH)
+            );
+            assert!(JsonValue::parse(&ok_obj).is_ok());
+
+            let bad_obj = format!(
+                "{}1{}",
+                "{\"a\":".repeat(MAX_JSON_DEPTH + 1),
+                "}".repeat(MAX_JSON_DEPTH + 1)
+            );
+            assert!(JsonValue::parse(&bad_obj).is_err());
+        });
+        handle.join().expect("parser thread must not overflow stack");
     }
 }

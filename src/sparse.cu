@@ -356,6 +356,9 @@ __device__ __forceinline__ void radix_topk_256(
     __shared__ uint32_t ci[256];
     __shared__ uint32_t cut_bin, cut_rem, ncand;
 
+    // 4-pass 8-bit radix selection -> exact 32-bit float score threshold `thresh32` (R2-09).
+    // Guarantees all strictly better pages (< K_ret <= 128) fit without overflow and breaks
+    // exact float ties deterministically by lowest page index `p`.
     hist[tid] = 0u;
     __syncthreads();
     for (uint32_t p = tid; p < nfar; p += 256u) {
@@ -391,27 +394,97 @@ __device__ __forceinline__ void radix_topk_256(
             acc += c;
         }
         cut_bin = (cb1 << 8) | cb2;
+        cut_rem = cut_rem - acc;
+    }
+    __syncthreads();
+    const uint32_t p16 = cut_bin;
+
+    hist[tid] = 0u;
+    __syncthreads();
+    for (uint32_t p = tid; p < nfar; p += 256u) {
+        const uint32_t u = float_to_ord(sc_buf[p]);
+        if ((u >> 16) == p16) atomicAdd(&hist[(u >> 8) & 255u], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0u, cb3 = 0u;
+        for (int bi = 255; bi >= 0; --bi) {
+            const uint32_t c = hist[bi];
+            if (acc + c >= cut_rem) { cb3 = (uint32_t)bi; break; }
+            acc += c;
+        }
+        cut_bin = (p16 << 8) | cb3;
+        cut_rem = cut_rem - acc;
+    }
+    __syncthreads();
+    const uint32_t p24 = cut_bin;
+
+    hist[tid] = 0u;
+    __syncthreads();
+    for (uint32_t p = tid; p < nfar; p += 256u) {
+        const uint32_t u = float_to_ord(sc_buf[p]);
+        if ((u >> 8) == p24) atomicAdd(&hist[u & 255u], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0u, cb4 = 0u;
+        for (int bi = 255; bi >= 0; --bi) {
+            const uint32_t c = hist[bi];
+            if (acc + c >= cut_rem) { cb4 = (uint32_t)bi; break; }
+            acc += c;
+        }
+        cut_bin = (p24 << 8) | cb4;
         ncand = 0u;
     }
     __syncthreads();
-    const uint32_t thresh16 = cut_bin;
+    const uint32_t thresh32 = cut_bin;
 
+    // 1. Collect all pages strictly above thresh32 (guaranteed < K_ret <= 128 -> always fits)
     for (uint32_t p = tid; p < nfar; p += 256u) {
         const float v = sc_buf[p];
-        if ((float_to_ord(v) >> 16) > thresh16) {
+        if (float_to_ord(v) > thresh32) {
             const uint32_t pos_c = atomicAdd(&ncand, 1u);
             if (pos_c < 256u) { cv[pos_c] = v; ci[pos_c] = p; }
         }
     }
     __syncthreads();
-    for (uint32_t p = tid; p < nfar; p += 256u) {
-        const float v = sc_buf[p];
-        if ((float_to_ord(v) >> 16) == thresh16) {
-            const uint32_t pos_c = atomicAdd(&ncand, 1u);
-            if (pos_c < 256u) { cv[pos_c] = v; ci[pos_c] = p; }
+
+    // 2. Deterministically fill remaining slots up to K_ret with lowest-index pages at thresh32
+    const int sg = tid >> 5;
+    const int lane = tid & 31;
+    for (uint32_t base = 0u; base < nfar; base += 256u) {
+        const uint32_t cur_n = ncand;
+        if (cur_n >= K_ret) break;
+        const uint32_t p = base + (uint32_t)tid;
+        const bool is_tie = (p < nfar) && (float_to_ord(sc_buf[p]) == thresh32);
+        const uint32_t wmask = __ballot_sync(FULL_MASK, is_tie);
+        const uint32_t wrank = (uint32_t)__popc(wmask & ((1u << lane) - 1u));
+        if (lane == 0) hist[sg] = (uint32_t)__popc(wmask);
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t s = 0u;
+            for (int w = 0; w < 8; ++w) {
+                const uint32_t c = hist[w];
+                hist[w] = s;
+                s += c;
+            }
+            hist[8] = s;
         }
+        __syncthreads();
+        if (is_tie) {
+            const uint32_t pos_c = cur_n + hist[sg] + wrank;
+            if (pos_c < K_ret) {
+                cv[pos_c] = sc_buf[p];
+                ci[pos_c] = p;
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            ncand = min(cur_n + hist[8], K_ret);
+        }
+        __syncthreads();
     }
-    __syncthreads();
+
     const uint32_t n = min(ncand, 256u);
     if ((uint32_t)tid >= n) { cv[tid] = SPARSE_NEG_INF; ci[tid] = 0x7fffffffu; }
     __syncthreads();

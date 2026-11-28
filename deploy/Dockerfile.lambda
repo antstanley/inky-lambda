@@ -14,7 +14,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     curl ca-certificates build-essential pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+ARG RUST_TOOLCHAIN=1.99.1
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain "${RUST_TOOLCHAIN}"
 ENV PATH="/root/.cargo/bin:/usr/local/cuda/bin:${PATH}"
 
 WORKDIR /src
@@ -25,10 +26,13 @@ COPY src ./src
 ENV INKY_FORCE_CUDA=1
 RUN cargo build --release --locked
 
-# Fetch static s5cmd binary for fast parallel S3 -> /tmp NVMe cold-start downloads
+# Fetch static s5cmd binary with pinned SHA-256 verification (R2-14)
 ARG S5CMD_VERSION=2.3.0
-RUN curl -fsSL "https://github.com/peak/s5cmd/releases/download/v${S5CMD_VERSION}/s5cmd_${S5CMD_VERSION}_Linux-64bit.tar.gz" \
-    | tar -xz -C /usr/local/bin s5cmd \
+ARG S5CMD_SHA256=de0fdbfa3aceae55e069ba81a0fc17b2026567637603734a387b2fca06c299b4
+RUN curl -fsSL -o /tmp/s5cmd.tar.gz "https://github.com/peak/s5cmd/releases/download/v${S5CMD_VERSION}/s5cmd_${S5CMD_VERSION}_Linux-64bit.tar.gz" \
+    && echo "${S5CMD_SHA256}  /tmp/s5cmd.tar.gz" | sha256sum -c - \
+    && tar -xzf /tmp/s5cmd.tar.gz -C /usr/local/bin s5cmd \
+    && rm -f /tmp/s5cmd.tar.gz \
     && chmod +x /usr/local/bin/s5cmd
 
 # Minimal runtime stage (~105 MB vs 10-15 GB Python/PyTorch/vLLM containers)

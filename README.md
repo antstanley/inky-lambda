@@ -125,11 +125,12 @@ docker push <account>.dkr.ecr.us-east-1.amazonaws.com/inky-lambda:latest
   --ikv-s3 s3://<bucket>/codebase_25k_prefix.ikv \
   --ctx 32768 --memory-mb 8192 --mem-per-vcpu 4.0 --accel-gib 48 --max-concurrency 8 --kv4 --sparse
 
-# 3. Invoke (queries the 25K S3 .ikv cartridge with ~123 ms TTFT and 0 prefix KV duplication!)
+# 3. Invoke (queries the 25K S3 .ikv cartridge with ~123 ms TTFT and 0 prefix KV duplication;
+#    effort is baked into --wrap-prefix cartridges and reported in inky_stats.effort_applied)
 aws --region us-east-1 lambda invoke \
   --function-name inky-lambda-gpu --qualifier '$LATEST.PUBLISHED' \
   --cli-binary-format raw-in-base64-out \
-  --payload '{"prompt":"Summarize the architecture in 3 sentences.","max_tokens":150,"effort":"none","temp":0.0}' \
+  --payload '{"prompt":"Summarize the architecture in 3 sentences.","max_tokens":150,"temp":0.0}' \
   /tmp/out.json && cat /tmp/out.json
 
 # 4. Tear down ALL Lambda compute + Capacity Provider + IAM + dedicated VPC (leaves S3 intact)

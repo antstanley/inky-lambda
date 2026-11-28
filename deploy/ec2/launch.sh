@@ -44,6 +44,7 @@ ON_DEMAND=0
 NO_USER_DATA=0
 MAX_RUNTIME_HOURS=8
 TERMINATE_ON_FAIL=0
+FORCE=0
 TIMEOUT=300
 INTERVAL=5
 
@@ -68,6 +69,7 @@ while [[ $# -gt 0 ]]; do
     --no-user-data)         NO_USER_DATA=1; shift ;;
     --max-runtime-hours)    MAX_RUNTIME_HOURS="$2"; shift 2 ;;
     --terminate-on-failure) TERMINATE_ON_FAIL=1; shift ;;
+    --force)                FORCE=1; shift ;;
     --timeout)              TIMEOUT="$2"; shift 2 ;;
     -h|--help)
       sed -n '2,21p' "$0"
@@ -153,11 +155,25 @@ else
   SUBNET_CANDIDATES=("")
 fi
 
-# Warn if a previously recorded instance might still be running
+# Refuse to overwrite $STATE_FILE if a previously recorded instance is still active (R2-13)
 if [[ -f "$STATE_FILE" ]]; then
   PREV_ID=$(jq -r '.instance_id // empty' "$STATE_FILE" 2>/dev/null || true)
+  PREV_REGION=$(jq -r '.region // empty' "$STATE_FILE" 2>/dev/null || true)
+  PREV_PROFILE=$(jq -r '.profile // empty' "$STATE_FILE" 2>/dev/null || true)
   if [[ -n "$PREV_ID" ]]; then
-    echo "Note: $STATE_FILE currently references $PREV_ID (all launches are also logged to $HISTORY_FILE)."
+    PREV_AWS=(--region "${PREV_REGION:-$REGION}")
+    [[ -n "${PREV_PROFILE:-$PROFILE}" ]] && PREV_AWS+=(--profile "${PREV_PROFILE:-$PROFILE}")
+    PREV_STATE=$(aws "${PREV_AWS[@]}" ec2 describe-instances \
+      --instance-ids "$PREV_ID" \
+      --query 'Reservations[0].Instances[0].State.Name' --output text 2>/dev/null || echo "unknown")
+    if [[ "$PREV_STATE" == "pending" || "$PREV_STATE" == "running" ]]; then
+      if [[ "$FORCE" != "1" ]]; then
+        echo "Error: $STATE_FILE already tracks an active instance $PREV_ID (state=$PREV_STATE in ${PREV_REGION:-$REGION})." >&2
+        echo "  Terminate it first (./deploy/ec2/terminate.sh) or re-run with --force (use ./deploy/ec2/terminate.sh --all to clean up all tracked instances)." >&2
+        exit 1
+      fi
+      echo "Warning: --force set; overwriting $STATE_FILE while $PREV_ID is still $PREV_STATE (tracked in $HISTORY_FILE)." >&2
+    fi
   fi
 fi
 
@@ -256,7 +272,12 @@ for ITYPE in "${CANDIDATES[@]}"; do
 
   for SUB in "${SUBNET_CANDIDATES[@]}"; do
     MODE_LABEL=$([[ "$ON_DEMAND" == "1" ]] && echo "on-demand" || echo "spot")
-    echo "Attempting $MODE_LABEL launch: type=$ITYPE region=$REGION${SUB:+ subnet=$SUB} (auto-terminate: ${MAX_RUNTIME_HOURS}h)..."
+    if [[ "$NO_USER_DATA" != "1" && "$MAX_RUNTIME_HOURS" -gt 0 ]]; then
+      AUTO_TERM_LABEL="${MAX_RUNTIME_HOURS}h"
+    else
+      AUTO_TERM_LABEL="disabled"
+    fi
+    echo "Attempting $MODE_LABEL launch: type=$ITYPE region=$REGION${SUB:+ subnet=$SUB} (auto-terminate: ${AUTO_TERM_LABEL})..."
 
     CMD=(aws "${AWS_ARGS[@]}" ec2 run-instances
       --instance-type "$ITYPE"

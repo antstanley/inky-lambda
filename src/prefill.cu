@@ -759,7 +759,7 @@ struct AttnBArgs {
     uint32_t T, p0, ring, cap, k_base, v_base, window, qp_off;
     uint32_t rp_off, sink_off, gate_off, out_off, relbias_w, ghalf;
     int32_t  kpos0;
-    uint32_t pad2; // 0 = dense KV; >0 = shared-prefix cascade for full slot (pad2 - 1)
+    uint32_t pad2; // full (window==0): 0=dense, >0=shared-prefix slot (pad2-1); SWA (window>0): kmin floor (R2-04)
 };
 
 extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
@@ -796,14 +796,16 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
     const float* relb = (const float*)(PB + a.relbias_w);
     const uint32_t plast  = a.p0 + t0 + nq - 1;
     const uint32_t pfirst = a.p0 + t0;
-    const uint32_t kstart = (a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0;
+    const uint32_t kmin   = (a.window > 0u) ? a.pad2 : 0u;
+    const uint32_t kstart = max((a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0u, kmin);
 
+    const bool        has_pfx  = (a.window == 0u && a.pad2 != 0u);
     const PrefixDesc* pfx_desc = (const PrefixDesc*)((const uint32_t*)D.ctr + 192);
-    const uint32_t pfx_len     = (a.pad2 != 0u) ? pfx_desc->prefix_len : 0u;
-    const kv_t*    PKV         = (a.pad2 != 0u) ? (const kv_t*)pfx_desc->kv_full : nullptr;
-    const uint64_t p_gstr      = (a.pad2 != 0u) ? ((uint64_t)pfx_desc->full_cap * KV_ROW_ELEMS) : 0ull;
-    const uint64_t p_k_base    = (a.pad2 != 0u) ? ((uint64_t)((a.pad2 - 1u) * 2u)     * NKV * p_gstr) : 0ull;
-    const uint64_t p_v_base    = (a.pad2 != 0u) ? ((uint64_t)((a.pad2 - 1u) * 2u + 1u) * NKV * p_gstr) : 0ull;
+    const uint32_t pfx_len     = has_pfx ? pfx_desc->prefix_len : 0u;
+    const kv_t*    PKV         = has_pfx ? (const kv_t*)pfx_desc->kv_full : nullptr;
+    const uint64_t p_gstr      = has_pfx ? ((uint64_t)pfx_desc->full_cap * KV_ROW_ELEMS) : 0ull;
+    const uint64_t p_k_base    = has_pfx ? ((uint64_t)((a.pad2 - 1u) * 2u)     * NKV * p_gstr) : 0ull;
+    const uint64_t p_v_base    = has_pfx ? ((uint64_t)((a.pad2 - 1u) * 2u + 1u) * NKV * p_gstr) : 0ull;
 
     float o[AQT * 3], m[AQT * 3], l[AQT * 3];
     #pragma unroll
@@ -1000,13 +1002,15 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
     const float* relb = (const float*)(PB + a.relbias_w);
     const uint32_t pfirst = a.p0 + t0;
     const uint32_t plast  = a.p0 + t0 + nq - 1;
-    const uint32_t kstart = (a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0u;
+    const uint32_t kmin   = (a.window > 0u) ? a.pad2 : 0u;
+    const uint32_t kstart = max((a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0u, kmin);
+    const bool        has_pfx  = (a.window == 0u && a.pad2 != 0u);
     const PrefixDesc* pfx_desc = (const PrefixDesc*)((const uint32_t*)D.ctr + 192);
-    const uint32_t pfx_len     = (a.pad2 != 0u) ? pfx_desc->prefix_len : 0u;
-    const kv_t*    PKV         = (a.pad2 != 0u) ? (const kv_t*)pfx_desc->kv_full : nullptr;
-    const uint64_t p_gstr      = (a.pad2 != 0u) ? ((uint64_t)pfx_desc->full_cap * KV_ROW_ELEMS) : 0ull;
-    const uint64_t p_k_base    = (a.pad2 != 0u) ? ((uint64_t)((a.pad2 - 1u) * 2u)     * NKV * p_gstr) : 0ull;
-    const uint64_t p_v_base    = (a.pad2 != 0u) ? ((uint64_t)((a.pad2 - 1u) * 2u + 1u) * NKV * p_gstr) : 0ull;
+    const uint32_t pfx_len     = has_pfx ? pfx_desc->prefix_len : 0u;
+    const kv_t*    PKV         = has_pfx ? (const kv_t*)pfx_desc->kv_full : nullptr;
+    const uint64_t p_gstr      = has_pfx ? ((uint64_t)pfx_desc->full_cap * KV_ROW_ELEMS) : 0ull;
+    const uint64_t p_k_base    = has_pfx ? ((uint64_t)((a.pad2 - 1u) * 2u)     * NKV * p_gstr) : 0ull;
+    const uint64_t p_v_base    = has_pfx ? ((uint64_t)((a.pad2 - 1u) * 2u + 1u) * NKV * p_gstr) : 0ull;
     __syncthreads();
 
     for (uint32_t kc = kstart; kc <= plast; kc += FA_K) {

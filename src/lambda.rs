@@ -8,22 +8,68 @@
 use crate::engine::{KvMode, SparseConfig};
 use crate::json::JsonValue;
 use crate::lanes::{spawn_scheduler, InferenceRequest, InferenceResponse, ModelInfo, SchedulerConfig};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 8 * 1024;
+const MAX_HTTP_HEADERS: usize = 128;
+const HTTP_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const HTTP_WRITE_TIMEOUT: Duration = Duration::from_secs(300);
+
 // =============================================================================
 // Fast S3 cold-start model fetcher (uses s5cmd over S3 VPC Gateway Endpoint,
-// falling back to aws s3 cp if s5cmd is unavailable)
+// falling back to aws s3 cp if s5cmd is unavailable). Downloads atomically to a
+// sibling `.part.<pid>` path and renames on success so partial files are never reused.
 // =============================================================================
+
+fn has_valid_gguf_magic(path: &str) -> bool {
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let Ok(meta) = f.metadata() else {
+        return false;
+    };
+    if meta.len() < 64 {
+        return false;
+    }
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"GGUF"
+}
+
+fn cleanup_stale_parts(dst: &str) {
+    let p = Path::new(dst);
+    let Some(parent) = p.parent() else { return };
+    let Some(fname) = p.file_name().and_then(|s| s.to_str()) else { return };
+    let prefix = format!("{fname}.part.");
+    if let Ok(rd) = std::fs::read_dir(parent) {
+        for entry in rd.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(&prefix))
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
 
 pub fn ensure_model_local(model_path: &str, s3_uri: Option<&str>) -> Result<(String, f64), String> {
     if Path::new(model_path).exists() {
-        return Ok((model_path.to_string(), 0.0));
+        if s3_uri.is_none() || has_valid_gguf_magic(model_path) {
+            return Ok((model_path.to_string(), 0.0));
+        }
+        eprintln!(
+            "[inky-lambda] removing invalid/truncated cached model {model_path}; re-downloading from S3..."
+        );
+        let _ = std::fs::remove_file(model_path);
     }
     let Some(uri) = s3_uri else {
         return Err(format!(
@@ -31,9 +77,15 @@ pub fn ensure_model_local(model_path: &str, s3_uri: Option<&str>) -> Result<(Str
         ));
     };
     if let Some(parent) = Path::new(model_path).parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create parent dir for {model_path}: {e}"))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create parent dir for {model_path}: {e}"))?;
+        }
     }
+    cleanup_stale_parts(model_path);
+    let tmp_path = format!("{model_path}.part.{}", std::process::id());
+    let _ = std::fs::remove_file(&tmp_path);
+
     let t0 = Instant::now();
     eprintln!("[inky-lambda] downloading model from {uri} -> {model_path}...");
     let status = if Command::new("s5cmd").arg("version").output().is_ok() {
@@ -45,19 +97,36 @@ pub fn ensure_model_local(model_path: &str, s3_uri: Option<&str>) -> Result<(Str
                 "--part-size",
                 "32",
                 uri,
-                model_path,
+                &tmp_path,
             ])
             .status()
-            .map_err(|e| format!("failed to spawn s5cmd: {e}"))?
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("failed to spawn s5cmd: {e}")
+            })?
     } else {
         Command::new("aws")
-            .args(["s3", "cp", "--only-show-errors", uri, model_path])
+            .args(["s3", "cp", "--only-show-errors", uri, &tmp_path])
             .status()
-            .map_err(|e| format!("failed to spawn aws s3 cp: {e}"))?
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                format!("failed to spawn aws s3 cp: {e}")
+            })?
     };
     if !status.success() {
+        let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("S3 download failed ({uri} -> {model_path}): exit {status}"));
     }
+    if !has_valid_gguf_magic(&tmp_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!(
+            "downloaded model from {uri} is truncated or missing GGUF header"
+        ));
+    }
+    std::fs::rename(&tmp_path, model_path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp_path);
+        format!("failed to rename {tmp_path} -> {model_path}: {e}")
+    })?;
     let dl_ms = t0.elapsed().as_secs_f64() * 1e3;
     let sz = std::fs::metadata(model_path).map(|m| m.len()).unwrap_or(0);
     let gib = sz as f64 / (1u64 << 30) as f64;
@@ -277,6 +346,11 @@ fn response_json(resp: &InferenceResponse, info: &ModelInfo, openai_chat: bool) 
             "ikv_mount_ms".into(),
             JsonValue::Num((info.ikv_mount_ms * 10.0).round() / 10.0),
         ),
+        (
+            "effort_applied".into(),
+            JsonValue::Str(resp.effort_applied.clone()),
+        ),
+        ("loopcd_applied".into(), JsonValue::Bool(resp.loopcd_applied)),
     ]);
     let usage = JsonValue::Obj(vec![
         (
@@ -356,57 +430,139 @@ impl HttpResponse {
     }
 }
 
+#[derive(Debug)]
+enum BodyReadError {
+    TooLarge(String),
+    Malformed(String),
+}
+
+impl BodyReadError {
+    fn msg(&self) -> &str {
+        match self {
+            BodyReadError::TooLarge(s) | BodyReadError::Malformed(s) => s.as_str(),
+        }
+    }
+}
+
+/// Read at most `max_len` bytes of a single CRLF/LF-terminated line without unbounded allocation.
+fn read_bounded_line<R: BufRead>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Option<String>, BodyReadError> {
+    let mut line = String::new();
+    let n = reader
+        .take((max_len + 1) as u64)
+        .read_line(&mut line)
+        .map_err(|e| BodyReadError::Malformed(format!("line read: {e}")))?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > max_len {
+        return Err(BodyReadError::TooLarge(format!(
+            "HTTP header/chunk line exceeded {max_len} bytes"
+        )));
+    }
+    Ok(Some(line))
+}
+
 fn read_http_body<R: BufRead>(
     reader: &mut R,
     headers: &[(String, String)],
     eof_delimited: bool,
-) -> Result<Vec<u8>, String> {
+    max_bytes: usize,
+) -> Result<Vec<u8>, BodyReadError> {
     let chunked = headers.iter().any(|(k, v)| {
         k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
     });
     if chunked {
         let mut out = Vec::new();
         loop {
-            let mut line = String::new();
-            reader
-                .read_line(&mut line)
-                .map_err(|e| format!("chunk size read: {e}"))?;
+            let line = read_bounded_line(reader, MAX_HTTP_HEADER_LINE_BYTES)?
+                .ok_or_else(|| BodyReadError::Malformed("unexpected EOF reading chunk size".into()))?;
             let hex = line.trim().split(';').next().unwrap_or("");
+            if hex.is_empty() {
+                return Err(BodyReadError::Malformed("empty chunk size".into()));
+            }
             let sz = usize::from_str_radix(hex, 16)
-                .map_err(|_| format!("bad chunk size '{hex}'"))?;
+                .map_err(|_| BodyReadError::Malformed(format!("bad chunk size '{hex}'")))?;
             if sz == 0 {
-                let mut tail = String::new();
-                let _ = reader.read_line(&mut tail);
+                // Consume optional trailer headers cleanly up to empty line
+                for _ in 0..=MAX_HTTP_HEADERS {
+                    match read_bounded_line(reader, MAX_HTTP_HEADER_LINE_BYTES)? {
+                        None => break,
+                        Some(t) if t.trim_end_matches(['\r', '\n']).is_empty() => break,
+                        Some(_) => {}
+                    }
+                }
                 break;
             }
             let start = out.len();
-            out.resize(start + sz, 0);
+            let new_len = start.checked_add(sz).ok_or_else(|| {
+                BodyReadError::TooLarge(format!(
+                    "chunked body size overflow (max {max_bytes} bytes)"
+                ))
+            })?;
+            if new_len > max_bytes {
+                return Err(BodyReadError::TooLarge(format!(
+                    "chunked body exceeds max size ({new_len} > {max_bytes} bytes)"
+                )));
+            }
+            out.resize(new_len, 0);
             reader
                 .read_exact(&mut out[start..])
-                .map_err(|e| format!("chunk data read: {e}"))?;
+                .map_err(|e| BodyReadError::Malformed(format!("chunk data read: {e}")))?;
             let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf);
+            reader
+                .read_exact(&mut crlf)
+                .map_err(|e| BodyReadError::Malformed(format!("chunk trailer read: {e}")))?;
+            if crlf != *b"\r\n" {
+                return Err(BodyReadError::Malformed("missing CRLF after chunk data".into()));
+            }
         }
         return Ok(out);
     }
-    if let Some(content_len) = headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-        .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-    {
+    let mut cl_val: Option<usize> = None;
+    for (k, v) in headers {
+        if k.eq_ignore_ascii_case("content-length") {
+            let parsed = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| BodyReadError::Malformed(format!("invalid Content-Length '{v}'")))?;
+            if let Some(prev) = cl_val {
+                if prev != parsed {
+                    return Err(BodyReadError::Malformed(
+                        "conflicting Content-Length headers".into(),
+                    ));
+                }
+            }
+            cl_val = Some(parsed);
+        }
+    }
+    if let Some(content_len) = cl_val {
+        if content_len > max_bytes {
+            return Err(BodyReadError::TooLarge(format!(
+                "Content-Length {content_len} exceeds max body size {max_bytes} bytes"
+            )));
+        }
         let mut body = vec![0u8; content_len];
         if content_len > 0 {
             reader
                 .read_exact(&mut body)
-                .map_err(|e| format!("body read: {e}"))?;
+                .map_err(|e| BodyReadError::Malformed(format!("body read: {e}")))?;
         }
         return Ok(body);
     }
     if eof_delimited {
         let mut body = Vec::new();
         reader
+            .take((max_bytes + 1) as u64)
             .read_to_end(&mut body)
-            .map_err(|e| format!("body read_to_end: {e}"))?;
+            .map_err(|e| BodyReadError::Malformed(format!("body read_to_end: {e}")))?;
+        if body.len() > max_bytes {
+            return Err(BodyReadError::TooLarge(format!(
+                "response body exceeds max size {max_bytes} bytes"
+            )));
+        }
         return Ok(body);
     }
     Ok(Vec::new())
@@ -469,7 +625,8 @@ fn http_request(
             headers.push((k.trim().to_string(), v.trim().to_string()));
         }
     }
-    let resp_body = read_http_body(&mut reader, &headers, true)?;
+    let resp_body = read_http_body(&mut reader, &headers, true, MAX_HTTP_BODY_BYTES)
+        .map_err(|e| e.msg().to_string())?;
     Ok(HttpResponse {
         status,
         headers,
@@ -564,18 +721,21 @@ pub fn run_lambda_runtime(
     };
 
     let sched_cfg = SchedulerConfig {
-        model_path: local_path,
+        model_path: local_path.clone(),
         max_ctx: ctx,
         kv_mode,
         max_lanes: max_conc,
         s3_download_ms: s3_ms,
-        unlink_model_after_load: s3_uri.is_some() && s3_ms > 0.0,
+        unlink_model_after_load: s3_uri.is_some(),
         sparse,
         ikv_uri,
     };
     let (handle, _gpu_thread) = match spawn_scheduler(sched_cfg) {
         Ok(h) => h,
         Err(e) => {
+            if s3_uri.is_some() {
+                let _ = std::fs::remove_file(&local_path);
+            }
             eprintln!("[inky-lambda] GPU init error: {e}");
             post_lambda_error(&api, "/2018-06-01/runtime/init/error", "GpuInitError", &e);
             std::process::exit(1);
@@ -667,6 +827,17 @@ fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
     let _ = stream.flush();
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+fn error_json(msg: &str) -> String {
+    JsonValue::Obj(vec![("error".into(), JsonValue::Str(msg.to_string()))]).to_json()
+}
+
 pub fn run_http_server(
     model_path: &str,
     max_ctx: usize,
@@ -691,8 +862,10 @@ pub fn run_http_server(
         .unwrap_or_else(|e| panic!("failed to start multi-lane engine: {e}"));
     let listener =
         TcpListener::bind(bind).unwrap_or_else(|e| panic!("failed to bind {bind}: {e}"));
+    let max_conns = (lanes * 4).max(64);
+    let active_conns = Arc::new(AtomicUsize::new(0));
     eprintln!(
-        "[inky-lambda] HTTP server listening on http://{bind} (GPU={}, lanes={lanes}, ctx={}, kv={}, sparse={}, shared_prefix={} tok)",
+        "[inky-lambda] HTTP server listening on http://{bind} (GPU={}, lanes={lanes}, max_conns={max_conns}, ctx={}, kv={}, sparse={}, shared_prefix={} tok)",
         handle.info.gpu_name,
         handle.info.max_ctx,
         kv_mode.name(),
@@ -701,33 +874,95 @@ pub fn run_http_server(
     );
     let default_effort = Arc::new(default_effort.to_string());
     for incoming in listener.incoming() {
-        let Ok(stream) = incoming else { continue };
+        let Ok(mut stream) = incoming else { continue };
+        let _ = stream.set_read_timeout(Some(HTTP_READ_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(HTTP_WRITE_TIMEOUT));
+
+        // Bound concurrent handler threads so slowloris/flood clients cannot exhaust threads
+        let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+        if prev >= max_conns {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            write_http_response(
+                &mut stream,
+                "503 Service Unavailable",
+                &error_json("too many concurrent HTTP connections"),
+            );
+            continue;
+        }
+        let guard = ConnGuard(Arc::clone(&active_conns));
         let handle = handle.clone();
         let default_effort = Arc::clone(&default_effort);
         thread::spawn(move || {
+            let _guard = guard;
             let mut reader = BufReader::new(stream);
-            let mut req_line = String::new();
-            if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
-                return;
-            }
+            let req_line = match read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES) {
+                Ok(Some(l)) => l,
+                Ok(None) => return,
+                Err(BodyReadError::TooLarge(e)) => {
+                    let mut stream = reader.into_inner();
+                    write_http_response(&mut stream, "414 URI Too Long", &error_json(&e));
+                    return;
+                }
+                Err(BodyReadError::Malformed(e)) => {
+                    let mut stream = reader.into_inner();
+                    write_http_response(&mut stream, "400 Bad Request", &error_json(&e));
+                    return;
+                }
+            };
             let mut parts = req_line.split_whitespace();
             let method = parts.next().unwrap_or("");
             let path = parts.next().unwrap_or("/");
             let mut headers = Vec::new();
             loop {
-                let mut line = String::new();
-                if reader.read_line(&mut line).unwrap_or(0) == 0 {
-                    break;
-                }
-                let t = line.trim_end_matches(['\r', '\n']);
-                if t.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = t.split_once(':') {
-                    headers.push((k.trim().to_string(), v.trim().to_string()));
+                match read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES) {
+                    Ok(None) => break,
+                    Ok(Some(line)) => {
+                        let t = line.trim_end_matches(['\r', '\n']);
+                        if t.is_empty() {
+                            break;
+                        }
+                        if headers.len() >= MAX_HTTP_HEADERS {
+                            let mut stream = reader.into_inner();
+                            write_http_response(
+                                &mut stream,
+                                "431 Request Header Fields Too Large",
+                                &error_json("too many HTTP headers"),
+                            );
+                            return;
+                        }
+                        if let Some((k, v)) = t.split_once(':') {
+                            headers.push((k.trim().to_string(), v.trim().to_string()));
+                        }
+                    }
+                    Err(BodyReadError::TooLarge(e)) => {
+                        let mut stream = reader.into_inner();
+                        write_http_response(
+                            &mut stream,
+                            "431 Request Header Fields Too Large",
+                            &error_json(&e),
+                        );
+                        return;
+                    }
+                    Err(BodyReadError::Malformed(e)) => {
+                        let mut stream = reader.into_inner();
+                        write_http_response(&mut stream, "400 Bad Request", &error_json(&e));
+                        return;
+                    }
                 }
             }
-            let body = read_http_body(&mut reader, &headers, false).unwrap_or_default();
+            let body = match read_http_body(&mut reader, &headers, false, MAX_HTTP_BODY_BYTES) {
+                Ok(b) => b,
+                Err(BodyReadError::TooLarge(e)) => {
+                    let mut stream = reader.into_inner();
+                    write_http_response(&mut stream, "413 Payload Too Large", &error_json(&e));
+                    return;
+                }
+                Err(BodyReadError::Malformed(e)) => {
+                    let mut stream = reader.into_inner();
+                    write_http_response(&mut stream, "400 Bad Request", &error_json(&e));
+                    return;
+                }
+            };
             let mut stream = reader.into_inner();
             match (method, path) {
                 ("GET", "/health") | ("GET", "/info") => {
@@ -749,14 +984,13 @@ pub fn run_http_server(
                             Err(e) => write_http_response(
                                 &mut stream,
                                 "500 Internal Server Error",
-                                &JsonValue::Obj(vec![("error".into(), JsonValue::Str(e))])
-                                    .to_json(),
+                                &error_json(&e),
                             ),
                         },
                         Err(e) => write_http_response(
                             &mut stream,
                             "400 Bad Request",
-                            &JsonValue::Obj(vec![("error".into(), JsonValue::Str(e))]).to_json(),
+                            &error_json(&e),
                         ),
                     }
                 }
@@ -804,5 +1038,59 @@ mod tests {
             }
             _ => panic!("expected generate"),
         }
+    }
+
+    #[test]
+    fn test_read_http_body_enforces_size_limits() {
+        use std::io::Cursor;
+
+        // 1. Oversized Content-Length (e.g. 64 TiB) must fail immediately without allocating (R2-03)
+        let hdrs = vec![("Content-Length".into(), "70368744177664".into())];
+        let mut cur = Cursor::new(Vec::<u8>::new());
+        assert!(matches!(
+            read_http_body(&mut cur, &hdrs, false, 1024),
+            Err(BodyReadError::TooLarge(_))
+        ));
+
+        // 2. Oversized single chunk must fail without allocating
+        let chunk_hdrs = vec![("Transfer-Encoding".into(), "chunked".into())];
+        let mut cur = Cursor::new(b"1000000000000\r\n".to_vec());
+        assert!(matches!(
+            read_http_body(&mut cur, &chunk_hdrs, false, 1024),
+            Err(BodyReadError::TooLarge(_))
+        ));
+
+        // 3. Overflowing chunk size (usize::MAX) must fail via checked_add
+        let mut cur = Cursor::new(b"4\r\nabcd\r\nffffffffffffffff\r\n".to_vec());
+        assert!(matches!(
+            read_http_body(&mut cur, &chunk_hdrs, false, 1024),
+            Err(BodyReadError::TooLarge(_))
+        ));
+
+        // 4. Multiple small chunks summing past max_bytes must fail
+        let mut wire = Vec::new();
+        for _ in 0..5 {
+            wire.extend_from_slice(b"100\r\n");
+            wire.extend_from_slice(&[b'x'; 256]);
+            wire.extend_from_slice(b"\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let mut cur = Cursor::new(wire);
+        assert!(matches!(
+            read_http_body(&mut cur, &chunk_hdrs, false, 1024),
+            Err(BodyReadError::TooLarge(_))
+        ));
+
+        // 5. Valid chunked body within limit succeeds
+        let mut cur = Cursor::new(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec());
+        let body = read_http_body(&mut cur, &chunk_hdrs, false, 1024).unwrap();
+        assert_eq!(body, b"hello world");
+
+        // 6. Overlong header/chunk line is rejected before unbounded allocation
+        let mut cur = Cursor::new(vec![b'a'; MAX_HTTP_HEADER_LINE_BYTES + 128]);
+        assert!(matches!(
+            read_bounded_line(&mut cur, MAX_HTTP_HEADER_LINE_BYTES),
+            Err(BodyReadError::TooLarge(_))
+        ));
     }
 }

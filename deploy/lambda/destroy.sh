@@ -62,25 +62,37 @@ echo "Tearing down AWS Lambda Managed Instances (GPU) compute in $REGION..."
 if aws "${AWS_ARGS[@]}" lambda get-function --function-name "$FN_NAME" >/dev/null 2>&1; then
   echo "  Deleting Lambda function '$FN_NAME'..."
   aws "${AWS_ARGS[@]}" lambda delete-function --function-name "$FN_NAME"
+  FN_DELETED=0
   for _ in $(seq 1 60); do
     if ! aws "${AWS_ARGS[@]}" lambda get-function --function-name "$FN_NAME" >/dev/null 2>&1; then
+      FN_DELETED=1
       break
     fi
     sleep 5
   done
+  if [[ "$FN_DELETED" != "1" ]]; then
+    echo "Error: timed out waiting for Lambda function '$FN_NAME' to delete; keeping IAM roles and $STATE_FILE. Re-run destroy.sh." >&2
+    exit 1
+  fi
 fi
 
 # 2. Delete GPU Capacity Provider (terminates all managed GPU EC2 instances!)
 if aws "${AWS_ARGS[@]}" lambda get-capacity-provider --capacity-provider-name "$CP_NAME" >/dev/null 2>&1; then
   echo "  Deleting GPU Capacity Provider '$CP_NAME'..."
   aws "${AWS_ARGS[@]}" lambda delete-capacity-provider --capacity-provider-name "$CP_NAME" >/dev/null
-  for _ in $(seq 1 120); do
+  CP_DELETED=0
+  for _ in $(seq 1 180); do
     if ! aws "${AWS_ARGS[@]}" lambda get-capacity-provider --capacity-provider-name "$CP_NAME" >/dev/null 2>&1; then
       echo "  Capacity Provider deleted."
+      CP_DELETED=1
       break
     fi
     sleep 5
   done
+  if [[ "$CP_DELETED" != "1" ]]; then
+    echo "Error: timed out waiting for GPU Capacity Provider '$CP_NAME' to delete; refusing to delete IAM operator role or $STATE_FILE while instances may still be draining. Re-run destroy.sh." >&2
+    exit 1
+  fi
 fi
 
 # 3. Clean up IAM roles

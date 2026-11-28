@@ -97,6 +97,8 @@ pub struct InferenceResponse {
     pub lane_id: usize,
     pub peak_active_lanes: usize,
     pub finish_reason: String,
+    pub effort_applied: String,
+    pub loopcd_applied: bool,
 }
 
 struct WorkItem {
@@ -240,6 +242,7 @@ struct ActiveJob {
     gpu_greedy: bool,
     tok_synced: bool,
     use_prefix: bool,
+    effort_applied: String,
     splitter: StreamSplitter,
     include_thinking: bool,
     peak_active: usize,
@@ -250,9 +253,9 @@ fn encode_prompt(
     req: &InferenceRequest,
     with_shared_prefix: bool,
     prefix_bos_stripped: u32,
-) -> Vec<u32> {
+) -> (Vec<u32>, String) {
     if req.raw {
-        return tk.encode(&req.prompt, true);
+        return (tk.encode(&req.prompt, true), "raw".into());
     }
     let mut toks = Vec::new();
     let push_tag = |out: &mut Vec<u32>, tag: &str| out.extend(tk.encode(tag, true));
@@ -267,7 +270,7 @@ fn encode_prompt(
         push_tag(&mut toks, "<|message_user|><|content_text|>");
         push_txt(&mut toks, &req.prompt);
         push_tag(&mut toks, "<|end_message|>");
-        return toks;
+        return (toks, "prefix".into());
     }
     let effort_v = match req.effort.trim() {
         "none" => "0".to_string(),
@@ -296,7 +299,7 @@ fn encode_prompt(
     push_tag(&mut toks, "<|message_user|><|content_text|>");
     push_txt(&mut toks, &req.prompt);
     push_tag(&mut toks, "<|end_message|>");
-    toks
+    (toks, effort_v)
 }
 
 /// Peek `.ikv` header to auto-size `max_ctx` before loading the Engine.
@@ -323,6 +326,7 @@ pub fn spawn_scheduler(
         let mut ikv_download_ms = 0.0f64;
         let mut eff_ctx = cfg.max_ctx;
         if let Some(ref uri) = cfg.ikv_uri {
+            let from_s3 = uri.starts_with("s3://");
             match ensure_ikv_local(uri) {
                 Ok((lp, dl_ms)) => {
                     ikv_download_ms = dl_ms;
@@ -339,6 +343,9 @@ pub fn spawn_scheduler(
                             ikv_local_path = Some(lp);
                         }
                         Err(e) => {
+                            if from_s3 {
+                                let _ = std::fs::remove_file(&lp);
+                            }
                             let _ = ready_tx.send(Err(e));
                             return;
                         }
@@ -398,6 +405,9 @@ pub fn spawn_scheduler(
                     ikv_mount_ms = t_mnt.elapsed().as_secs_f64() * 1e3;
                 }
                 Err(e) => {
+                    if cfg.ikv_uri.as_deref().is_some_and(|u| u.starts_with("s3://")) {
+                        let _ = std::fs::remove_file(lp);
+                    }
                     let _ = ready_tx.send(Err(e));
                     return;
                 }
@@ -453,7 +463,15 @@ pub fn spawn_scheduler(
                 let (lane_id, mut lane) = free_lanes.pop().unwrap();
                 let pfx_len = eng.shared_prefix_len();
                 let use_prefix = pfx_len > 0 && item.req.use_prefix.unwrap_or(true);
-                let toks = encode_prompt(&tk, &item.req, use_prefix, eng.shared_prefix_bos_stripped());
+                if use_prefix && item.req.loopcd_omega > 0.0 {
+                    let _ = item.reply.send(Err(
+                        "loopcd is not supported with a mounted SharedPrefix; pass \"use_prefix\": false to bypass the shared prefix".into(),
+                    ));
+                    free_lanes.push((lane_id, lane));
+                    continue;
+                }
+                let (toks, effort_applied) =
+                    encode_prompt(&tk, &item.req, use_prefix, eng.shared_prefix_bos_stripped());
                 if toks.is_empty() {
                     let _ = item.reply.send(Err("prompt encoded to 0 tokens".into()));
                     free_lanes.push((lane_id, lane));
@@ -540,6 +558,8 @@ pub fn spawn_scheduler(
                         lane_id,
                         peak_active_lanes: active.len() + 1,
                         finish_reason: "length".into(),
+                        effort_applied: effort_applied.clone(),
+                        loopcd_applied: false,
                     };
                     let _ = item.reply.send(Ok(resp));
                     free_lanes.push((lane_id, lane));
@@ -575,6 +595,8 @@ pub fn spawn_scheduler(
                         lane_id,
                         peak_active_lanes: active.len() + 1,
                         finish_reason: reason.into(),
+                        effort_applied,
+                        loopcd_applied: false,
                     };
                     let _ = item.reply.send(Ok(resp));
                     free_lanes.push((lane_id, lane));
@@ -603,6 +625,7 @@ pub fn spawn_scheduler(
                         gpu_greedy,
                         tok_synced: is_greedy && !use_prefix,
                         use_prefix,
+                        effort_applied,
                         splitter,
                         include_thinking: item.req.include_thinking,
                         peak_active: cur_active,
@@ -783,6 +806,8 @@ pub fn spawn_scheduler(
                     lane_id: finished.lane_id,
                     peak_active_lanes: finished.peak_active,
                     finish_reason: reason.into(),
+                    effort_applied: finished.effort_applied,
+                    loopcd_applied: finished.loopcd.enabled() && !finished.use_prefix && finished.gen_tokens > 1,
                 };
                 let _ = finished.reply.send(Ok(resp));
                 free_lanes.push((finished.lane_id, finished.lane));
