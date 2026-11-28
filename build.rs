@@ -88,6 +88,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/kernels.cu");
     println!("cargo:rerun-if-changed=src/prefill.cu");
     println!("cargo:rerun-if-changed=src/batch.cu");
+    println!("cargo:rerun-if-changed=src/sparse.cu");
     println!("cargo:rerun-if-changed=src/all_kernels.cu");
     println!("cargo:rerun-if-env-changed=INKY_CUDA_ARCH");
     println!("cargo:rerun-if-env-changed=INKY_FORCE_CUDA");

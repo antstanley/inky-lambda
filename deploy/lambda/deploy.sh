@@ -43,6 +43,9 @@ MIN_ENVS=0
 TIMEOUT_S=900
 KV8=0
 KV4=0
+SPARSE=0
+IKV_S3=""
+CTX_LEN=8192
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -53,6 +56,8 @@ while [[ $# -gt 0 ]]; do
     --function-name)   FN_NAME="$2"; shift 2 ;;
     --image-uri)       IMAGE_URI="$2"; shift 2 ;;
     --model-s3)        MODEL_S3="$2"; shift 2 ;;
+    --ikv-s3)          IKV_S3="$2"; shift 2 ;;
+    --ctx)             CTX_LEN="$2"; shift 2 ;;
     --types)           INSTANCE_TYPES="$2"; shift 2 ;;
     --max-vcpu)        MAX_VCPU="$2"; shift 2 ;;
     --memory-mb)       MEMORY_MB="$2"; shift 2 ;;
@@ -63,6 +68,7 @@ while [[ $# -gt 0 ]]; do
     --min-envs)        MIN_ENVS="$2"; shift 2 ;;
     --kv8)             KV8=1; shift ;;
     --kv4)             KV4=1; shift ;;
+    --sparse)          SPARSE=1; KV4=1; shift ;;
     -h|--help)
       sed -n '2,20p' "$0"
       exit 0 ;;
@@ -208,14 +214,19 @@ CP_FN_CFG=$(jq -n \
 
 ENV_JSON=$(jq -n \
   --arg s3 "$MODEL_S3" \
+  --arg ikv "$IKV_S3" \
+  --arg ctx "$CTX_LEN" \
   --arg kv8 "$KV8" \
   --arg kv4 "$KV4" \
+  --arg sparse "$SPARSE" \
   '{Variables: {
       INKY_MODEL_S3: $s3,
       INKY_MODEL_PATH: "/tmp/model.gguf",
-      INKY_CTX: "8192",
+      INKY_IKV_S3: $ikv,
+      INKY_CTX: $ctx,
       INKY_KV8: $kv8,
       INKY_KV4: $kv4,
+      INKY_SPARSE: $sparse,
       INKY_EFFORT: "low"
    }}')
 

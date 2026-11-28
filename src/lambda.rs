@@ -5,9 +5,9 @@
 //! environment), multiplexing all concurrent Lambda requests onto a single VRAM-resident
 //! multi-lane GPU scheduler.
 
-use crate::engine::KvMode;
+use crate::engine::{KvMode, SparseConfig};
 use crate::json::JsonValue;
-use crate::lanes::{spawn_scheduler, InferenceRequest, InferenceResponse, ModelInfo};
+use crate::lanes::{spawn_scheduler, InferenceRequest, InferenceResponse, ModelInfo, SchedulerConfig};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -179,6 +179,7 @@ pub fn parse_inference_event(body: &str, default_effort: &str) -> Result<EventKi
             .get("include_thinking")
             .and_then(JsonValue::as_bool)
             .unwrap_or(true),
+        use_prefix: payload.get("use_prefix").and_then(JsonValue::as_bool),
     };
     Ok(EventKind::Generate(req))
 }
@@ -206,6 +207,15 @@ fn info_json(info: &ModelInfo) -> String {
         ("max_lanes".into(), JsonValue::Num(info.max_lanes as f64)),
         ("kv_mode".into(), JsonValue::Str(info.kv_mode.name().into())),
         ("kv8".into(), JsonValue::Bool(info.kv_mode == KvMode::Kv8)),
+        ("sparse".into(), JsonValue::Bool(info.sparse_enabled)),
+        (
+            "shared_prefix_tokens".into(),
+            JsonValue::Num(info.shared_prefix_tokens as f64),
+        ),
+        (
+            "shared_prefix_label".into(),
+            JsonValue::Str(info.shared_prefix_label.clone()),
+        ),
         (
             "s3_download_ms".into(),
             JsonValue::Num((info.s3_download_ms * 10.0).round() / 10.0),
@@ -213,6 +223,14 @@ fn info_json(info: &ModelInfo) -> String {
         (
             "vram_load_ms".into(),
             JsonValue::Num((info.vram_load_ms * 10.0).round() / 10.0),
+        ),
+        (
+            "ikv_download_ms".into(),
+            JsonValue::Num((info.ikv_download_ms * 10.0).round() / 10.0),
+        ),
+        (
+            "ikv_mount_ms".into(),
+            JsonValue::Num((info.ikv_mount_ms * 10.0).round() / 10.0),
         ),
     ])
     .to_json()
@@ -226,6 +244,7 @@ fn response_json(resp: &InferenceResponse, info: &ModelInfo, openai_chat: bool) 
             "peak_active_lanes".into(),
             JsonValue::Num(resp.peak_active_lanes as f64),
         ),
+        ("prefix_tokens".into(), JsonValue::Num(resp.prefix_tokens as f64)),
         (
             "ttft_ms".into(),
             JsonValue::Num((resp.ttft_ms * 10.0).round() / 10.0),
@@ -250,8 +269,20 @@ fn response_json(resp: &InferenceResponse, info: &ModelInfo, openai_chat: bool) 
             "vram_load_ms".into(),
             JsonValue::Num((info.vram_load_ms * 10.0).round() / 10.0),
         ),
+        (
+            "ikv_download_ms".into(),
+            JsonValue::Num((info.ikv_download_ms * 10.0).round() / 10.0),
+        ),
+        (
+            "ikv_mount_ms".into(),
+            JsonValue::Num((info.ikv_mount_ms * 10.0).round() / 10.0),
+        ),
     ]);
     let usage = JsonValue::Obj(vec![
+        (
+            "prefix_tokens".into(),
+            JsonValue::Num(resp.prefix_tokens as f64),
+        ),
         (
             "prompt_tokens".into(),
             JsonValue::Num(resp.prompt_tokens as f64),
@@ -262,7 +293,7 @@ fn response_json(resp: &InferenceResponse, info: &ModelInfo, openai_chat: bool) 
         ),
         (
             "total_tokens".into(),
-            JsonValue::Num((resp.prompt_tokens + resp.completion_tokens) as f64),
+            JsonValue::Num((resp.prefix_tokens + resp.prompt_tokens + resp.completion_tokens) as f64),
         ),
     ]);
     if openai_chat {
@@ -462,7 +493,13 @@ fn post_lambda_error(api: &str, path: &str, err_type: &str, msg: &str) {
 }
 
 /// Entrypoint for `inky-lambda lambda` running inside AWS Lambda Managed Instances (GPU).
-pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv_mode_flag: KvMode) {
+pub fn run_lambda_runtime(
+    default_model: &str,
+    default_ctx: usize,
+    kv_mode_flag: KvMode,
+    sparse_flag: SparseConfig,
+    ikv_flag: Option<String>,
+) {
     let api = std::env::var("AWS_LAMBDA_RUNTIME_API").unwrap_or_else(|_| {
         eprintln!("ERROR: AWS_LAMBDA_RUNTIME_API is not set (expected to run inside AWS Lambda)");
         std::process::exit(2);
@@ -485,10 +522,21 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv_mode_flag:
         .and_then(|v| v.parse::<usize>().ok())
         .map(|c| c.max(64).div_ceil(64) * 64)
         .unwrap_or(default_ctx.min(8192));
+    let mut sparse = sparse_flag;
+    if matches!(
+        std::env::var("INKY_SPARSE").ok().as_deref(),
+        Some("1" | "true" | "TRUE")
+    ) {
+        sparse.enabled = true;
+    }
+    if let Ok(k) = std::env::var("INKY_SPARSE_TOPK").and_then(|v| v.parse::<usize>().map_err(|_| std::env::VarError::NotPresent)) {
+        sparse.top_k = k.clamp(1, 128);
+    }
     let kv_mode = if matches!(
         std::env::var("INKY_KV4").ok().as_deref(),
         Some("1" | "true" | "TRUE")
-    ) {
+    ) || sparse.enabled
+    {
         KvMode::Kv4
     } else if matches!(
         std::env::var("INKY_KV8").ok().as_deref(),
@@ -498,6 +546,11 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv_mode_flag:
     } else {
         kv_mode_flag
     };
+    let ikv_uri = std::env::var("INKY_IKV_S3")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("INKY_IKV_PATH").ok().filter(|s| !s.is_empty()))
+        .or(ikv_flag);
     let default_effort = std::env::var("INKY_EFFORT").unwrap_or_else(|_| "low".into());
 
     let t_init = Instant::now();
@@ -510,7 +563,17 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv_mode_flag:
         }
     };
 
-    let (handle, _gpu_thread) = match spawn_scheduler(local_path.clone(), ctx, kv_mode, max_conc, s3_ms) {
+    let sched_cfg = SchedulerConfig {
+        model_path: local_path,
+        max_ctx: ctx,
+        kv_mode,
+        max_lanes: max_conc,
+        s3_download_ms: s3_ms,
+        unlink_model_after_load: s3_uri.is_some() && s3_ms > 0.0,
+        sparse,
+        ikv_uri,
+    };
+    let (handle, _gpu_thread) = match spawn_scheduler(sched_cfg) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("[inky-lambda] GPU init error: {e}");
@@ -518,23 +581,16 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv_mode_flag:
             std::process::exit(1);
         }
     };
-    // Weights are now 100% resident in GPU VRAM and Gguf fd/mmap is closed: unlink the
-    // downloaded /tmp/model.gguf to reclaim ~16 GiB of NVMe ephemeral storage for KV/IKV!
-    if s3_uri.is_some() && s3_ms > 0.0 {
-        if let Err(e) = std::fs::remove_file(&local_path) {
-            eprintln!("[inky-lambda] note: could not unlink {local_path}: {e}");
-        } else {
-            eprintln!("[inky-lambda] unlinked {local_path} (weights resident in VRAM; /tmp reclaimed)");
-        }
-    }
 
     eprintln!(
-        "[inky-lambda] Lambda runtime ready in {:.2}s | GPU={} | max_concurrency={} | ctx={} | kv={}",
+        "[inky-lambda] Lambda runtime ready in {:.2}s | GPU={} | max_concurrency={} | ctx={} | kv={} | sparse={} | shared_prefix={} tok",
         t_init.elapsed().as_secs_f64(),
         handle.info.gpu_name,
         max_conc,
-        ctx,
-        kv_mode.name()
+        handle.info.max_ctx,
+        kv_mode.name(),
+        handle.info.sparse_enabled,
+        handle.info.shared_prefix_tokens
     );
 
     let api = Arc::new(api);
@@ -618,15 +674,30 @@ pub fn run_http_server(
     lanes: usize,
     bind: &str,
     default_effort: &str,
+    sparse: SparseConfig,
+    ikv_uri: Option<String>,
 ) {
-    let (handle, _gpu_thread) = spawn_scheduler(model_path.to_string(), max_ctx, kv_mode, lanes, 0.0)
+    let sched_cfg = SchedulerConfig {
+        model_path: model_path.to_string(),
+        max_ctx,
+        kv_mode,
+        max_lanes: lanes,
+        s3_download_ms: 0.0,
+        unlink_model_after_load: false,
+        sparse,
+        ikv_uri,
+    };
+    let (handle, _gpu_thread) = spawn_scheduler(sched_cfg)
         .unwrap_or_else(|e| panic!("failed to start multi-lane engine: {e}"));
     let listener =
         TcpListener::bind(bind).unwrap_or_else(|e| panic!("failed to bind {bind}: {e}"));
     eprintln!(
-        "[inky-lambda] HTTP server listening on http://{bind} (GPU={}, lanes={lanes}, ctx={max_ctx}, kv={})",
+        "[inky-lambda] HTTP server listening on http://{bind} (GPU={}, lanes={lanes}, ctx={}, kv={}, sparse={}, shared_prefix={} tok)",
         handle.info.gpu_name,
-        kv_mode.name()
+        handle.info.max_ctx,
+        kv_mode.name(),
+        handle.info.sparse_enabled,
+        handle.info.shared_prefix_tokens
     );
     let default_effort = Arc::new(default_effort.to_string());
     for incoming in listener.incoming() {

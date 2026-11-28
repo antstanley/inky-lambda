@@ -19,6 +19,8 @@ pub struct Session<'a> {
 pub struct Stats {
     pub prompt_tokens: usize,
     pub prompt_time: Duration,
+    pub mounted_tokens: usize,
+    pub mount_time: Duration,
     pub gen_tokens: usize,
     pub gen_time: Duration,
     pub peak_scratch: usize,
@@ -38,6 +40,44 @@ impl<'a> Session<'a> {
 
     pub fn ctx_left(&self) -> usize {
         self.eng.max_ctx.saturating_sub(self.n_past + 1)
+    }
+
+    /// Mount or blind-stitch a slice of an `.ikv` cartridge at `self.n_past`.
+    /// - Whole-file or EOF slice (`slice_end == n_tokens`): zero prefill (restores SWA tail + CS if `mount_tail`).
+    /// - Mid-file slice (`slice_end < n_tokens`): hybrid mount (`kv_full[slice_start..end-1024)` zero-prefill +
+    ///   prefill only the last `min(1024, len)` tokens to rebuild SWA/CS!).
+    pub fn mount_ikv_slice(
+        &mut self,
+        cart: &crate::ikv::IkvCartridge,
+        slice_start: usize,
+        slice_end: usize,
+        mount_tail: bool,
+    ) -> Result<usize, String> {
+        let t0 = Instant::now();
+        let n_tot = cart.header.n_tokens as usize;
+        if slice_end < n_tot && mount_tail {
+            // Hybrid mid-file slice: zero-prefill prefix + rebuild final SWA window (<= 1024 tok)
+            let len = slice_end.saturating_sub(slice_start);
+            let tail = len.min(crate::engine::EXT);
+            let split = slice_end - tail;
+            if split > slice_start {
+                let np = self.eng.mount_ikv_at(self.n_past, cart, slice_start, split, false)?;
+                self.stats.mounted_tokens += split - slice_start;
+                self.n_past = np;
+            }
+            self.stats.mount_time += t0.elapsed();
+            if tail > 0 {
+                let _ = self.prefill(&cart.toks[split..slice_end]);
+            }
+            Ok(self.n_past)
+        } else {
+            let np = self.eng.mount_ikv_at(self.n_past, cart, slice_start, slice_end, mount_tail)?;
+            let mounted = np - self.n_past;
+            self.n_past = np;
+            self.stats.mounted_tokens += mounted;
+            self.stats.mount_time += t0.elapsed();
+            Ok(np)
+        }
     }
 
     pub fn prefill(&mut self, toks: &[u32]) -> u32 {

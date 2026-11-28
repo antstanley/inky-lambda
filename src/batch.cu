@@ -276,6 +276,14 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
     const int lane = tid & 31;
 
     const LaneDesc L = desc[b];
+    const PrefixDesc* pfx_desc = (const PrefixDesc*)((const uint32_t*)D.ctr + 192);
+    const uint32_t pfx   = (a.pad0 != 0u) ? pfx_desc->prefix_len : 0u;
+    const kv_t*    PKV   = (a.pad0 != 0u) ? (const kv_t*)(a.ring ? pfx_desc->kv_swa : pfx_desc->kv_full) : nullptr;
+    const uint32_t pcap  = (a.pad0 != 0u) ? (a.ring ? pfx_desc->swa_cap : pfx_desc->full_cap) : 1u;
+    const uint64_t pgstr = (uint64_t)pcap * KV_ROW_ELEMS;
+    const uint64_t pk_base = (uint64_t)(a.slot_idx * 2u)      * NKV * pgstr;
+    const uint64_t pv_base = (uint64_t)(a.slot_idx * 2u + 1u) * NKV * pgstr;
+
     kv_t*  KV = (kv_t*)(a.ring ? L.kv_swa : L.kv_full);
     float* CS = (float*)L.cs;
     const uint32_t pos       = L.pos;
@@ -386,7 +394,8 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
         const float kf = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[3]) + 1e-6f)));
         const float vf = rsqrtf(tot[4] / (float)HD + 1e-6f);
         const float k = kx * kf, v = vx * vf;
-        const uint32_t idx = a.ring ? (pos % cap) : pos;
+        const uint32_t suf_pos = pos - pfx;
+        const uint32_t idx = a.ring ? (suf_pos % cap) : suf_pos;
         const uint64_t row_off = (uint64_t)g * gstr + (uint64_t)idx * KV_ROW_ELEMS;
 #ifdef KV4
         const float krot = wht128_tg(k * rsign, tid, sg, lane, wsh);
@@ -429,8 +438,15 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
         const uint32_t j = jb + kk;
         const bool valid = j < j1;
         const uint32_t p = first_pos + min(j, j1 - 1);
-        const uint32_t idx = a.ring ? (p % cap) : p;
-        const uint64_t row_off = (uint64_t)g * gstr + (uint64_t)idx * KV_ROW_ELEMS;
+        const bool p_in_pfx = (p < pfx);
+        const kv_t* krow_p = p_in_pfx
+            ? (PKV + pk_base + (uint64_t)g * pgstr + (uint64_t)(a.ring ? (p % pcap) : p) * KV_ROW_ELEMS)
+            : (KV  + k_base  + (uint64_t)g * gstr  + (uint64_t)(a.ring ? ((p - pfx) % cap) : (p - pfx)) * KV_ROW_ELEMS);
+#if defined(KV4) || defined(KV8)
+        const kv_t* vrow_p = p_in_pfx
+            ? (PKV + pv_base + (uint64_t)g * pgstr + (uint64_t)(a.ring ? (p % pcap) : p) * KV_ROW_ELEMS)
+            : (KV  + v_base  + (uint64_t)g * gstr  + (uint64_t)(a.ring ? ((p - pfx) % cap) : (p - pfx)) * KV_ROW_ELEMS);
+#endif
         float acc[3] = {0.0f, 0.0f, 0.0f};
         if (p == pos) {
             #pragma unroll
@@ -441,7 +457,7 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
             }
         } else {
 #ifdef KV4
-            const uint32_t* krow = KV + k_base + row_off;
+            const uint32_t* krow = krow_p;
             const float ks = __uint_as_float(krow[16]);
             #pragma unroll
             for (int c = 0; c < 4; ++c) {
@@ -467,7 +483,7 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
             #pragma unroll
             for (int h = 0; h < 3; ++h) acc[h] *= ks;
 #elif defined(KV8)
-            const kv_t* krow = KV + k_base + row_off;
+            const kv_t* krow = krow_p;
             const uint32_t* kp4 = (const uint32_t*)(krow + pp * 32);
             #pragma unroll
             for (int c = 0; c < 8; ++c) {
@@ -485,7 +501,7 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
             #pragma unroll
             for (int h = 0; h < 3; ++h) acc[h] *= ks;
 #else
-            const uint4* kr4 = (const uint4*)(KV + k_base + row_off + pp * 32);
+            const uint4* kr4 = (const uint4*)(krow_p + pp * 32);
             #pragma unroll
             for (int c2 = 0; c2 < 4; ++c2) {
                 const uint4 v4 = kr4[c2];
@@ -528,13 +544,13 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
         }
 #if defined(KV4)
         {
-            const float vsc = (p == pos) ? 1.0f : __uint_as_float(KV[v_base + row_off + 16]);
+            const float vsc = (p == pos) ? 1.0f : __uint_as_float(vrow_p[16]);
             #pragma unroll
             for (int h = 0; h < 3; ++h) pr[h] *= vsc;
         }
 #elif defined(KV8)
         {
-            const float vsc = (p == pos) ? 1.0f : kv_vscale(KV + v_base + row_off);
+            const float vsc = (p == pos) ? 1.0f : kv_vscale(vrow_p);
             #pragma unroll
             for (int h = 0; h < 3; ++h) pr[h] *= vsc;
         }
@@ -543,14 +559,15 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
             const uint32_t jq = jb + qk;
             if (jq >= j1) break;
             const uint32_t pq = first_pos + jq;
-            const uint32_t iq = a.ring ? (pq % cap) : pq;
-            const uint64_t qoff = (uint64_t)g * gstr + (uint64_t)iq * KV_ROW_ELEMS;
+            const kv_t* vrow_q = (pq < pfx)
+                ? (PKV + pv_base + (uint64_t)g * pgstr + (uint64_t)(a.ring ? (pq % pcap) : pq) * KV_ROW_ELEMS)
+                : (KV  + v_base  + (uint64_t)g * gstr  + (uint64_t)(a.ring ? ((pq - pfx) % cap) : (pq - pfx)) * KV_ROW_ELEMS);
             float4 v;
             if (pq == pos) {
                 v = *(const float4*)(&vc[lane * 4]);
             } else {
 #ifdef KV4
-                const uint32_t w = KV[v_base + qoff + (lane >> 1)] >> ((lane & 1) * 16);
+                const uint32_t w = vrow_q[lane >> 1] >> ((lane & 1) * 16);
                 v = make_float4(
                     (float)((int)( w        & 0xFu) - 8),
                     (float)((int)((w >>  4) & 0xFu) - 8),
@@ -558,7 +575,7 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
                     (float)((int)((w >> 12) & 0xFu) - 8)
                 );
 #elif defined(KV8)
-                const uint32_t w = *(const uint32_t*)(KV + v_base + qoff + lane * 4);
+                const uint32_t w = *(const uint32_t*)(vrow_q + lane * 4);
                 v = make_float4(
                     (float)(int8_t)( w        & 0xFFu),
                     (float)(int8_t)((w >>  8) & 0xFFu),
@@ -566,7 +583,7 @@ extern "C" __global__ void k_attn_lanes(DevPtrs D, AttnLanesArgs a) {
                     (float)(int8_t)((w >> 24) & 0xFFu)
                 );
 #else
-                const uint2 v2 = *(const uint2*)(KV + v_base + qoff + lane * 4);
+                const uint2 v2 = *(const uint2*)(vrow_q + lane * 4);
                 const __half2* vp = (const __half2*)&v2;
                 const float2 f0 = __half22float2(vp[0]);
                 const float2 f1 = __half22float2(vp[1]);
@@ -940,6 +957,45 @@ extern "C" __global__ void k_sample_filter(DevPtrs D, SampleFilterArgs a) {
     }
 }
 
+// -----------------------------------------------------------------------------
+// Phase 6: k_kv_slice_copy
+// General GPU strided KV slice scatter/gather (used for ~10+ GiB/s .ikv cartridge
+// extract, zero-prefill mount/stitch, and SharedPrefix SWA ring materialization).
+// Grid: (n_toks, n_slots * 2 * NKV, 1), block: 64 threads.
+
+struct KvSliceArgs {
+    uint64_t src_ptr;
+    uint64_t dst_ptr;
+    uint32_t n_slots;
+    uint32_t src_cap;
+    uint32_t dst_cap;
+    uint32_t src_pos0;
+    uint32_t dst_pos0;
+    uint32_t n_toks;
+    uint32_t row_bytes;
+    uint32_t src_ring;
+    uint32_t dst_ring;
+    uint32_t pad0;
+};
+
+extern "C" __global__ void k_kv_slice_copy(DevPtrs D, KvSliceArgs a) {
+    (void)D;
+    const uint32_t t = blockIdx.x;
+    const uint32_t slice = blockIdx.y;
+    if (t >= a.n_toks) return;
+    const uint32_t sp = a.src_ring ? ((a.src_pos0 + t) % a.src_cap) : (a.src_pos0 + t);
+    const uint32_t dp = a.dst_ring ? ((a.dst_pos0 + t) % a.dst_cap) : (a.dst_pos0 + t);
+    const uint64_t src_off = ((uint64_t)slice * a.src_cap + sp) * a.row_bytes;
+    const uint64_t dst_off = ((uint64_t)slice * a.dst_cap + dp) * a.row_bytes;
+    const uint32_t nwords = a.row_bytes >> 2;
+    const uint32_t* src = (const uint32_t*)((const uint8_t*)a.src_ptr + src_off);
+    uint32_t*       dst = (uint32_t*)((uint8_t*)a.dst_ptr + dst_off);
+    for (uint32_t w = threadIdx.x; w < nwords; w += blockDim.x) {
+        dst[w] = src[w];
+    }
+}
+
 static_assert(sizeof(LaneDesc)         == 48, "LaneDesc ABI");
 static_assert(sizeof(AttnLanesArgs)    == 96, "AttnLanesArgs ABI");
 static_assert(sizeof(SampleFilterArgs) == 32, "SampleFilterArgs ABI");
+static_assert(sizeof(KvSliceArgs)      == 56, "KvSliceArgs ABI");

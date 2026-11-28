@@ -1,6 +1,7 @@
 mod cuda;
 mod engine;
 mod gguf;
+mod ikv;
 mod json;
 mod lambda;
 mod lanes;
@@ -10,10 +11,12 @@ mod tokenizer;
 mod unicode_tables;
 
 use cuda::{Event, Gpu};
-use engine::{Engine, LoopCdConfig};
+use engine::{Engine, KvMode, LoopCdConfig, SparseConfig};
+use ikv::{bos_absorber_tokens, ensure_ikv_local, fnv1a64, IkvCartridge, DEFAULT_BOS_STRIP};
 use sampler::Sampler;
 use session::{Renderer, Session};
 use std::io::{BufRead, Write};
+use std::time::Instant;
 use tokenizer::Tokenizer;
 
 const DEFAULT_MODEL: &str = "./Inkling-2-Mini-Q4_K_M.gguf";
@@ -24,10 +27,11 @@ usage: inky-lambda <command> [options]
 
 commands:
   info              probe CUDA GPU(s), compute capability, and VRAM budget
-  run -p TEXT       single prompt, streamed output
+  run -p TEXT       single prompt, streamed output (supports --sparse & --ikv)
   chat              interactive multi-turn chat (KV cache reused across turns)
-  bench             greedy prefill + decode throughput benchmark
-  bench-lanes       multi-lane concurrent throughput & tail-latency benchmark
+  pack -f F -o OUT  compile a text/code file into a position-free .ikv context cartridge
+  bench             greedy prefill + decode throughput benchmark (supports --sparse & --ikv)
+  bench-lanes       multi-lane concurrent throughput & tail-latency benchmark (supports --ikv)
   serve             OpenAI-compatible multi-lane HTTP server (/v1/chat/completions)
   lambda            AWS Lambda Managed Instances (GPU) multi-concurrency runtime
   check --ref P     verify logits position-by-position against tools/ref_logits.cpp
@@ -37,9 +41,10 @@ commands:
 options:
   -m, --model PATH        GGUF model file (default: ./Inkling-2-Mini-Q4_K_M.gguf)
   -p, --prompt TEXT       prompt text (run/bench)
-  -f, --file FILE         read prompt text from file
+  -f, --file FILE         read prompt / document text from file
+  -o, --out PATH          output .ikv file path (pack)
   -n N                    max new tokens (default 2048, bench 128)
-  -c, --ctx N             max context length (default 16384)
+  -c, --ctx N             max context length (default 16384; up to 1048576 with --kv4 --sparse)
   --lanes N               concurrent VRAM lanes for serve/bench-lanes (default 4, max 48)
   --bind HOST:PORT        listen address for serve (default 0.0.0.0:8080)
   --effort E              reasoning effort: none|minimal|low|medium|high|xhigh|<0..0.99> (default high)
@@ -49,6 +54,15 @@ options:
   --greedy                same as --temp 0
   --kv8                   8-bit bit-packed K/V cache (2.0x smaller KV VRAM)
   --kv4                   Inkling IKV WHT-KV4 orthogonal 4-bit K/V cache (3.76x smaller KV VRAM)
+  --sparse                enable KvPageWht2 sparse paged 256K-1M+ attention (auto-enables --kv4)
+  --sparse-topk K         retrieved far pages per KV head in --sparse mode (default 64 = 8192 tok)
+  --page-toks N           tokens per KvPageWht2 page (default 128)
+  --no-centroids          disable background centroid Pass 3 in --sparse mode
+  --ikv PATH|S3           mount pre-compiled .ikv cartridge (repeatable for blind stitching in run/bench;
+                          shared zero-copy prefix in serve/bench-lanes/lambda)
+  --no-bos-strip          disable 8-token offline BOS-strip during `pack`
+  --wrap-prefix           wrap `pack` input in Inkling system/effort tags for zero-copy SharedPrefix
+  --slice START:END       optional token slice of last --ikv (EOF = zero-prefill; mid-file = 1K hybrid)
   --loopcd OMEGA          enable LoopCD contrastive decoding (pass-3 vs pass-1, e.g. 0.5)
   --loopcd-adaptive       scale LoopCD omega dynamically by output entropy
   --hide-thinking         suppress reasoning stream output
@@ -57,6 +71,8 @@ options:
 struct Opts {
     model: String,
     prompt: String,
+    input_file: Option<String>,
+    out_path: Option<String>,
     n: usize,
     ctx: usize,
     raw: bool,
@@ -74,6 +90,11 @@ struct Opts {
     lanes: usize,
     bind: String,
     loopcd: LoopCdConfig,
+    sparse: SparseConfig,
+    ikvs: Vec<String>,
+    no_bos_strip: bool,
+    wrap_prefix: bool,
+    slice: Option<(usize, usize)>,
 }
 
 fn parse() -> (String, Opts) {
@@ -82,6 +103,8 @@ fn parse() -> (String, Opts) {
     let mut o = Opts {
         model: DEFAULT_MODEL.into(),
         prompt: "Write a haiku about the ocean.".into(),
+        input_file: None,
+        out_path: None,
         n: 2048,
         ctx: 16384,
         raw: false,
@@ -99,6 +122,11 @@ fn parse() -> (String, Opts) {
         lanes: 4,
         bind: "0.0.0.0:8080".into(),
         loopcd: LoopCdConfig::default(),
+        sparse: SparseConfig::default(),
+        ikvs: Vec::new(),
+        no_bos_strip: false,
+        wrap_prefix: false,
+        slice: None,
     };
     while let Some(a) = args.next() {
         let mut v = || {
@@ -110,7 +138,12 @@ fn parse() -> (String, Opts) {
         match a.as_str() {
             "-m" | "--model" => o.model = v(),
             "-p" | "--prompt" => o.prompt = v(),
-            "-f" | "--file" => o.prompt = std::fs::read_to_string(v()).expect("read prompt file"),
+            "-f" | "--file" => {
+                let p = v();
+                o.prompt = std::fs::read_to_string(&p).expect("read prompt file");
+                o.input_file = Some(p);
+            }
+            "-o" | "--out" => o.out_path = Some(v()),
             "-n" => {
                 o.n = v().parse().unwrap();
                 o.n_set = true;
@@ -124,8 +157,29 @@ fn parse() -> (String, Opts) {
                 o.ctx = raw.div_ceil(64) * 64;
             }
             "--raw" => o.raw = true,
-            "--kv8" => engine::set_kv_mode(engine::KvMode::Kv8),
-            "--kv4" => engine::set_kv_mode(engine::KvMode::Kv4),
+            "--kv8" => engine::set_kv_mode(KvMode::Kv8),
+            "--kv4" => engine::set_kv_mode(KvMode::Kv4),
+            "--sparse" => {
+                o.sparse.enabled = true;
+                engine::set_kv_mode(KvMode::Kv4);
+            }
+            "--sparse-topk" => o.sparse.top_k = v().parse::<usize>().unwrap().clamp(1, 128),
+            "--page-toks" => o.sparse.page_toks = v().parse().unwrap(),
+            "--no-centroids" => o.sparse.use_centroids = false,
+            "--ikv" => o.ikvs.push(v()),
+            "--no-bos-strip" => o.no_bos_strip = true,
+            "--wrap-prefix" => {
+                o.wrap_prefix = true;
+                o.no_bos_strip = true;
+            }
+            "--slice" => {
+                let raw = v();
+                let (s0, s1) = raw.split_once(':').unwrap_or_else(|| {
+                    eprintln!("--slice expects START:END (got '{raw}')");
+                    std::process::exit(2);
+                });
+                o.slice = Some((s0.parse().unwrap(), s1.parse().unwrap()));
+            }
             "--loopcd" => o.loopcd.omega = v().parse().unwrap(),
             "--loopcd-adaptive" => {
                 o.loopcd.adaptive = true;
@@ -237,28 +291,180 @@ fn info() {
     println!("  Multiprocessors    : {}", dev.sm_count);
     println!("  Total VRAM         : {gib:.2} GiB");
     let rec = if gib >= 40.0 {
-        "fits Inkling-2-Mini Q4_K_M / Q8_0 + huge context + multi-lane concurrency"
+        "fits Inkling-2-Mini Q4_K_M / Q8_0 + 256K-1M+ sparse WHT-KV4 + multi-lane concurrency"
     } else if gib >= 22.0 {
-        "fits Inkling-2-Mini Q4_K_M (~16 GiB) + ~6-8 GiB free for KV cache (16K-64K+ ctx)"
+        "fits Inkling-2-Mini Q4_K_M (~16 GiB) + ~6-8 GiB free for KV cache (64K-256K+ with --kv4 --sparse)"
     } else {
-        "16 GiB tier (e.g. g4dn T4): use smaller GGUF quant (e.g. Q3/Q2) + --kv8"
+        "16 GiB tier (e.g. g4dn T4): use smaller GGUF quant (e.g. Q3/Q2) + --kv4"
     };
     println!("  Recommendation     : {rec}");
+}
+
+/// Compile a text/code document into a position-free `.ikv` context cartridge.
+fn pack(o: &Opts) {
+    let out_path = o.out_path.as_deref().unwrap_or_else(|| {
+        eprintln!("pack requires -o / --out <file.ikv>");
+        std::process::exit(2);
+    });
+    let label = o
+        .input_file
+        .as_deref()
+        .and_then(|p| p.rsplit('/').next())
+        .unwrap_or("inline")
+        .to_string();
+
+    let raw_text = if o.wrap_prefix {
+        let mut s = format!(
+            "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>",
+            effort_str(&o.effort)
+        );
+        if !o.system.is_empty() {
+            s += &format!(
+                "<|message_system|><|content_text|>{}<|end_message|>",
+                o.system
+            );
+        }
+        s += &format!(
+            "<|message_system|><|content_text|>{}<|end_message|>",
+            o.prompt
+        );
+        s
+    } else {
+        o.prompt.clone()
+    };
+    let content_hash = fnv1a64(raw_text.as_bytes());
+    let bos_strip = if o.no_bos_strip { 0 } else { DEFAULT_BOS_STRIP };
+
+    let t0 = Instant::now();
+    // Auto-size ctx if needed after tokenizing; start with Engine at o.ctx (user can pass -c for >16K)
+    let eng = Engine::load(&o.model, o.ctx);
+    if o.sparse.enabled {
+        eng.set_sparse(o.sparse);
+    }
+    let tk = Tokenizer::load(&eng.g);
+
+    let doc_toks = tk.encode(&raw_text, bos_strip == 0);
+    assert!(!doc_toks.is_empty(), "input document encoded to 0 tokens");
+    let absorber = bos_absorber_tokens(&tk, bos_strip);
+    let mut full_toks = Vec::with_capacity(absorber.len() + doc_toks.len());
+    full_toks.extend_from_slice(&absorber);
+    full_toks.extend_from_slice(&doc_toks);
+
+    assert!(
+        full_toks.len() + 2 <= eng.max_ctx,
+        "packed document ({} tok + {} bos_strip) exceeds --ctx {}; pass -c {}",
+        doc_toks.len(),
+        bos_strip,
+        eng.max_ctx,
+        (full_toks.len() + 64).div_ceil(64) * 64
+    );
+
+    let t_pf = Instant::now();
+    eng.reset();
+    eng.set_tokens(0, &full_toks);
+    eng.reserve(full_toks.len() + 1, false);
+    eng.ensure_batch(full_toks.len().min(eng.chunk));
+    let mut p0 = 0usize;
+    while p0 < full_toks.len() {
+        let t = (full_toks.len() - p0).min(eng.chunk);
+        eng.encode_prefill(p0, t, false, false);
+        p0 += t;
+    }
+    eng.gpu.sync();
+    let pf_s = t_pf.elapsed().as_secs_f64();
+
+    let t_ex = Instant::now();
+    let cart = eng.extract_ikv(
+        bos_strip,
+        doc_toks.len(),
+        &doc_toks,
+        content_hash,
+        bos_strip as u32,
+        label.clone(),
+    );
+    cart.save(out_path).unwrap_or_else(|e| panic!("failed to save {out_path}: {e}"));
+    let ex_ms = t_ex.elapsed().as_secs_f64() * 1e3;
+
+    let size_mib = cart.total_bytes() as f64 / (1u64 << 20) as f64;
+    println!(
+        "packed '{label}' -> {out_path} | {} tok (bos_strip={bos_strip}, wrap_prefix={}) | kv={} | {:.1} MiB | prefill {:.2}s ({:.1} tok/s) | extract+save {ex_ms:.1} ms | total {:.2}s",
+        doc_toks.len(),
+        o.wrap_prefix,
+        eng.kv_mode.name(),
+        size_mib,
+        pf_s,
+        full_toks.len() as f64 / pf_s.max(1e-9),
+        t0.elapsed().as_secs_f64()
+    );
+}
+
+/// Mount one or more `.ikv` cartridges onto `sess` and prefill the trailing user query.
+fn mount_ikvs_and_prefill_query(o: &Opts, sess: &mut Session<'_>, tk: &Tokenizer) -> u32 {
+    let mut carts = Vec::with_capacity(o.ikvs.len());
+    for uri in &o.ikvs {
+        let (local, _) = ensure_ikv_local(uri).unwrap_or_else(|e| panic!("{e}"));
+        carts.push(IkvCartridge::load(&local).unwrap_or_else(|e| panic!("{e}")));
+    }
+    let first_stripped = carts[0].header.bos_stripped > 0;
+    if !o.raw && first_stripped {
+        // Establish authentic position-0 BOS sink + effort/system tags before blind-stitching BOS-stripped files
+        let mut hdr = String::new();
+        if !o.system.is_empty() {
+            hdr += &format!("<|message_system|><|content_text|>{}<|end_message|>", o.system);
+        }
+        hdr += &format!(
+            "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|><|message_user|><|content_text|>",
+            effort_str(&o.effort)
+        );
+        let htoks = tk.encode(&hdr, true);
+        let _ = sess.prefill(&htoks);
+    }
+
+    let n_carts = carts.len();
+    for (idx, cart) in carts.iter().enumerate() {
+        let is_last = idx + 1 == n_carts;
+        let n_tot = cart.header.n_tokens as usize;
+        let (s0, s1) = if is_last {
+            o.slice.map(|(a, b)| (a.min(n_tot), b.min(n_tot))).unwrap_or((0, n_tot))
+        } else {
+            (0, n_tot)
+        };
+        sess.mount_ikv_slice(cart, s0, s1, is_last)
+            .unwrap_or_else(|e| panic!("failed to mount .ikv: {e}"));
+    }
+
+    let query_text = if o.raw {
+        o.prompt.clone()
+    } else if first_stripped {
+        format!("\n\n{}<|end_message|>", o.prompt)
+    } else {
+        format!("<|message_user|><|content_text|>{}<|end_message|>", o.prompt)
+    };
+    let qtoks = tk.encode(&query_text, false);
+    assert!(!qtoks.is_empty(), "query encoded to 0 tokens");
+    sess.prefill(&qtoks)
 }
 
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.loopcd.set(o.loopcd);
+    if o.sparse.enabled {
+        eng.set_sparse(o.sparse);
+    }
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed.unwrap());
-    let text = if o.raw {
-        o.prompt.clone()
+    let first = if !o.ikvs.is_empty() {
+        mount_ikvs_and_prefill_query(o, &mut sess, &tk)
     } else {
-        first_turn(o, &o.prompt)
+        let text = if o.raw {
+            o.prompt.clone()
+        } else {
+            first_turn(o, &o.prompt)
+        };
+        let toks = tk.encode(&text, true);
+        sess.prefill(&toks)
     };
-    let toks = tk.encode(&text, true);
-    let first = sess.prefill(&toks);
     let mut out = std::io::stdout();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
     sess.generate(first, o.n, &mut sampler, |t| {
@@ -269,26 +475,47 @@ fn run(o: &Opts) {
     });
     r.end(&mut out);
     let s = sess.stats;
-    eprintln!(
-        "\n[inky-lambda] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{}{} | KV {:.0} MiB at {} tokens",
-        s.prompt_tokens,
-        s.prompt_tokens as f64 / s.prompt_time.as_secs_f64().max(1e-9),
-        s.gen_tokens,
-        s.gen_tokens as f64 / s.gen_time.as_secs_f64().max(1e-9),
-        if sampler.greedy() { " (greedy)" } else { "" },
-        if o.loopcd.enabled() {
-            format!(" (loopcd={}{})", o.loopcd.omega, if o.loopcd.adaptive { ",adaptive" } else { "" })
-        } else {
-            String::new()
-        },
-        eng.mem().0 as f64 / 1048576.0,
-        sess.n_past
-    );
+    if s.mounted_tokens > 0 {
+        eprintln!(
+            "\n[inky-lambda] mounted {} ikv tok in {:.1} ms | prefilled {} tok in {:.1} ms ({:.1} tok/s) | generated {} tok @ {:.2} tok/s{}{} | KV {:.0} MiB at {} tokens",
+            s.mounted_tokens,
+            s.mount_time.as_secs_f64() * 1e3,
+            s.prompt_tokens,
+            s.prompt_time.as_secs_f64() * 1e3,
+            s.prompt_tokens as f64 / s.prompt_time.as_secs_f64().max(1e-9),
+            s.gen_tokens,
+            s.gen_tokens as f64 / s.gen_time.as_secs_f64().max(1e-9),
+            if sampler.greedy() { " (greedy)" } else { "" },
+            if o.sparse.enabled { " (sparse)" } else { "" },
+            eng.mem().0 as f64 / 1048576.0,
+            sess.n_past
+        );
+    } else {
+        eprintln!(
+            "\n[inky-lambda] prompt {} tok @ {:.1} tok/s | generated {} tok @ {:.2} tok/s{}{}{} | KV {:.0} MiB at {} tokens",
+            s.prompt_tokens,
+            s.prompt_tokens as f64 / s.prompt_time.as_secs_f64().max(1e-9),
+            s.gen_tokens,
+            s.gen_tokens as f64 / s.gen_time.as_secs_f64().max(1e-9),
+            if sampler.greedy() { " (greedy)" } else { "" },
+            if o.sparse.enabled { " (sparse)" } else { "" },
+            if o.loopcd.enabled() {
+                format!(" (loopcd={}{})", o.loopcd.omega, if o.loopcd.adaptive { ",adaptive" } else { "" })
+            } else {
+                String::new()
+            },
+            eng.mem().0 as f64 / 1048576.0,
+            sess.n_past
+        );
+    }
 }
 
 fn chat(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.loopcd.set(o.loopcd);
+    if o.sparse.enabled {
+        eng.set_sparse(o.sparse);
+    }
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed.unwrap());
@@ -355,40 +582,65 @@ fn chat(o: &Opts) {
 fn bench(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
     eng.loopcd.set(o.loopcd);
+    if o.sparse.enabled {
+        eng.set_sparse(o.sparse);
+    }
     if let Ok(v) = std::env::var("INK_SKIP") {
         eng.skip.set(v.parse().unwrap());
     }
     let tk = Tokenizer::load(&eng.g);
     let n = if o.n_set { o.n } else { 128 };
-    let text = if o.raw {
-        o.prompt.clone()
-    } else {
-        first_turn(o, &o.prompt)
-    };
-    let toks = tk.encode(&text, true);
     let mut sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 0);
+
     // Warmup
     {
         let mut s = Session::new(&eng, &tk);
-        let f = s.prefill(&toks[..toks.len().min(64)]);
+        let wtoks = tk.encode("Warmup prompt.", true);
+        let f = s.prefill(&wtoks);
         s.generate(f, 8, &mut sampler, |_| true);
     }
+
     let mut sess = Session::new(&eng, &tk);
-    let first = sess.prefill(&toks);
+    let first = if !o.ikvs.is_empty() {
+        mount_ikvs_and_prefill_query(o, &mut sess, &tk)
+    } else {
+        let text = if o.raw {
+            o.prompt.clone()
+        } else {
+            first_turn(o, &o.prompt)
+        };
+        let toks = tk.encode(&text, true);
+        sess.prefill(&toks)
+    };
     sess.generate(first, n, &mut sampler, |_| true);
     let s = sess.stats;
+    if s.mounted_tokens > 0 {
+        println!(
+            "mounted {:6} tok: {:6.1} ms | prefill {:5} tok: {:7.1} ms  {:7.1} tok/s | decode {:4} tok: {:8.1} ms  {:6.2} tok/s",
+            s.mounted_tokens,
+            s.mount_time.as_secs_f64() * 1e3,
+            s.prompt_tokens,
+            s.prompt_time.as_secs_f64() * 1e3,
+            s.prompt_tokens as f64 / s.prompt_time.as_secs_f64().max(1e-9),
+            s.gen_tokens,
+            s.gen_time.as_secs_f64() * 1e3,
+            s.gen_tokens as f64 / s.gen_time.as_secs_f64().max(1e-9)
+        );
+    } else {
+        println!(
+            "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode {:4} tok: {:8.1} ms  {:6.2} tok/s",
+            s.prompt_tokens,
+            s.prompt_time.as_secs_f64() * 1e3,
+            s.prompt_tokens as f64 / s.prompt_time.as_secs_f64().max(1e-9),
+            s.gen_tokens,
+            s.gen_time.as_secs_f64() * 1e3,
+            s.gen_tokens as f64 / s.gen_time.as_secs_f64().max(1e-9)
+        );
+    }
     println!(
-        "prompt {:5} tok: {:8.1} ms  {:7.1} tok/s | decode {:4} tok: {:8.1} ms  {:6.2} tok/s",
-        s.prompt_tokens,
-        s.prompt_time.as_secs_f64() * 1e3,
-        s.prompt_tokens as f64 / s.prompt_time.as_secs_f64().max(1e-9),
-        s.gen_tokens,
-        s.gen_time.as_secs_f64() * 1e3,
-        s.gen_tokens as f64 / s.gen_time.as_secs_f64().max(1e-9)
-    );
-    println!(
-        "VRAM besides weights: KV {:.0} MiB at {} tokens | prefill scratch {:.0} MiB, decode {:.1} MiB",
+        "VRAM besides weights: KV+idx {:.0} MiB (sparse {:.1} MiB) at {} tokens | prefill scratch {:.0} MiB, decode {:.1} MiB",
         eng.mem().0 as f64 / 1048576.0,
+        eng.sparse_bytes() as f64 / 1048576.0,
         sess.n_past,
         s.peak_scratch as f64 / 1048576.0,
         eng.mem().1 as f64 / 1048576.0
@@ -524,6 +776,9 @@ fn debug(o: &Opts) {
 
 fn prof(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    if o.sparse.enabled {
+        eng.set_sparse(o.sparse);
+    }
     eng.reserve(o.ctx, false);
     eng.reset();
     let toks: Vec<u32> = (0..o.ctx.min(4096)).map(|i| 1000 + (i as u32 * 7) % 5000).collect();
@@ -564,7 +819,18 @@ fn bench_lanes(o: &Opts) {
     let kv_mode = engine::get_kv_mode();
     let n_tokens = if o.n_set { o.n } else { 128 };
     let n_lanes = o.lanes;
-    let (handle, gpu_thread) = lanes::spawn_scheduler(o.model.clone(), o.ctx, kv_mode, n_lanes, 0.0)
+    let ikv_uri = o.ikvs.first().cloned();
+    let sched_cfg = lanes::SchedulerConfig {
+        model_path: o.model.clone(),
+        max_ctx: o.ctx,
+        kv_mode,
+        max_lanes: n_lanes,
+        s3_download_ms: 0.0,
+        unlink_model_after_load: false,
+        sparse: o.sparse,
+        ikv_uri: ikv_uri.clone(),
+    };
+    let (handle, gpu_thread) = lanes::spawn_scheduler(sched_cfg)
         .unwrap_or_else(|e| panic!("failed to start scheduler: {e}"));
     // Warmup single request
     let _ = handle.generate(lanes::InferenceRequest {
@@ -574,13 +840,22 @@ fn bench_lanes(o: &Opts) {
         temp: 0.0,
         ..Default::default()
     });
-    let prompts = [
-        "Explain attention sinks in 3 sentences.",
-        "Write a concise Rust function that reverses a linked list.",
-        "Summarize why Mixture-of-Experts models improve inference efficiency.",
-        "List 4 practical tips for reducing cold starts on AWS Lambda.",
-    ];
-    let t0 = std::time::Instant::now();
+    let prompts = if ikv_uri.is_some() {
+        [
+            "Summarize the core purpose and architecture of the provided document in 3 sentences.",
+            "What are the main files, modules, or components described in the provided context?",
+            "Identify any key configuration constants, parameters, or optimization techniques mentioned.",
+            "List 3 important engineering tradeoffs discussed in the provided context.",
+        ]
+    } else {
+        [
+            "Explain attention sinks in 3 sentences.",
+            "Write a concise Rust function that reverses a linked list.",
+            "Summarize why Mixture-of-Experts models improve inference efficiency.",
+            "List 4 practical tips for reducing cold starts on AWS Lambda.",
+        ]
+    };
+    let t0 = Instant::now();
     let mut threads = Vec::with_capacity(n_lanes);
     for i in 0..n_lanes {
         let h = handle.clone();
@@ -605,6 +880,8 @@ fn bench_lanes(o: &Opts) {
         results.push(th.join().expect("lane thread panicked"));
     }
     let wall_s = t0.elapsed().as_secs_f64().max(1e-9);
+    let pfx_tok = handle.info.shared_prefix_tokens;
+    let mnt_ms = handle.info.ikv_mount_ms;
     drop(handle);
     let _ = gpu_thread.join();
 
@@ -613,24 +890,43 @@ fn bench_lanes(o: &Opts) {
     let avg_ttft: f64 = results.iter().map(|r| r.ttft_ms).sum::<f64>() / n_lanes as f64;
     let max_total: f64 = results.iter().map(|r| r.total_ms).fold(0.0, f64::max);
     let peak = results.iter().map(|r| r.peak_active_lanes).max().unwrap_or(0);
-    println!(
-        "lanes={n_lanes} (peak_active={peak}) | wall={:.1} ms | prompt_tok={total_prompt} | gen_tok={total_gen} | agg_decode={:.2} tok/s | avg_ttft={avg_ttft:.1} ms | p100_lat={max_total:.1} ms",
-        wall_s * 1e3,
-        total_gen as f64 / wall_s
-    );
+    if pfx_tok > 0 {
+        println!(
+            "lanes={n_lanes} (peak_active={peak}) | shared_prefix={pfx_tok} tok (mounted in {mnt_ms:.1} ms) | wall={:.1} ms | suffix_prompt_tok={total_prompt} | gen_tok={total_gen} | agg_decode={:.2} tok/s | avg_ttft={avg_ttft:.1} ms | p100_lat={max_total:.1} ms",
+            wall_s * 1e3,
+            total_gen as f64 / wall_s
+        );
+    } else {
+        println!(
+            "lanes={n_lanes} (peak_active={peak}) | wall={:.1} ms | prompt_tok={total_prompt} | gen_tok={total_gen} | agg_decode={:.2} tok/s | avg_ttft={avg_ttft:.1} ms | p100_lat={max_total:.1} ms",
+            wall_s * 1e3,
+            total_gen as f64 / wall_s
+        );
+    }
 }
 
 fn main() {
     let (cmd, o) = parse();
     let kv_mode = engine::get_kv_mode();
+    let first_ikv = o.ikvs.first().cloned();
     match cmd.as_str() {
         "info" => info(),
         "run" => run(&o),
         "chat" => chat(&o),
+        "pack" => pack(&o),
         "bench" => bench(&o),
         "bench-lanes" => bench_lanes(&o),
-        "serve" => lambda::run_http_server(&o.model, o.ctx, kv_mode, o.lanes, &o.bind, &o.effort),
-        "lambda" => lambda::run_lambda_runtime(&o.model, o.ctx, kv_mode),
+        "serve" => lambda::run_http_server(
+            &o.model,
+            o.ctx,
+            kv_mode,
+            o.lanes,
+            &o.bind,
+            &o.effort,
+            o.sparse,
+            first_ikv,
+        ),
+        "lambda" => lambda::run_lambda_runtime(&o.model, o.ctx, kv_mode, o.sparse, first_ikv),
         "check" => check(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),

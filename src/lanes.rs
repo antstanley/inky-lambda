@@ -1,15 +1,30 @@
-//! Phase 3: Multi-lane concurrent GPU scheduler.
+//! Phase 3 + Phase 5.4 + Phase 6: Multi-lane concurrent GPU scheduler.
 //! Owns the CUDA Engine + Tokenizer on a dedicated GPU thread and multiplexes up to
 //! `max_lanes` (1..=48) concurrent inference requests across VRAM-resident `LaneState`s
-//! with fair token-level round-robin interleaving (zero weight duplication, zero KV swap).
+//! with continuous batching, zero-copy `SharedPrefix` `.ikv` cascade attention,
+//! sparse `KvPageWht2` 256K+ context, and unlink-before-evict zero-writeback cold start.
 
-use crate::engine::{BatchLane, Engine, KvMode, LaneState, LoopCdConfig, MAX_BATCH_LANES};
+use crate::engine::{BatchLane, Engine, KvMode, LaneState, LoopCdConfig, SparseConfig, MAX_BATCH_LANES};
+use crate::ikv::{ensure_ikv_local, IkvCartridge, IkvHeader, IKV_HEADER_BYTES};
 use crate::sampler::{apply_loopcd, Sampler};
 use crate::tokenizer::Tokenizer;
 use std::collections::VecDeque;
+use std::io::Read;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+#[derive(Clone, Debug)]
+pub struct SchedulerConfig {
+    pub model_path: String,
+    pub max_ctx: usize,
+    pub kv_mode: KvMode,
+    pub max_lanes: usize,
+    pub s3_download_ms: f64,
+    pub unlink_model_after_load: bool,
+    pub sparse: SparseConfig,
+    pub ikv_uri: Option<String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct ModelInfo {
@@ -21,8 +36,13 @@ pub struct ModelInfo {
     pub max_ctx: usize,
     pub max_lanes: usize,
     pub kv_mode: KvMode,
+    pub sparse_enabled: bool,
+    pub shared_prefix_tokens: usize,
+    pub shared_prefix_label: String,
     pub s3_download_ms: f64,
     pub vram_load_ms: f64,
+    pub ikv_download_ms: f64,
+    pub ikv_mount_ms: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -39,6 +59,8 @@ pub struct InferenceRequest {
     pub loopcd_adaptive: bool,
     pub raw: bool,
     pub include_thinking: bool,
+    /// `None` = automatically use mounted `SharedPrefix` if present; `Some(false)` = bypass prefix.
+    pub use_prefix: Option<bool>,
 }
 
 impl Default for InferenceRequest {
@@ -56,6 +78,7 @@ impl Default for InferenceRequest {
             loopcd_adaptive: false,
             raw: false,
             include_thinking: true,
+            use_prefix: None,
         }
     }
 }
@@ -64,6 +87,7 @@ impl Default for InferenceRequest {
 pub struct InferenceResponse {
     pub text: String,
     pub thinking: String,
+    pub prefix_tokens: usize,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
     pub ttft_ms: f64,
@@ -205,6 +229,7 @@ struct ActiveJob {
     prefill_ms: f64,
     ttft_ms: f64,
     decode_start: Instant,
+    prefix_tokens: usize,
     prompt_tokens: usize,
     n_past: usize,
     gen_tokens: usize,
@@ -214,14 +239,30 @@ struct ActiveJob {
     loopcd: LoopCdConfig,
     gpu_greedy: bool,
     tok_synced: bool,
+    use_prefix: bool,
     splitter: StreamSplitter,
     include_thinking: bool,
     peak_active: usize,
 }
 
-fn format_prompt(req: &InferenceRequest) -> String {
+fn format_prompt(req: &InferenceRequest, with_shared_prefix: bool, prefix_bos_stripped: u32) -> String {
     if req.raw {
         return req.prompt.clone();
+    }
+    if with_shared_prefix && prefix_bos_stripped == 0 {
+        // SharedPrefix was packed with `--wrap-prefix` (already includes system prompt + effort + reference doc).
+        let mut s = String::new();
+        if !req.system.is_empty() {
+            s += &format!(
+                "<|message_system|><|content_text|>{}<|end_message|>",
+                req.system
+            );
+        }
+        s += &format!(
+            "<|message_user|><|content_text|>{}<|end_message|>",
+            req.prompt
+        );
+        return s;
     }
     let effort_v = match req.effort.trim() {
         "none" => "0".to_string(),
@@ -255,29 +296,110 @@ fn format_prompt(req: &InferenceRequest) -> String {
     s
 }
 
-/// Spawn the dedicated GPU owner thread (owns Engine + Tokenizer + LaneStates) and return
-/// a thread-safe `SchedulerHandle` plus the worker thread join handle.
+/// Peek `.ikv` header to auto-size `max_ctx` before loading the Engine.
+fn peek_ikv_header(path: &str) -> Result<IkvHeader, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("open .ikv {path}: {e}"))?;
+    let mut buf = [0u8; IKV_HEADER_BYTES];
+    f.read_exact(&mut buf)
+        .map_err(|e| format!("read .ikv header {path}: {e}"))?;
+    IkvHeader::decode(&buf)
+}
+
+/// Spawn the dedicated GPU owner thread (owns Engine + Tokenizer + LaneStates + optional SharedPrefix)
+/// and return a thread-safe `SchedulerHandle` plus the worker thread join handle.
 pub fn spawn_scheduler(
-    model_path: String,
-    max_ctx: usize,
-    kv_mode: KvMode,
-    max_lanes: usize,
-    s3_download_ms: f64,
+    cfg: SchedulerConfig,
 ) -> Result<(SchedulerHandle, thread::JoinHandle<()>), String> {
-    let max_lanes = max_lanes.clamp(1, 48);
+    let max_lanes = cfg.max_lanes.clamp(1, 48);
     let (tx, rx) = mpsc::channel::<WorkItem>();
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<ModelInfo, String>>(1);
 
     let jh = thread::spawn(move || {
+        // Resolve optional `.ikv` cartridge before Engine::load_with so max_ctx auto-sizes to fit!
+        let mut ikv_local_path: Option<String> = None;
+        let mut ikv_download_ms = 0.0f64;
+        let mut eff_ctx = cfg.max_ctx;
+        if let Some(ref uri) = cfg.ikv_uri {
+            match ensure_ikv_local(uri) {
+                Ok((lp, dl_ms)) => {
+                    ikv_download_ms = dl_ms;
+                    match peek_ikv_header(&lp) {
+                        Ok(hdr) => {
+                            let need = (hdr.n_tokens as usize + 2048).div_ceil(64) * 64;
+                            if eff_ctx < need {
+                                eprintln!(
+                                    "[inky-lambda] auto-expanding max_ctx {} -> {need} to fit .ikv ({} tok)",
+                                    eff_ctx, hdr.n_tokens
+                                );
+                                eff_ctx = need;
+                            }
+                            ikv_local_path = Some(lp);
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    }
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            }
+        }
+
         let t_load = Instant::now();
-        let mut eng = Engine::load_with(&model_path, max_ctx, kv_mode);
+        let mut eng = Engine::load_with(&cfg.model_path, eff_ctx, cfg.kv_mode);
         let tk = Tokenizer::load(&eng.g);
-        // Unmap GGUF + close fd now that weights are in VRAM and tokenizer is in RAM
-        // (only evict OS page cache inside Lambda or when explicitly requested so local EC2 reloads stay warm).
-        let evict = std::env::var("AWS_LAMBDA_RUNTIME_API").is_ok()
-            || std::env::var("INKY_DROP_PAGE_CACHE").is_ok();
-        eng.g.release_backing(evict);
+
+        // Phase 6 Pillar 4: Unlink-before-evict on S3-downloaded Lambda models!
+        // Unlinking /tmp/model.gguf BEFORE closing the mmap/fd drops link count to 0 so
+        // Linux frees ~16.28 GiB of dirty s5cmd page-cache pages in <50 ms with ZERO NVMe
+        // writeback flush (saving ~25 seconds on 24 GiB AWS Lambda cold starts!).
+        if cfg.unlink_model_after_load {
+            if let Err(e) = std::fs::remove_file(&cfg.model_path) {
+                eprintln!("[inky-lambda] note: could not unlink {}: {e}", cfg.model_path);
+                eng.g.release_backing(true);
+            } else {
+                eprintln!(
+                    "[inky-lambda] unlinked {} before close (zero-writeback page-cache reclaim)",
+                    cfg.model_path
+                );
+                eng.g.release_backing(false);
+            }
+        } else {
+            let evict = std::env::var("AWS_LAMBDA_RUNTIME_API").is_ok()
+                || std::env::var("INKY_DROP_PAGE_CACHE").is_ok();
+            eng.g.release_backing(evict);
+        }
         let vram_load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+
+        if cfg.sparse.enabled {
+            eng.set_sparse(cfg.sparse);
+        }
+
+        // Mount optional `.ikv` cartridge ONCE as an immutable zero-copy SharedPrefix in VRAM
+        let mut ikv_mount_ms = 0.0f64;
+        let mut shared_prefix_tokens = 0usize;
+        let mut shared_prefix_label = String::new();
+        if let Some(ref lp) = ikv_local_path {
+            let t_mnt = Instant::now();
+            match IkvCartridge::load(lp).and_then(|cart| {
+                let lbl = cart.header.label.clone();
+                let n = eng.load_shared_prefix_ikv(&cart)?;
+                Ok((n, lbl))
+            }) {
+                Ok((n, lbl)) => {
+                    shared_prefix_tokens = n;
+                    shared_prefix_label = lbl;
+                    ikv_mount_ms = t_mnt.elapsed().as_secs_f64() * 1e3;
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            }
+        }
 
         // Allocate `max_lanes` VRAM-resident lane states (each starts at ~6 MiB KV+conv).
         // SAFETY: `free_lanes` and `active` are declared AFTER `eng` in local scope, so Rust
@@ -297,9 +419,14 @@ pub fn spawn_scheduler(
             total_vram: eng.gpu.info.total_vram,
             max_ctx: eng.max_ctx,
             max_lanes,
-            kv_mode,
-            s3_download_ms,
+            kv_mode: cfg.kv_mode,
+            sparse_enabled: cfg.sparse.enabled,
+            shared_prefix_tokens,
+            shared_prefix_label,
+            s3_download_ms: cfg.s3_download_ms,
             vram_load_ms,
+            ikv_download_ms,
+            ikv_mount_ms,
         };
         if ready_tx.send(Ok(info)).is_err() {
             return;
@@ -307,8 +434,6 @@ pub fn spawn_scheduler(
 
         let eos = tk.eos;
         loop {
-            // Drain any newly arrived requests without blocking if work is active;
-            // block cleanly if completely idle.
             if active.is_empty() && pending.is_empty() {
                 match rx.recv() {
                     Ok(item) => pending.push_back(item),
@@ -319,20 +444,24 @@ pub fn spawn_scheduler(
                 pending.push_back(item);
             }
 
-            // Admit waiting requests into free VRAM lanes (runs WMMA prefill for each admitted job)
+            // Admit waiting requests into free VRAM lanes
             while !free_lanes.is_empty() && !pending.is_empty() {
                 let item = pending.pop_front().unwrap();
                 let (lane_id, mut lane) = free_lanes.pop().unwrap();
-                let text = format_prompt(&item.req);
-                let toks = tk.encode(&text, true);
+                let pfx_len = eng.shared_prefix_len();
+                let use_prefix = pfx_len > 0 && item.req.use_prefix.unwrap_or(true);
+                let text = format_prompt(&item.req, use_prefix, eng.shared_prefix_bos_stripped());
+                let toks = tk.encode(&text, !use_prefix);
                 if toks.is_empty() {
                     let _ = item.reply.send(Err("prompt encoded to 0 tokens".into()));
                     free_lanes.push((lane_id, lane));
                     continue;
                 }
-                if toks.len() + 2 >= eng.max_ctx {
+                let start_pos = if use_prefix { pfx_len } else { 0 };
+                let end = start_pos + toks.len();
+                if end + 2 >= eng.max_ctx {
                     let _ = item.reply.send(Err(format!(
-                        "prompt length {} exceeds max_ctx {}",
+                        "total prompt length {end} (prefix {start_pos} + suffix {}) exceeds max_ctx {}",
                         toks.len(),
                         eng.max_ctx
                     )));
@@ -342,16 +471,29 @@ pub fn spawn_scheduler(
 
                 let t_pf = Instant::now();
                 eng.swap_lane(&mut lane);
-                eng.reset();
-                eng.set_tokens(0, &toks);
-                let end = toks.len();
-                eng.reserve(end + 1, true);
-                eng.ensure_batch(end.min(eng.chunk));
-                let mut p0 = 0usize;
-                while p0 < end {
-                    let t = (end - p0).min(eng.chunk);
-                    eng.encode_prefill(p0, t, p0 + t == end, true);
-                    p0 += t;
+                if use_prefix {
+                    // Zero-copy SharedPrefix admission: copy only 3.66 MiB CS (~5 us), reserve ONLY suffix KV!
+                    eng.copy_shared_prefix_cs();
+                    eng.set_tokens(start_pos, &toks);
+                    eng.reserve(toks.len() + 1, true);
+                    eng.ensure_batch(toks.len().min(eng.chunk));
+                    let mut p0 = start_pos;
+                    while p0 < end {
+                        let t = (end - p0).min(eng.chunk);
+                        eng.encode_prefill_with_prefix(p0, t, p0 + t == end, true);
+                        p0 += t;
+                    }
+                } else {
+                    eng.reset();
+                    eng.set_tokens(0, &toks);
+                    eng.reserve(end + 1, true);
+                    eng.ensure_batch(end.min(eng.chunk));
+                    let mut p0 = 0usize;
+                    while p0 < end {
+                        let t = (end - p0).min(eng.chunk);
+                        eng.encode_prefill(p0, t, p0 + t == end, true);
+                        p0 += t;
+                    }
                 }
                 eng.gpu.sync();
                 let first_greedy = eng.token_at(end);
@@ -386,6 +528,7 @@ pub fn spawn_scheduler(
                     let resp = InferenceResponse {
                         text: String::new(),
                         thinking: String::new(),
+                        prefix_tokens: start_pos,
                         prompt_tokens: toks.len(),
                         completion_tokens: 0,
                         ttft_ms,
@@ -420,6 +563,7 @@ pub fn spawn_scheduler(
                         } else {
                             String::new()
                         },
+                        prefix_tokens: start_pos,
                         prompt_tokens: toks.len(),
                         completion_tokens: 1,
                         ttft_ms,
@@ -446,6 +590,7 @@ pub fn spawn_scheduler(
                         prefill_ms,
                         ttft_ms,
                         decode_start: Instant::now(),
+                        prefix_tokens: start_pos,
                         prompt_tokens: toks.len(),
                         n_past: end,
                         gen_tokens: 1,
@@ -454,7 +599,8 @@ pub fn spawn_scheduler(
                         sampler,
                         loopcd: lcd,
                         gpu_greedy,
-                        tok_synced: is_greedy,
+                        tok_synced: is_greedy && !use_prefix,
+                        use_prefix,
                         splitter,
                         include_thinking: item.req.include_thinking,
                         peak_active: cur_active,
@@ -462,13 +608,20 @@ pub fn spawn_scheduler(
                 }
             }
 
-            // Continuous-batched decode step:
-            // Partition standard jobs (non-LoopCD) to the front so >=2 concurrent lanes run in
-            // true continuous batching (`step_lanes_batch`, sharing dense/LM-head/MoE weights),
-            // while B=1 or LoopCD lanes use the dynamic-pos CUDA Graph single-lane fast path.
+            // Partition active jobs:
+            //   [0 .. n_pfx)       : SharedPrefix cascade lanes -> always `step_lanes_batch_with_prefix(true)` (B=1..16 CUDA Graph!)
+            //   [n_pfx .. n_std)   : Standard non-prefix lanes  -> `step_lanes_batch` for B>=2, single-lane fast path for B=1
+            //   [n_std .. len)     : LoopCD lanes               -> single-lane LoopCD path
             let allow_batch = std::env::var("INK_NO_BATCH").is_err();
-            let mut n_std = 0usize;
+            let mut n_pfx = 0usize;
             for i in 0..active.len() {
+                if active[i].use_prefix {
+                    active.swap(i, n_pfx);
+                    n_pfx += 1;
+                }
+            }
+            let mut n_std = n_pfx;
+            for i in n_pfx..active.len() {
                 if !active[i].loopcd.enabled() {
                     active.swap(i, n_std);
                     n_std += 1;
@@ -476,9 +629,36 @@ pub fn spawn_scheduler(
             }
 
             let mut stepped_toks: Vec<(usize, u32)> = Vec::with_capacity(active.len());
-            let mut serial_start = 0usize;
-            if allow_batch && n_std >= 2 {
+
+            // 1. SharedPrefix cascade lanes (B=1..16 zero-copy prefix attention + CUDA Graph!)
+            if n_pfx > 0 {
                 let mut offset = 0usize;
+                while offset < n_pfx {
+                    let end = (offset + MAX_BATCH_LANES).min(n_pfx);
+                    let chunk = &mut active[offset..end];
+                    let mut refs: Vec<BatchLane<'_>> = chunk
+                        .iter_mut()
+                        .map(|j| BatchLane {
+                            lane: &mut j.lane,
+                            pos: j.n_past,
+                            cur_tok: j.cur_tok,
+                            sampler: &mut j.sampler,
+                        })
+                        .collect();
+                    let toks = eng.step_lanes_batch_with_prefix(&mut refs, true);
+                    for (k, next_tok) in toks.into_iter().enumerate() {
+                        active[offset + k].tok_synced = false;
+                        stepped_toks.push((offset + k, next_tok));
+                    }
+                    offset = end;
+                }
+            }
+
+            // 2. Non-prefix standard lanes (batched when >= 2)
+            let mut serial_start = n_pfx;
+            let n_non_pfx_std = n_std - n_pfx;
+            if allow_batch && n_non_pfx_std >= 2 {
+                let mut offset = n_pfx;
                 while offset < n_std {
                     let end = (offset + MAX_BATCH_LANES).min(n_std);
                     let chunk = &mut active[offset..end];
@@ -499,7 +679,6 @@ pub fn spawn_scheduler(
                         }
                         offset = end;
                     } else {
-                        // Tail single job (e.g. 17th lane) runs on B=1 CUDA Graph fast path
                         let job = &mut active[offset];
                         eng.swap_lane(&mut job.lane);
                         eng.loopcd.set(job.loopcd);
@@ -525,6 +704,7 @@ pub fn spawn_scheduler(
                 serial_start = n_std;
             }
 
+            // 3. Remaining single non-prefix / LoopCD lanes
             for idx in serial_start..active.len() {
                 let job = &mut active[idx];
                 eng.swap_lane(&mut job.lane);
@@ -553,7 +733,7 @@ pub fn spawn_scheduler(
                 stepped_toks.push((idx, next_tok));
             }
 
-            // Apply emitted tokens & retire completed lanes (reverse order preserves indices on swap_remove)
+            // Apply emitted tokens & retire completed lanes
             let mut completed: Vec<(usize, &'static str)> = Vec::new();
             for (idx, next_tok) in stepped_toks {
                 let job = &mut active[idx];
@@ -591,6 +771,7 @@ pub fn spawn_scheduler(
                     } else {
                         String::new()
                     },
+                    prefix_tokens: finished.prefix_tokens,
                     prompt_tokens: finished.prompt_tokens,
                     completion_tokens: finished.gen_tokens,
                     ttft_ms: finished.ttft_ms,

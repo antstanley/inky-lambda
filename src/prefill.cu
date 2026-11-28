@@ -740,6 +740,17 @@ extern "C" __global__ void k_kvprep_b(DevPtrs D, KvPrepArgs a) {
 #endif
 }
 
+// Shared-prefix descriptor stored at D.ctr[192..200] (byte offset 768) for zero-copy
+// cascade attention during both WMMA suffix prefill and multi-lane batched decode.
+struct PrefixDesc {
+    uint64_t kv_swa;
+    uint64_t kv_full;
+    uint32_t prefix_len;
+    uint32_t swa_cap;
+    uint32_t full_cap;
+    uint32_t pad0;
+};
+
 // -----------------------------------------------------------------------------
 // k_attn_b: batched causal attention (8-token query tile x 3 heads = 24 rows, 128 threads)
 
@@ -748,7 +759,7 @@ struct AttnBArgs {
     uint32_t T, p0, ring, cap, k_base, v_base, window, qp_off;
     uint32_t rp_off, sink_off, gate_off, out_off, relbias_w, ghalf;
     int32_t  kpos0;
-    uint32_t pad2;
+    uint32_t pad2; // 0 = dense KV; >0 = shared-prefix cascade for full slot (pad2 - 1)
 };
 
 extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
@@ -787,6 +798,13 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
     const uint32_t pfirst = a.p0 + t0;
     const uint32_t kstart = (a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0;
 
+    const PrefixDesc* pfx_desc = (const PrefixDesc*)((const uint32_t*)D.ctr + 192);
+    const uint32_t pfx_len     = (a.pad2 != 0u) ? pfx_desc->prefix_len : 0u;
+    const kv_t*    PKV         = (a.pad2 != 0u) ? (const kv_t*)pfx_desc->kv_full : nullptr;
+    const uint64_t p_gstr      = (a.pad2 != 0u) ? ((uint64_t)pfx_desc->full_cap * KV_ROW_ELEMS) : 0ull;
+    const uint64_t p_k_base    = (a.pad2 != 0u) ? ((uint64_t)((a.pad2 - 1u) * 2u)     * NKV * p_gstr) : 0ull;
+    const uint64_t p_v_base    = (a.pad2 != 0u) ? ((uint64_t)((a.pad2 - 1u) * 2u + 1u) * NKV * p_gstr) : 0ull;
+
     float o[AQT * 3], m[AQT * 3], l[AQT * 3];
     #pragma unroll
     for (int r = 0; r < AQT * 3; ++r) { o[r] = 0.0f; m[r] = 0.0f; l[r] = 1.0f; }
@@ -797,10 +815,16 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
         for (uint32_t i = tid; i < 32 * HD / 4; i += 128) {
             const uint32_t j = i / (HD / 4), d4 = i % (HD / 4);
             const uint32_t p = kc + min(j, nk - 1);
-            const uint32_t idx = (uint32_t)((int)p - a.kpos0);
+            const bool in_pfx = (p < pfx_len);
+            const kv_t* krow_p = in_pfx
+                ? (PKV + p_k_base + (uint64_t)g * p_gstr + (uint64_t)p * KV_ROW_ELEMS)
+                : (KV  + a.k_base + ((uint64_t)g * a.cap + (uint32_t)((int)p - a.kpos0)) * KV_ROW_ELEMS);
+            const kv_t* vrow_p = in_pfx
+                ? (PKV + p_v_base + (uint64_t)g * p_gstr + (uint64_t)p * KV_ROW_ELEMS)
+                : (KV  + a.v_base + ((uint64_t)g * a.cap + (uint32_t)((int)p - a.kpos0)) * KV_ROW_ELEMS);
 #ifdef KV4
-            const uint32_t* krow = KV + a.k_base + ((uint64_t)g * a.cap + idx) * KV_ROW_ELEMS;
-            const uint32_t* vrow = KV + a.v_base + ((uint64_t)g * a.cap + idx) * KV_ROW_ELEMS;
+            const uint32_t* krow = krow_p;
+            const uint32_t* vrow = vrow_p;
             const float ksc = __uint_as_float(krow[16]), vsc = __uint_as_float(vrow[16]);
             const uint32_t kw = krow[d4 >> 1] >> ((d4 & 1u) * 16u);
             const uint32_t vw = vrow[d4 >> 1] >> ((d4 & 1u) * 16u);
@@ -810,8 +834,8 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
                 vs[j][d4 * 4 + u] = __float2half((float)((int)((vw >> (u * 4)) & 0xFu) - 8) * vsc);
             }
 #elif defined(KV8)
-            const kv_t* krow = KV + a.k_base + ((uint64_t)g * a.cap + idx) * HD;
-            const kv_t* vrow = KV + a.v_base + ((uint64_t)g * a.cap + idx) * HD;
+            const kv_t* krow = krow_p;
+            const kv_t* vrow = vrow_p;
             const float ksc = kv_vscale(krow), vsc = kv_vscale(vrow);
             #pragma unroll
             for (int u = 0; u < 4; ++u) {
@@ -819,8 +843,8 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
                 vs[j][d4 * 4 + u] = __float2half((float)vrow[d4 * 4 + u] * vsc);
             }
 #else
-            const __half2* kr = (const __half2*)(KV + a.k_base + ((uint64_t)g * a.cap + idx) * HD + d4 * 4);
-            const __half2* vr = (const __half2*)(KV + a.v_base + ((uint64_t)g * a.cap + idx) * HD + d4 * 4);
+            const __half2* kr = (const __half2*)(krow_p + d4 * 4);
+            const __half2* vr = (const __half2*)(vrow_p + d4 * 4);
             ((__half2*)ks[j])[2 * d4 + 0] = kr[0];
             ((__half2*)ks[j])[2 * d4 + 1] = kr[1];
             ((__half2*)vs[j])[2 * d4 + 0] = vr[0];
@@ -977,6 +1001,12 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
     const uint32_t pfirst = a.p0 + t0;
     const uint32_t plast  = a.p0 + t0 + nq - 1;
     const uint32_t kstart = (a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0u;
+    const PrefixDesc* pfx_desc = (const PrefixDesc*)((const uint32_t*)D.ctr + 192);
+    const uint32_t pfx_len     = (a.pad2 != 0u) ? pfx_desc->prefix_len : 0u;
+    const kv_t*    PKV         = (a.pad2 != 0u) ? (const kv_t*)pfx_desc->kv_full : nullptr;
+    const uint64_t p_gstr      = (a.pad2 != 0u) ? ((uint64_t)pfx_desc->full_cap * KV_ROW_ELEMS) : 0ull;
+    const uint64_t p_k_base    = (a.pad2 != 0u) ? ((uint64_t)((a.pad2 - 1u) * 2u)     * NKV * p_gstr) : 0ull;
+    const uint64_t p_v_base    = (a.pad2 != 0u) ? ((uint64_t)((a.pad2 - 1u) * 2u + 1u) * NKV * p_gstr) : 0ull;
     __syncthreads();
 
     for (uint32_t kc = kstart; kc <= plast; kc += FA_K) {
@@ -987,8 +1017,10 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
         for (uint32_t i = tid; i < FA_K * (HD / 8); i += 128) {
             const uint32_t j = i / (HD / 8), d8 = i % (HD / 8);
             if (j < nk) {
-                const uint32_t idx = (uint32_t)((int)(kc + j) - a.kpos0);
-                const uint32_t* krow = KV + a.k_base + ((uint64_t)g * a.cap + idx) * KV_ROW_ELEMS;
+                const uint32_t kp = kc + j;
+                const uint32_t* krow = (kp < pfx_len)
+                    ? (PKV + p_k_base + (uint64_t)g * p_gstr + (uint64_t)kp * KV_ROW_ELEMS)
+                    : (KV  + a.k_base + ((uint64_t)g * a.cap + (uint32_t)((int)kp - a.kpos0)) * KV_ROW_ELEMS);
                 const float ksc = __uint_as_float(krow[16]);
                 const uint32_t u = krow[d8];
                 #pragma unroll
@@ -1003,8 +1035,10 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
         for (uint32_t i = tid; i < FA_K * (HD / 4); i += 128) {
             const uint32_t j = i / (HD / 4), d4 = i % (HD / 4);
             if (j < nk) {
-                const uint32_t idx = (uint32_t)((int)(kc + j) - a.kpos0);
-                const kv_t* krow = KV + a.k_base + ((uint64_t)g * a.cap + idx) * HD;
+                const uint32_t kp = kc + j;
+                const kv_t* krow = (kp < pfx_len)
+                    ? (PKV + p_k_base + (uint64_t)g * p_gstr + (uint64_t)kp * HD)
+                    : (KV  + a.k_base + ((uint64_t)g * a.cap + (uint32_t)((int)kp - a.kpos0)) * HD);
                 const float ksc = kv_vscale(krow);
                 const uint32_t w = *(const uint32_t*)(krow + d4 * 4);
                 u_kv.kv[j][d4 * 4 + 0] = __float2half((float)(int8_t)(w & 0xFFu) * ksc);
@@ -1021,8 +1055,10 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
             const uint32_t j = i / (HD / 8), d8 = i % (HD / 8);
             uint4* dst = (uint4*)u_kv.kv[j];
             if (j < nk) {
-                const uint32_t idx = (uint32_t)((int)(kc + j) - a.kpos0);
-                const uint4* src = (const uint4*)(KV + a.k_base + ((uint64_t)g * a.cap + idx) * HD);
+                const uint32_t kp = kc + j;
+                const uint4* src = (const uint4*)((kp < pfx_len)
+                    ? (PKV + p_k_base + (uint64_t)g * p_gstr + (uint64_t)kp * HD)
+                    : (KV  + a.k_base + ((uint64_t)g * a.cap + (uint32_t)((int)kp - a.kpos0)) * HD));
                 dst[d8] = src[d8];
             } else {
                 dst[d8] = {0u, 0u, 0u, 0u};
@@ -1116,8 +1152,10 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
         for (uint32_t i = tid; i < FA_K * (HD / 8); i += 128) {
             const uint32_t j = i / (HD / 8), d8 = i % (HD / 8);
             if (j < nk) {
-                const uint32_t idx = (uint32_t)((int)(kc + j) - a.kpos0);
-                const uint32_t* vrow = KV + a.v_base + ((uint64_t)g * a.cap + idx) * KV_ROW_ELEMS;
+                const uint32_t kp = kc + j;
+                const uint32_t* vrow = (kp < pfx_len)
+                    ? (PKV + p_v_base + (uint64_t)g * p_gstr + (uint64_t)kp * KV_ROW_ELEMS)
+                    : (KV  + a.v_base + ((uint64_t)g * a.cap + (uint32_t)((int)kp - a.kpos0)) * KV_ROW_ELEMS);
                 const float vsc = __uint_as_float(vrow[16]);
                 const uint32_t u = vrow[d8];
                 #pragma unroll
@@ -1132,8 +1170,10 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
         for (uint32_t i = tid; i < FA_K * (HD / 4); i += 128) {
             const uint32_t j = i / (HD / 4), d4 = i % (HD / 4);
             if (j < nk) {
-                const uint32_t idx = (uint32_t)((int)(kc + j) - a.kpos0);
-                const kv_t* vrow = KV + a.v_base + ((uint64_t)g * a.cap + idx) * HD;
+                const uint32_t kp = kc + j;
+                const kv_t* vrow = (kp < pfx_len)
+                    ? (PKV + p_v_base + (uint64_t)g * p_gstr + (uint64_t)kp * HD)
+                    : (KV  + a.v_base + ((uint64_t)g * a.cap + (uint32_t)((int)kp - a.kpos0)) * HD);
                 const float vsc = kv_vscale(vrow);
                 const uint32_t w = *(const uint32_t*)(vrow + d4 * 4);
                 u_kv.kv[j][d4 * 4 + 0] = __float2half((float)(int8_t)(w & 0xFFu) * vsc);
@@ -1150,8 +1190,10 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
             const uint32_t j = i / (HD / 8), d8 = i % (HD / 8);
             uint4* dst = (uint4*)u_kv.kv[j];
             if (j < nk) {
-                const uint32_t idx = (uint32_t)((int)(kc + j) - a.kpos0);
-                const uint4* src = (const uint4*)(KV + a.v_base + ((uint64_t)g * a.cap + idx) * HD);
+                const uint32_t kp = kc + j;
+                const uint4* src = (const uint4*)((kp < pfx_len)
+                    ? (PKV + p_v_base + (uint64_t)g * p_gstr + (uint64_t)kp * HD)
+                    : (KV  + a.v_base + ((uint64_t)g * a.cap + (uint32_t)((int)kp - a.kpos0)) * HD));
                 dst[d8] = src[d8];
             } else {
                 dst[d8] = {0u, 0u, 0u, 0u};
@@ -1380,6 +1422,7 @@ static_assert(sizeof(ConvBArgs)   == 32,  "ConvBArgs ABI");
 static_assert(sizeof(StateArgs)   == 32,  "StateArgs ABI");
 static_assert(sizeof(KvCopyArgs)  == 48,  "KvCopyArgs ABI");
 static_assert(sizeof(KvPrepArgs)  == 96,  "KvPrepArgs ABI");
+static_assert(sizeof(PrefixDesc)  == 32,  "PrefixDesc ABI");
 static_assert(sizeof(AttnBArgs)   == 64,  "AttnBArgs ABI");
 static_assert(sizeof(CtrlBJob)    == 32,  "CtrlBJob ABI");
 static_assert(sizeof(CtrlBArgs)   == 144, "CtrlBArgs ABI");
