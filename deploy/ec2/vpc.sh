@@ -226,9 +226,11 @@ ensure_vpc() {
   # Ensure caller's SSH CIDR is authorized on TCP/22
   local has_rule
   has_rule=$(aws "${AWS_ARGS[@]}" ec2 describe-security-groups \
-    --group-ids "$sg_id" \
-    --query "SecurityGroups[0].IpPermissions[?FromPort==\`22\` && ToPort==\`22\` && IpProtocol=='tcp'].IpRanges[?CidrIp=='$ssh_cidr'].CidrIp | [0][0]" \
-    --output text | sed 's/^None$//')
+    --group-ids "$sg_id" --output json \
+    | jq -r --arg cidr "$ssh_cidr" '
+      .SecurityGroups[0].IpPermissions[]?
+      | select(.IpProtocol == "tcp" and .FromPort == 22 and .ToPort == 22)
+      | .IpRanges[]? | select(.CidrIp == $cidr) | .CidrIp' | head -n 1)
   if [[ -z "$has_rule" ]]; then
     aws "${AWS_ARGS[@]}" ec2 authorize-security-group-ingress \
       --group-id "$sg_id" \

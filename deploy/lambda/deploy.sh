@@ -32,10 +32,11 @@ EXEC_ROLE_NAME="inky-lambda-lmi-exec-role"
 IMAGE_URI=""
 MODEL_S3=""
 INSTANCE_TYPES="g6e.xlarge,g5.xlarge,g6.xlarge"
-MAX_VCPU=8
-MEMORY_MB=16384
+MAX_VCPU=16
+MEMORY_MB=8192
 MEM_PER_VCPU=4.0
 EPHEMERAL_MB=32768
+ACCEL_GIB=24
 MAX_CONCURRENCY=8
 MAX_ENVS=1
 MIN_ENVS=0
@@ -55,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --max-vcpu)        MAX_VCPU="$2"; shift 2 ;;
     --memory-mb)       MEMORY_MB="$2"; shift 2 ;;
     --mem-per-vcpu)    MEM_PER_VCPU="$2"; shift 2 ;;
+    --accel-gib)       ACCEL_GIB="$2"; shift 2 ;;
     --max-concurrency) MAX_CONCURRENCY="$2"; shift 2 ;;
     --max-envs)        MAX_ENVS="$2"; shift 2 ;;
     --min-envs)        MIN_ENVS="$2"; shift 2 ;;
@@ -218,29 +220,135 @@ if aws "${AWS_ARGS[@]}" lambda get-function --function-name "$FN_NAME" >/dev/nul
   aws "${AWS_ARGS[@]}" lambda update-function-code \
     --function-name "$FN_NAME" --image-uri "$IMAGE_URI" --publish-to LATEST_PUBLISHED >/dev/null
 else
-  echo "Creating Lambda Managed Instances GPU function '$FN_NAME'..."
-  aws "${AWS_ARGS[@]}" lambda create-function \
-    --function-name "$FN_NAME" \
-    --package-type Image \
-    --code "ImageUri=$IMAGE_URI" \
-    --role "$EXEC_ROLE_ARN" \
-    --architectures x86_64 \
-    --memory-size "$MEMORY_MB" \
-    --ephemeral-storage "Size=$EPHEMERAL_MB" \
-    --timeout "$TIMEOUT_S" \
-    --environment "$ENV_JSON" \
-    --capacity-provider-config "$CP_FN_CFG" \
-    --publish-to LATEST_PUBLISHED \
-    --tags Project=inky-lambda >/dev/null
+  echo "Creating Lambda Managed Instances GPU function '$FN_NAME' (${ACCEL_GIB} GiB GPU, ${MEMORY_MB} MB RAM, ${EPHEMERAL_MB} MB NVMe /tmp)..."
+  CREATE_PAYLOAD=$(jq -n \
+    --arg fn "$FN_NAME" \
+    --arg img "$IMAGE_URI" \
+    --arg role "$EXEC_ROLE_ARN" \
+    --argjson mem "$MEMORY_MB" \
+    --argjson eph "$EPHEMERAL_MB" \
+    --argjson timeout "$TIMEOUT_S" \
+    --argjson accel "$ACCEL_GIB" \
+    --argjson env "$ENV_JSON" \
+    --argjson cpcfg "$CP_FN_CFG" \
+    '{
+      FunctionName: $fn,
+      PackageType: "Image",
+      Code: {ImageUri: $img},
+      Role: $role,
+      Architectures: ["x86_64"],
+      MemorySize: $mem,
+      EphemeralStorage: {Size: $eph},
+      Timeout: $timeout,
+      Environment: $env,
+      CapacityProviderConfig: $cpcfg,
+      AcceleratorConfig: {AcceleratorMemorySize: $accel},
+      PublishTo: "LATEST_PUBLISHED",
+      Tags: {Project: "inky-lambda"}
+    }')
+  if aws lambda create-function help 2>/dev/null | grep -q -- "--accelerator-config"; then
+    aws "${AWS_ARGS[@]}" lambda create-function --cli-input-json "$CREATE_PAYLOAD" >/dev/null
+  else
+    # Fallback for aws-cli builds predating Nov 2026 AcceleratorConfig schema:
+    # sign and POST directly to Lambda CreateFunction REST API (AWS SigV4, stdlib python3).
+    CREDS_JSON=$(aws "${AWS_ARGS[@]}" configure export-credentials --format process)
+    python3 -c '
+import datetime, hashlib, hmac, json, sys, urllib.error, urllib.request
+
+region = sys.argv[1]
+payload = sys.argv[2].encode("utf-8")
+creds = json.loads(sys.stdin.read())
+ak, sk, st = creds["AccessKeyId"], creds["SecretAccessKey"], creds.get("SessionToken", "")
+
+service = "lambda"
+host = f"lambda.{region}.amazonaws.com"
+uri = "/2015-03-31/functions"
+now = datetime.datetime.now(datetime.timezone.utc)
+amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+date_stamp = now.strftime("%Y%m%d")
+
+payload_hash = hashlib.sha256(payload).hexdigest()
+headers = {
+    "content-type": "application/json",
+    "host": host,
+    "x-amz-date": amz_date,
+}
+if st:
+    headers["x-amz-security-token"] = st
+
+signed_keys = sorted(headers.keys())
+canonical_headers = "".join(f"{k}:{headers[k]}\n" for k in signed_keys)
+signed_headers = ";".join(signed_keys)
+canonical_request = "\n".join(["POST", uri, "", canonical_headers, signed_headers, payload_hash])
+scope = f"{date_stamp}/{region}/{service}/aws4_request"
+string_to_sign = "\n".join([
+    "AWS4-HMAC-SHA256",
+    amz_date,
+    scope,
+    hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+])
+
+def sign(key, msg):
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).digest()
+
+k_date = sign(("AWS4" + sk).encode("utf-8"), date_stamp)
+k_region = sign(k_date, region)
+k_service = sign(k_region, service)
+k_signing = sign(k_service, "aws4_request")
+signature = hmac.new(k_signing, string_to_sign.encode("utf-8"), hashlib.sha256).hexdigest()
+auth = f"AWS4-HMAC-SHA256 Credential={ak}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
+
+req = urllib.request.Request(
+    f"https://{host}{uri}",
+    data=payload,
+    method="POST",
+    headers={
+        "Content-Type": "application/json",
+        "X-Amz-Date": amz_date,
+        "Authorization": auth,
+        **({"X-Amz-Security-Token": st} if st else {}),
+    },
+)
+try:
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        body = json.loads(resp.read().decode("utf-8"))
+        fn_arn = body.get("FunctionArn", "?")
+        fn_st = body.get("State", "?")
+        print(f"  Created function ARN: {fn_arn} (State: {fn_st})")
+except urllib.error.HTTPError as e:
+    err_body = e.read().decode("utf-8", errors="replace")
+    sys.stderr.write(f"Lambda CreateFunction HTTP {e.code}: {err_body}\n")
+    sys.exit(1)
+' "$REGION" "$CREATE_PAYLOAD" <<<"$CREDS_JSON"
+  fi
 fi
 
-# Wait for function to become Active
+# Wait for $LATEST creation/update, then ensure $LATEST.PUBLISHED is published and Active
 QUALIFIER="\$LATEST.PUBLISHED"
+for _ in $(seq 1 60); do
+  BASE_STATE=$(aws "${AWS_ARGS[@]}" lambda get-function-configuration \
+    --function-name "$FN_NAME" --query 'State' --output text 2>/dev/null || echo "Pending")
+  echo "  Base function state: $BASE_STATE"
+  [[ "$BASE_STATE" == "Active" || "$BASE_STATE" == "ActiveNonInvocable" ]] && break
+  [[ "$BASE_STATE" == "Failed" ]] && {
+    aws "${AWS_ARGS[@]}" lambda get-function-configuration --function-name "$FN_NAME" >&2
+    exit 1
+  }
+  sleep 5
+done
+
+if ! aws "${AWS_ARGS[@]}" lambda get-function-configuration \
+  --function-name "$FN_NAME" --qualifier "$QUALIFIER" >/dev/null 2>&1; then
+  echo "Publishing invocable LMI version ($QUALIFIER)..."
+  aws "${AWS_ARGS[@]}" lambda publish-version \
+    --function-name "$FN_NAME" --publish-to LATEST_PUBLISHED >/dev/null
+fi
+
 for _ in $(seq 1 120); do
   FN_STATE=$(aws "${AWS_ARGS[@]}" lambda get-function-configuration \
     --function-name "$FN_NAME" --qualifier "$QUALIFIER" \
     --query 'State' --output text 2>/dev/null || echo "Pending")
-  echo "  Function state: $FN_STATE"
+  echo "  Published version state: $FN_STATE"
   [[ "$FN_STATE" == "Active" ]] && break
   [[ "$FN_STATE" == "Failed" ]] && {
     aws "${AWS_ARGS[@]}" lambda get-function-configuration --function-name "$FN_NAME" --qualifier "$QUALIFIER" >&2
