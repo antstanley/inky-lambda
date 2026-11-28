@@ -2729,7 +2729,7 @@ impl Engine {
                 };
                 self.go(C_ATTN, "k_score_pages_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
 
-                let nsplit = 8usize;
+                let nsplit = 16usize;
                 let spa = SparseAttnWht2Args {
                     sum_ptr: st.sum_buf.ptr,
                     aux_ptr: st.aux_buf.ptr,

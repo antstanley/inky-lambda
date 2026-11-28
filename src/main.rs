@@ -258,17 +258,27 @@ fn effort_str(e: &str) -> String {
     }
 }
 
-fn first_turn(o: &Opts, user: &str) -> String {
-    let mut s = String::new();
-    if !o.system.is_empty() {
-        s += &format!("<|message_system|><|content_text|>{}<|end_message|>", o.system);
+fn encode_first_turn(tk: &Tokenizer, o: &Opts, user: &str) -> Vec<u32> {
+    if o.raw {
+        return tk.encode(user, true);
     }
-    s += &format!(
-        "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>",
-        effort_str(&o.effort)
-    );
-    s += &format!("<|message_user|><|content_text|>{user}<|end_message|>");
-    s
+    let mut v = Vec::new();
+    if !o.system.is_empty() {
+        v.extend(tk.encode("<|message_system|><|content_text|>", true));
+        v.extend(tk.encode(&o.system, false));
+        v.extend(tk.encode("<|end_message|>", true));
+    }
+    v.extend(tk.encode(
+        &format!(
+            "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>",
+            effort_str(&o.effort)
+        ),
+        true,
+    ));
+    v.extend(tk.encode("<|message_user|><|content_text|>", true));
+    v.extend(tk.encode(user, false));
+    v.extend(tk.encode("<|end_message|>", true));
+    v
 }
 
 fn softcap(x: f32, c: f32) -> f32 {
@@ -313,37 +323,38 @@ fn pack(o: &Opts) {
         .unwrap_or("inline")
         .to_string();
 
-    let raw_text = if o.wrap_prefix {
-        let mut s = format!(
-            "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>",
-            effort_str(&o.effort)
-        );
-        if !o.system.is_empty() {
-            s += &format!(
-                "<|message_system|><|content_text|>{}<|end_message|>",
-                o.system
-            );
-        }
-        s += &format!(
-            "<|message_system|><|content_text|>{}<|end_message|>",
-            o.prompt
-        );
-        s
-    } else {
-        o.prompt.clone()
-    };
-    let content_hash = fnv1a64(raw_text.as_bytes());
+    let content_hash = fnv1a64(o.prompt.as_bytes());
     let bos_strip = if o.no_bos_strip { 0 } else { DEFAULT_BOS_STRIP };
 
     let t0 = Instant::now();
-    // Auto-size ctx if needed after tokenizing; start with Engine at o.ctx (user can pass -c for >16K)
     let eng = Engine::load(&o.model, o.ctx);
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
     }
     let tk = Tokenizer::load(&eng.g);
 
-    let doc_toks = tk.encode(&raw_text, bos_strip == 0);
+    // Encode protocol wrapper tags with parse_special=true, and document body with parse_special=false
+    // so literal "<|...|>" strings inside source code never hijack chat protocol boundaries!
+    let doc_toks = if o.wrap_prefix {
+        let mut v = tk.encode(
+            &format!(
+                "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>",
+                effort_str(&o.effort)
+            ),
+            true,
+        );
+        if !o.system.is_empty() {
+            v.extend(tk.encode("<|message_system|><|content_text|>", true));
+            v.extend(tk.encode(&o.system, false));
+            v.extend(tk.encode("<|end_message|>", true));
+        }
+        v.extend(tk.encode("<|message_system|><|content_text|>", true));
+        v.extend(tk.encode(&o.prompt, false));
+        v.extend(tk.encode("<|end_message|>", true));
+        v
+    } else {
+        tk.encode(&o.prompt, false)
+    };
     assert!(!doc_toks.is_empty(), "input document encoded to 0 tokens");
     let absorber = bos_absorber_tokens(&tk, bos_strip);
     let mut full_toks = Vec::with_capacity(absorber.len() + doc_toks.len());
@@ -433,14 +444,19 @@ fn mount_ikvs_and_prefill_query(o: &Opts, sess: &mut Session<'_>, tk: &Tokenizer
             .unwrap_or_else(|e| panic!("failed to mount .ikv: {e}"));
     }
 
-    let query_text = if o.raw {
-        o.prompt.clone()
+    let qtoks = if o.raw {
+        tk.encode(&o.prompt, true)
     } else if first_stripped {
-        format!("\n\n{}<|end_message|>", o.prompt)
+        let mut v = tk.encode("\n\n", false);
+        v.extend(tk.encode(&o.prompt, false));
+        v.extend(tk.encode("<|end_message|>", true));
+        v
     } else {
-        format!("<|message_user|><|content_text|>{}<|end_message|>", o.prompt)
+        let mut v = tk.encode("<|message_user|><|content_text|>", true);
+        v.extend(tk.encode(&o.prompt, false));
+        v.extend(tk.encode("<|end_message|>", true));
+        v
     };
-    let qtoks = tk.encode(&query_text, false);
     assert!(!qtoks.is_empty(), "query encoded to 0 tokens");
     sess.prefill(&qtoks)
 }
@@ -457,12 +473,7 @@ fn run(o: &Opts) {
     let first = if !o.ikvs.is_empty() {
         mount_ikvs_and_prefill_query(o, &mut sess, &tk)
     } else {
-        let text = if o.raw {
-            o.prompt.clone()
-        } else {
-            first_turn(o, &o.prompt)
-        };
-        let toks = tk.encode(&text, true);
+        let toks = encode_first_turn(&tk, o, &o.prompt);
         sess.prefill(&toks)
     };
     let mut out = std::io::stdout();
@@ -544,15 +555,17 @@ fn chat(o: &Opts) {
             eprintln!("[context cleared]");
             continue;
         }
-        let text = if o.raw {
-            line.clone()
+        let toks = if o.raw {
+            tk.encode(&line, true)
         } else if turn == 0 {
-            first_turn(o, &line)
+            encode_first_turn(&tk, o, &line)
         } else {
-            format!("<|message_user|><|content_text|>{line}<|end_message|>")
+            let mut v = tk.encode("<|message_user|><|content_text|>", true);
+            v.extend(tk.encode(&line, false));
+            v.extend(tk.encode("<|end_message|>", true));
+            v
         };
         let before = sess.stats;
-        let toks = tk.encode(&text, true);
         if sess.ctx_left() < toks.len() + 64 {
             eprintln!("[context full: /reset]");
             continue;
@@ -604,12 +617,7 @@ fn bench(o: &Opts) {
     let first = if !o.ikvs.is_empty() {
         mount_ikvs_and_prefill_query(o, &mut sess, &tk)
     } else {
-        let text = if o.raw {
-            o.prompt.clone()
-        } else {
-            first_turn(o, &o.prompt)
-        };
-        let toks = tk.encode(&text, true);
+        let toks = encode_first_turn(&tk, o, &o.prompt);
         sess.prefill(&toks)
     };
     sess.generate(first, n, &mut sampler, |_| true);

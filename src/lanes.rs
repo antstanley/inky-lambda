@@ -245,24 +245,29 @@ struct ActiveJob {
     peak_active: usize,
 }
 
-fn format_prompt(req: &InferenceRequest, with_shared_prefix: bool, prefix_bos_stripped: u32) -> String {
+fn encode_prompt(
+    tk: &Tokenizer,
+    req: &InferenceRequest,
+    with_shared_prefix: bool,
+    prefix_bos_stripped: u32,
+) -> Vec<u32> {
     if req.raw {
-        return req.prompt.clone();
+        return tk.encode(&req.prompt, true);
     }
+    let mut toks = Vec::new();
+    let push_tag = |out: &mut Vec<u32>, tag: &str| out.extend(tk.encode(tag, true));
+    let push_txt = |out: &mut Vec<u32>, txt: &str| out.extend(tk.encode(txt, false));
+
     if with_shared_prefix && prefix_bos_stripped == 0 {
-        // SharedPrefix was packed with `--wrap-prefix` (already includes system prompt + effort + reference doc).
-        let mut s = String::new();
         if !req.system.is_empty() {
-            s += &format!(
-                "<|message_system|><|content_text|>{}<|end_message|>",
-                req.system
-            );
+            push_tag(&mut toks, "<|message_system|><|content_text|>");
+            push_txt(&mut toks, &req.system);
+            push_tag(&mut toks, "<|end_message|>");
         }
-        s += &format!(
-            "<|message_user|><|content_text|>{}<|end_message|>",
-            req.prompt
-        );
-        return s;
+        push_tag(&mut toks, "<|message_user|><|content_text|>");
+        push_txt(&mut toks, &req.prompt);
+        push_tag(&mut toks, "<|end_message|>");
+        return toks;
     }
     let effort_v = match req.effort.trim() {
         "none" => "0".to_string(),
@@ -279,21 +284,19 @@ fn format_prompt(req: &InferenceRequest, with_shared_prefix: bool, prefix_bos_st
             _ => "0.2".into(),
         },
     };
-    let mut s = String::new();
     if !req.system.is_empty() {
-        s += &format!(
-            "<|message_system|><|content_text|>{}<|end_message|>",
-            req.system
-        );
+        push_tag(&mut toks, "<|message_system|><|content_text|>");
+        push_txt(&mut toks, &req.system);
+        push_tag(&mut toks, "<|end_message|>");
     }
-    s += &format!(
-        "<|message_system|><|content_text|>Thinking effort level: {effort_v}<|end_message|>"
+    push_tag(
+        &mut toks,
+        &format!("<|message_system|><|content_text|>Thinking effort level: {effort_v}<|end_message|>"),
     );
-    s += &format!(
-        "<|message_user|><|content_text|>{}<|end_message|>",
-        req.prompt
-    );
-    s
+    push_tag(&mut toks, "<|message_user|><|content_text|>");
+    push_txt(&mut toks, &req.prompt);
+    push_tag(&mut toks, "<|end_message|>");
+    toks
 }
 
 /// Peek `.ikv` header to auto-size `max_ctx` before loading the Engine.
@@ -450,8 +453,7 @@ pub fn spawn_scheduler(
                 let (lane_id, mut lane) = free_lanes.pop().unwrap();
                 let pfx_len = eng.shared_prefix_len();
                 let use_prefix = pfx_len > 0 && item.req.use_prefix.unwrap_or(true);
-                let text = format_prompt(&item.req, use_prefix, eng.shared_prefix_bos_stripped());
-                let toks = tk.encode(&text, !use_prefix);
+                let toks = encode_prompt(&tk, &item.req, use_prefix, eng.shared_prefix_bos_stripped());
                 if toks.is_empty() {
                     let _ = item.reply.send(Err("prompt encoded to 0 tokens".into()));
                     free_lanes.push((lane_id, lane));
