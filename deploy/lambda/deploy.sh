@@ -46,6 +46,7 @@ KV4=0
 SPARSE=0
 IKV_S3=""
 CTX_LEN=8192
+CHUNK_SIZE=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -58,6 +59,7 @@ while [[ $# -gt 0 ]]; do
     --model-s3)        MODEL_S3="$2"; shift 2 ;;
     --ikv-s3)          IKV_S3="$2"; shift 2 ;;
     --ctx)             CTX_LEN="$2"; shift 2 ;;
+    --chunk)           CHUNK_SIZE="$2"; shift 2 ;;
     --types)           INSTANCE_TYPES="$2"; shift 2 ;;
     --max-vcpu)        MAX_VCPU="$2"; shift 2 ;;
     --memory-mb)       MEMORY_MB="$2"; shift 2 ;;
@@ -253,16 +255,19 @@ ENV_JSON=$(jq -n \
   --arg kv8 "$KV8" \
   --arg kv4 "$KV4" \
   --arg sparse "$SPARSE" \
-  '{Variables: {
-      INKY_MODEL_S3: $s3,
-      INKY_MODEL_PATH: "/tmp/model.gguf",
-      INKY_IKV_S3: $ikv,
-      INKY_CTX: $ctx,
-      INKY_KV8: $kv8,
-      INKY_KV4: $kv4,
-      INKY_SPARSE: $sparse,
-      INKY_EFFORT: "low"
-   }}')
+  --arg chunk "$CHUNK_SIZE" \
+  '{Variables: (
+      {
+        INKY_MODEL_S3: $s3,
+        INKY_MODEL_PATH: "/tmp/model.gguf",
+        INKY_IKV_S3: $ikv,
+        INKY_CTX: $ctx,
+        INKY_KV8: $kv8,
+        INKY_KV4: $kv4,
+        INKY_SPARSE: $sparse,
+        INKY_EFFORT: "low"
+      } + (if $chunk != "" then {INK_CHUNK: $chunk} else {} end)
+   )}')
 
 wait_last_update_successful() {
   local ok=0

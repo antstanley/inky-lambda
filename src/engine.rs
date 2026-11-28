@@ -296,13 +296,13 @@ struct CtrlArgs {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct AttnArgs {
+    k_base: u64,
+    v_base: u64,
     pos: u32,
     nkeys: u32,
     first_pos: u32,
     ring: u32,
     cap: u32,
-    k_base: u32,
-    v_base: u32,
     cs_off: u32,
     q_off: u32,
     k_off: u32,
@@ -543,12 +543,12 @@ struct KvCopyArgs {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct KvPrepArgs {
+    k_base: u64,
+    v_base: u64,
     t: u32,
     p0: u32,
     ring: u32,
     cap: u32,
-    k_base: u32,
-    v_base: u32,
     cs_off: u32,
     q_off: u32,
     k_off: u32,
@@ -572,12 +572,12 @@ struct KvPrepArgs {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct AttnBArgs {
+    k_base: u64,
+    v_base: u64,
     t: u32,
     p0: u32,
     ring: u32,
     cap: u32,
-    k_base: u32,
-    v_base: u32,
     window: u32,
     qp_off: u32,
     rp_off: u32,
@@ -1259,6 +1259,14 @@ pub struct LaneState {
     decode_graph: Option<(GraphKey, CudaGraph)>,
 }
 
+impl LaneState {
+    pub fn kv_and_sparse_bytes(&self) -> usize {
+        self.kv_swa.len()
+            + self.kv_full.len()
+            + self.sparse_sum.as_ref().map(|s| s.sum_buf.len()).unwrap_or(0)
+    }
+}
+
 pub struct Engine {
     pub g: Gguf,
     w: Buf,
@@ -1517,9 +1525,13 @@ impl Engine {
                 n_full += 1;
             }
         }
+        // `k_base`/`v_base` are 64-bit element offsets; only per-head stride `max_ctx * row_elems`
+        // must fit in u32 (`gstr`, good up to ~252M tokens for WHT-KV4 and ~33M for FP16/KV8).
         assert!(
-            n_full * 2 * NKV * max_ctx * kv_mode.row_elems() < u32::MAX as usize,
-            "KV cache exceeds 32-bit offsets"
+            max_ctx
+                .checked_mul(kv_mode.row_elems())
+                .is_some_and(|gstr| gstr < u32::MAX as usize),
+            "per-head KV stride exceeds 32-bit gstr"
         );
         let cap0 = KV_CAP0.min(max_ctx);
         let kv_swa = gpu.buffer_zeroed(n_swa * 2 * NKV * cap0 * kv_mode.row_bytes());
@@ -1649,13 +1661,14 @@ impl Engine {
         self.ptrs(self.kv_swa.borrow().ptr)
     }
 
-    fn kv_slot(&self, slot: usize) -> (u32, u32, u32) {
+    fn kv_slot(&self, slot: usize) -> (u64, u64, u32) {
         let (swa, i) = self.slot_kind[slot];
         let cap = if swa { self.swa_cap.get() } else { self.full_cap.get() };
-        let re = self.kv_mode.row_elems();
+        let re = self.kv_mode.row_elems() as u64;
+        let head_stride = cap as u64 * re;
         (
-            (i * 2 * NKV * cap * re) as u32,
-            ((i * 2 + 1) * NKV * cap * re) as u32,
+            (i as u64 * 2) * NKV as u64 * head_stride,
+            (i as u64 * 2 + 1) * NKV as u64 * head_stride,
             cap as u32,
         )
     }
@@ -2183,6 +2196,43 @@ impl Engine {
             label: h.label.clone(),
         });
         Ok(prefix_len)
+    }
+
+    /// Reserve KV capacity for a fresh sequence starting at `pos = 0` (no live KV rows to preserve).
+    /// Releases the old KV buffer BEFORE allocating the new one so stepping up to 1M-2.5M+ context
+    /// never suffers a 2x peak VRAM spike during `k_kv_grow`.
+    pub fn reserve_fresh(&self, n: usize, headroom: bool) {
+        assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        let alloc_fresh = |buf: &RefCell<Buf>, capc: &Cell<usize>, need: usize, limit: usize, nslots: usize| {
+            let old = capc.get();
+            if need <= old {
+                return;
+            }
+            if self.decode_graph.borrow().is_some() {
+                self.gpu.sync();
+                self.decode_graph.borrow_mut().take();
+            }
+            let want = if headroom {
+                if need >= 131_072 {
+                    need + 1024
+                } else {
+                    need + (need / 16).max(64)
+                }
+            } else {
+                need
+            };
+            let cap = (want.div_ceil(64) * 64).min(limit);
+            // Free the old allocation FIRST so VRAM is reclaimed before allocating `cap`
+            self.gpu.sync();
+            *buf.borrow_mut() = self.gpu.buffer(64);
+            capc.set(0);
+            let nb = self.gpu.buffer_zeroed(nslots * 2 * NKV * cap * self.kv_mode.row_bytes());
+            *buf.borrow_mut() = nb;
+            capc.set(cap);
+        };
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        alloc_fresh(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
+        alloc_fresh(&self.kv_full, &self.full_cap, n, self.max_ctx, N_SLOT - n_swa);
     }
 
     pub fn reserve(&self, n: usize, headroom: bool) {
@@ -3387,8 +3437,8 @@ impl Engine {
         let pfx_len = if use_prefix { self.shared_prefix_len() } else { 0 };
         let scap = (EXT + b.cap + 2 * KGUARD) as u32;
         let (pk, pv, cap, kpos0) = if l.swa {
-            let f_to_kv = (4 / self.kv_mode.elem_bytes()) as u32;
-            (b.sk * f_to_kv, b.sv * f_to_kv, scap, p0 as i32 - (EXT + KGUARD) as i32)
+            let f_to_kv = (4 / self.kv_mode.elem_bytes()) as u64;
+            (b.sk as u64 * f_to_kv, b.sv as u64 * f_to_kv, scap, p0 as i32 - (EXT + KGUARD) as i32)
         } else {
             (kb, vb, kcap, pfx_len as i32)
         };
@@ -3396,8 +3446,8 @@ impl Engine {
             let a = KvCopyArgs {
                 n: n as u32,
                 pos0: pos0 as u32,
-                ring_k: kb,
-                ring_v: vb,
+                ring_k: kb as u32,
+                ring_v: vb as u32,
                 cap: kcap,
                 sk_off: b.sk,
                 sv_off: b.sv,
@@ -4361,7 +4411,7 @@ mod tests {
         assert_eq!(size_of::<NormArgs>(), 16 + 4 * 16);
         assert_eq!(size_of::<CtrlJob>(), 40);
         assert_eq!(size_of::<CtrlArgs>(), 16 + 4 * 40);
-        assert_eq!(size_of::<AttnArgs>(), 34 * 4);
+        assert_eq!(size_of::<AttnArgs>(), 144);
         assert_eq!(size_of::<CombineArgs>(), 16);
         assert_eq!(size_of::<MoeArgs>(), 28 * 4);
         assert_eq!(size_of::<ArgmaxArgs>(), 32);
@@ -4377,8 +4427,8 @@ mod tests {
         assert_eq!(size_of::<ConvBArgs>(), 32);
         assert_eq!(size_of::<StateArgs>(), 32);
         assert_eq!(size_of::<KvCopyArgs>(), 48);
-        assert_eq!(size_of::<KvPrepArgs>(), 24 * 4);
-        assert_eq!(size_of::<AttnBArgs>(), 16 * 4);
+        assert_eq!(size_of::<KvPrepArgs>(), 104);
+        assert_eq!(size_of::<AttnBArgs>(), 72);
         assert_eq!(size_of::<CtrlBJob>(), 32);
         assert_eq!(size_of::<CtrlBArgs>(), 16 + 4 * 32);
         assert_eq!(size_of::<LaneDesc>(), 48);

@@ -604,7 +604,8 @@ extern "C" __global__ void k_kvcopy(DevPtrs D, KvCopyArgs a) {
 }
 
 struct KvPrepArgs {
-    uint32_t T, p0, ring, cap, k_base, v_base, cs_off, q_off;
+    uint64_t k_base, v_base;
+    uint32_t T, p0, ring, cap, cs_off, q_off;
     uint32_t k_off, v_off, r_off;
     int32_t  kdyn_off, vdyn_off;
     uint32_t qp_off, rp_off, qhalf;
@@ -756,7 +757,8 @@ struct PrefixDesc {
 
 #define AQT 8
 struct AttnBArgs {
-    uint32_t T, p0, ring, cap, k_base, v_base, window, qp_off;
+    uint64_t k_base, v_base;
+    uint32_t T, p0, ring, cap, window, qp_off;
     uint32_t rp_off, sink_off, gate_off, out_off, relbias_w, ghalf;
     int32_t  kpos0;
     uint32_t pad2; // full (window==0): 0=dense, >0=shared-prefix slot (pad2-1); SWA (window>0): kmin floor (R2-04)
@@ -1425,8 +1427,8 @@ static_assert(sizeof(MoeCombArgs) == 16,  "MoeCombArgs ABI");
 static_assert(sizeof(ConvBArgs)   == 32,  "ConvBArgs ABI");
 static_assert(sizeof(StateArgs)   == 32,  "StateArgs ABI");
 static_assert(sizeof(KvCopyArgs)  == 48,  "KvCopyArgs ABI");
-static_assert(sizeof(KvPrepArgs)  == 96,  "KvPrepArgs ABI");
+static_assert(sizeof(KvPrepArgs)  == 104, "KvPrepArgs ABI");
 static_assert(sizeof(PrefixDesc)  == 32,  "PrefixDesc ABI");
-static_assert(sizeof(AttnBArgs)   == 64,  "AttnBArgs ABI");
+static_assert(sizeof(AttnBArgs)   == 72,  "AttnBArgs ABI");
 static_assert(sizeof(CtrlBJob)    == 32,  "CtrlBJob ABI");
 static_assert(sizeof(CtrlBArgs)   == 144, "CtrlBArgs ABI");

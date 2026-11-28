@@ -99,6 +99,8 @@ pub struct InferenceResponse {
     pub finish_reason: String,
     pub effort_applied: String,
     pub loopcd_applied: bool,
+    pub kv_vram_mib: f64,
+    pub free_vram_mib: f64,
 }
 
 struct WorkItem {
@@ -495,7 +497,8 @@ pub fn spawn_scheduler(
                     // Zero-copy SharedPrefix admission: copy only 3.66 MiB CS (~5 us), reserve ONLY suffix KV!
                     eng.copy_shared_prefix_cs();
                     eng.set_tokens(start_pos, &toks);
-                    eng.reserve(toks.len() + 1, true);
+                    let suffix_need = (toks.len() + item.req.max_tokens + 2).min(eng.max_ctx);
+                    eng.reserve_fresh(suffix_need, false);
                     eng.ensure_batch(toks.len().min(eng.chunk));
                     let mut p0 = start_pos;
                     while p0 < end {
@@ -506,7 +509,9 @@ pub fn spawn_scheduler(
                 } else {
                     eng.reset();
                     eng.set_tokens(0, &toks);
-                    eng.reserve(end + 1, true);
+                    // Pre-reserve full prompt + max_tokens fresh (drops prior buffer FIRST -> zero 2x VRAM peak!)
+                    let full_need = (end + item.req.max_tokens + 2).min(eng.max_ctx);
+                    eng.reserve_fresh(full_need, false);
                     eng.ensure_batch(end.min(eng.chunk));
                     let mut p0 = 0usize;
                     while p0 < end {
@@ -545,6 +550,8 @@ pub fn spawn_scheduler(
                 let mut splitter = StreamSplitter::new(item.req.raw);
 
                 if item.req.max_tokens == 0 {
+                    let kv_vram_mib = (lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
+                    let free_vram_mib = eng.gpu.free_vram().0 as f64 / 1_048_576.0;
                     let resp = InferenceResponse {
                         text: String::new(),
                         thinking: String::new(),
@@ -560,6 +567,8 @@ pub fn spawn_scheduler(
                         finish_reason: "length".into(),
                         effort_applied: effort_applied.clone(),
                         loopcd_applied: false,
+                        kv_vram_mib,
+                        free_vram_mib,
                     };
                     let _ = item.reply.send(Ok(resp));
                     free_lanes.push((lane_id, lane));
@@ -578,6 +587,8 @@ pub fn spawn_scheduler(
 
                 if let Some(reason) = finish_reason {
                     splitter.finish();
+                    let kv_vram_mib = (lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
+                    let free_vram_mib = eng.gpu.free_vram().0 as f64 / 1_048_576.0;
                     let resp = InferenceResponse {
                         text: splitter.text,
                         thinking: if item.req.include_thinking {
@@ -597,6 +608,8 @@ pub fn spawn_scheduler(
                         finish_reason: reason.into(),
                         effort_applied,
                         loopcd_applied: false,
+                        kv_vram_mib,
+                        free_vram_mib,
                     };
                     let _ = item.reply.send(Ok(resp));
                     free_lanes.push((lane_id, lane));
@@ -789,6 +802,9 @@ pub fn spawn_scheduler(
                     .elapsed()
                     .max(Duration::from_nanos(1))
                     .as_secs_f64();
+                let kv_vram_mib =
+                    (finished.lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
+                let free_vram_mib = eng.gpu.free_vram().0 as f64 / 1_048_576.0;
                 let resp = InferenceResponse {
                     text: finished.splitter.text,
                     thinking: if finished.include_thinking {
@@ -808,6 +824,8 @@ pub fn spawn_scheduler(
                     finish_reason: reason.into(),
                     effort_applied: finished.effort_applied,
                     loopcd_applied: finished.loopcd.enabled() && !finished.use_prefix && finished.gen_tokens > 1,
+                    kv_vram_mib,
+                    free_vram_mib,
                 };
                 let _ = finished.reply.send(Ok(resp));
                 free_lanes.push((finished.lane_id, finished.lane));

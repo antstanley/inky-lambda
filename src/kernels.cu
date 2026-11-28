@@ -764,7 +764,8 @@ extern "C" __global__ void k_ctrl_apply(DevPtrs D, CtrlArgs a) {
 // Flags in `a.pad`: bit 0 = always write partials for k_attn_combine; bit 1 = read-only CS/KV (LoopCD early exit)
 
 struct AttnArgs {
-    uint32_t pos, nkeys, first_pos, ring, cap, k_base, v_base, cs_off;
+    uint64_t k_base, v_base;
+    uint32_t pos, nkeys, first_pos, ring, cap, cs_off;
     uint32_t q_off, k_off, v_off, r_off, sink_off;
     int32_t  kdyn_off, vdyn_off;
     uint32_t part_off;
@@ -1483,7 +1484,7 @@ static_assert(sizeof(MvArgs)      == 992, "MvArgs ABI");
 static_assert(sizeof(NormArgs)    == 80,  "NormArgs ABI");
 static_assert(sizeof(CtrlJob)     == 40,  "CtrlJob ABI");
 static_assert(sizeof(CtrlArgs)    == 176, "CtrlArgs ABI");
-static_assert(sizeof(AttnArgs)    == 136, "AttnArgs ABI");
+static_assert(sizeof(AttnArgs)    == 144, "AttnArgs ABI");
 static_assert(sizeof(CombineArgs) == 16,  "CombineArgs ABI");
 static_assert(sizeof(MoeArgs)     == 112, "MoeArgs ABI");
 static_assert(sizeof(ArgmaxArgs)  == 32,  "ArgmaxArgs ABI");

@@ -160,6 +160,38 @@ fn build_chat_prompt(messages: &[JsonValue]) -> (String, String) {
     (system_parts.join("\n"), user_parts.join("\n"))
 }
 
+/// Fetch an oversized prompt (> 6 MB Lambda Invoke limit) directly from S3 into a temporary
+/// file in `/tmp`, read it into memory, and unlink it immediately.
+fn fetch_prompt_s3(uri: &str) -> Result<String, String> {
+    if !uri.starts_with("s3://") {
+        return Err(format!("prompt_s3 must be an s3:// URI (got '{uri}')"));
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = format!("/tmp/prompt_{}_{}.txt", std::process::id(), nanos);
+    let status = if Command::new("s5cmd").arg("version").output().is_ok() {
+        Command::new("s5cmd")
+            .args(["cp", uri, &tmp])
+            .status()
+            .map_err(|e| format!("failed to spawn s5cmd for prompt_s3: {e}"))?
+    } else {
+        Command::new("aws")
+            .args(["s3", "cp", "--only-show-errors", uri, &tmp])
+            .status()
+            .map_err(|e| format!("failed to spawn aws s3 cp for prompt_s3: {e}"))?
+    };
+    if !status.success() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("prompt_s3 download failed ({uri}): exit {status}"));
+    }
+    let res = std::fs::read_to_string(&tmp)
+        .map_err(|e| format!("failed reading downloaded prompt_s3 ({uri}): {e}"));
+    let _ = std::fs::remove_file(&tmp);
+    res
+}
+
 pub fn parse_inference_event(body: &str, default_effort: &str) -> Result<EventKind, String> {
     let trimmed = body.trim();
     if trimmed.is_empty() || trimmed == "{}" {
@@ -181,13 +213,20 @@ pub fn parse_inference_event(body: &str, default_effort: &str) -> Result<EventKi
         .map(build_chat_prompt)
         .unwrap_or_default();
 
-    let prompt = payload
+    let mut prompt = payload
         .get("prompt")
         .and_then(JsonValue::as_str)
         .map(String::from)
         .unwrap_or(prompt_from_msgs);
     if prompt.is_empty() {
-        return Err("missing 'prompt' or 'messages' in request JSON".into());
+        if let Some(p_s3) = payload.get("prompt_s3").and_then(JsonValue::as_str) {
+            if !p_s3.is_empty() {
+                prompt = fetch_prompt_s3(p_s3)?;
+            }
+        }
+    }
+    if prompt.is_empty() {
+        return Err("missing 'prompt', 'prompt_s3', or 'messages' in request JSON".into());
     }
     let system = payload
         .get("system")
@@ -351,6 +390,14 @@ fn response_json(resp: &InferenceResponse, info: &ModelInfo, openai_chat: bool) 
             JsonValue::Str(resp.effort_applied.clone()),
         ),
         ("loopcd_applied".into(), JsonValue::Bool(resp.loopcd_applied)),
+        (
+            "kv_vram_mib".into(),
+            JsonValue::Num((resp.kv_vram_mib * 10.0).round() / 10.0),
+        ),
+        (
+            "free_vram_mib".into(),
+            JsonValue::Num((resp.free_vram_mib * 10.0).round() / 10.0),
+        ),
     ]);
     let usage = JsonValue::Obj(vec![
         (

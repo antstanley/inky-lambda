@@ -92,7 +92,11 @@ impl<'a> Session<'a> {
         let t0 = Instant::now();
         self.eng.set_tokens(self.n_past, &all);
         let end = self.n_past + all.len();
-        self.eng.reserve(end + 1, true);
+        if self.n_past == 0 {
+            self.eng.reserve_fresh(end + 1, true);
+        } else {
+            self.eng.reserve(end + 1, true);
+        }
         self.eng.ensure_batch(all.len().min(self.eng.chunk));
         self.stats.peak_scratch = self.stats.peak_scratch.max(self.eng.mem().1);
 
