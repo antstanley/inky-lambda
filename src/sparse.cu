@@ -241,6 +241,10 @@ extern "C" __global__ void k_kvprep_wht4_dec(DevPtrs D, KvPrepDecWht4Args a) {
     float* A          = (float*)D.act;
     uint32_t* KV      = (uint32_t*)D.kv;
     float* CS         = (float*)D.cs;
+    const uint32_t* ctr = (const uint32_t*)D.ctr;
+
+    const uint32_t pos = (a.flags & 2u) ? ctr[0] : a.pos;
+    const float    tau = (a.flags & 2u) ? __uint_as_float(ctr[6]) : a.tau;
 
     const uint32_t g = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -308,21 +312,21 @@ extern "C" __global__ void k_kvprep_wht4_dec(DevPtrs D, KvPrepDecWht4Args a) {
     const float rsign = rademacher_sign(g, (uint32_t)tid);
     #pragma unroll
     for (int h = 0; h < 3; ++h) {
-        const float f = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[h]) + 1e-6f))) * a.tau * 0.08838834764831845f;
+        const float f = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[h]) + 1e-6f))) * tau * 0.08838834764831845f;
         const float qrot = wht128_tg(q[h] * f * rsign, tid, sg, lane, wsh);
         A[a.q_off + (g * 3u + h) * HD + tid] = qrot;
     }
     if (tid < 48) {
         const uint32_t h = tid / 16, i = tid % 16, H = g * 3u + h;
-        A[a.r_off + H * NREL + i] = r * fminf(1.0f, fmaxf(0.0f, REL_CLIP / (sqrtf(rn) + 1e-6f))) * a.tau;
+        A[a.r_off + H * NREL + i] = r * fminf(1.0f, fmaxf(0.0f, REL_CLIP / (sqrtf(rn) + 1e-6f))) * tau;
     }
 
     const float kf = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[3]) + 1e-6f)));
     const float vf = rsqrtf(tot[4] / (float)HD + 1e-6f);
     const float krot = wht128_tg(kx * kf * rsign, tid, sg, lane, wsh);
     const float vrot = wht128_tg(vx * vf * rsign, tid, sg, lane, wsh);
-    kv4_pack_store(krot, KV + kv4_full_off(a.slot_idx, 0u, g, a.cap, a.pos), !ro_state, tid, sg, lane, wred);
-    kv4_pack_store(vrot, KV + kv4_full_off(a.slot_idx, 1u, g, a.cap, a.pos), !ro_state, tid, sg, lane, wred);
+    kv4_pack_store(krot, KV + kv4_full_off(a.slot_idx, 0u, g, a.cap, pos), !ro_state, tid, sg, lane, wred);
+    kv4_pack_store(vrot, KV + kv4_full_off(a.slot_idx, 1u, g, a.cap, pos), !ro_state, tid, sg, lane, wred);
 }
 
 // -----------------------------------------------------------------------------
@@ -574,8 +578,9 @@ extern "C" __global__ void k_attn_sparse_wht2(DevPtrs D, SparseAttnWht2Args a) {
     __syncthreads();
 
     const float* relb = (const float*)(PB + a.relbias_w);
+    const uint32_t pos      = (a.pad0 & 1u) ? ((const uint32_t*)D.ctr)[0] : a.pos;
     const uint32_t local_p0 = a.nfar * a.page_toks;
-    const uint32_t n_local  = (a.pos >= local_p0) ? (a.pos + 1u - local_p0) : 0u;
+    const uint32_t n_local  = (pos >= local_p0) ? (pos + 1u - local_p0) : 0u;
     const uint32_t topk_cnt = AUX[a.topk_cnt_off + g];
     const uint32_t* topk_idx = AUX + a.topk_off + (uint64_t)g * 128u;
     const uint32_t* ret_mask = AUX + a.ret_mask_off + (uint64_t)g * a.mask_words;
@@ -600,7 +605,7 @@ extern "C" __global__ void k_attn_sparse_wht2(DevPtrs D, SparseAttnWht2Args a) {
             float acc[3] = {0.0f, 0.0f, 0.0f};
             if (valid) {
                 kv4_dot_k32(KV + k_base + (uint64_t)p * KV_ROW_ELEMS, pp, qs4, acc);
-                const uint32_t d = a.pos - p;
+                const uint32_t d = pos - p;
                 if (d < EXT) {
                     const float4 bb = *(const float4*)(relb + d * NREL + pp * 4);
                     #pragma unroll

@@ -1214,6 +1214,7 @@ struct GraphKey {
     full_cap: usize,
     swa_nsplit: usize,
     full_nsplit: usize,
+    sparse_nfar: usize,
     logits: bool,
     argmax: bool,
     loopcd_bits: u32,
@@ -2418,11 +2419,11 @@ impl Engine {
         let graph_ok = cfg!(cuda_enabled)
             && self.use_graph
             && self.skip.get() == 0
-            && self.stop.get() == usize::MAX
-            && self.sparse_nfar(pos).is_none();
+            && self.stop.get() == usize::MAX;
         if graph_ok {
             let swa_nsplit = Self::graph_nsplit(self.swa_cap.get());
             let full_nsplit = Self::graph_nsplit(self.full_cap.get());
+            let sp_nfar = self.sparse_nfar(pos).unwrap_or(0);
             let swa_nkeys = (pos + 1).min(EXT);
             let swa_first_pos = pos + 1 - swa_nkeys;
             let swa_kps = KPS_CHUNK * swa_nkeys.div_ceil(KPS_CHUNK * swa_nsplit).max(1);
@@ -2453,6 +2454,7 @@ impl Engine {
                 full_cap: self.full_cap.get(),
                 swa_nsplit,
                 full_nsplit,
+                sparse_nfar: sp_nfar,
                 logits,
                 argmax,
                 loopcd_bits: lcd.omega.to_bits(),
@@ -2705,7 +2707,7 @@ impl Engine {
                     qclip_w: l.q_clip,
                     relclip_w: l.rel_clip,
                     tau,
-                    flags: 0,
+                    flags: if graph_splits.is_some() { 2 } else { 0 },
                 };
                 self.go(C_KVPREP, "k_kvprep_wht4_dec", kv_ptr, &kpa, (NKV, 1, 1), 128);
 
@@ -2748,7 +2750,7 @@ impl Engine {
                     topk_cnt_off: st.topk_cnt_off,
                     ret_mask_off: st.ret_mask_off,
                     use_centroids: cfg.use_centroids as u32,
-                    pad0: 0,
+                    pad0: if graph_splits.is_some() { 1 } else { 0 },
                 };
                 self.go(C_ATTN, "k_attn_sparse_wht2", kv_ptr, &spa, (nsplit, NKV, 1), 128);
 
