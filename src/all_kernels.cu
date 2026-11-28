@@ -8,3 +8,4 @@
 
 #include "kernels.cu"
 #include "prefill.cu"
+#include "batch.cu"

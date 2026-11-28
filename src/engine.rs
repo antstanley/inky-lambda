@@ -25,6 +25,8 @@ pub const N_SLOT: usize = N_PHYS + (N_PASS - 1) * (LOOP_END - LOOP_START);
 pub const BLOCK: usize = 6;
 pub const KPS_CHUNK: usize = 32;
 pub const MAX_SPLIT: usize = 256;
+pub const MAX_BATCH_LANES: usize = 16;
+const CAND_CAP: usize = 4096;
 const KGUARD: usize = 64;
 const KV_CAP0: usize = 64;
 
@@ -134,6 +136,18 @@ pub const KERNELS: &[&str] = &[
     "k_attn_wmma",
     "k_mix_b",
     "k_ctrl_apply_b",
+    "k_embed_lanes",
+    "k_mv_b4",
+    "k_mv_b8",
+    "k_mv_b16",
+    "k_attn_lanes",
+    "k_attn_combine_lanes",
+    "k_postconv_lanes",
+    "k_moe_dir_gu_b",
+    "k_moe_dir_dn_b",
+    "k_argmax1_b",
+    "k_argmax2_b",
+    "k_sample_filter",
 ];
 
 static FATBIN_FP16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels_fp16.fatbin"));
@@ -583,6 +597,69 @@ struct CtrlBArgs {
     job: [CtrlBJob; 4],
 }
 
+// Phase 5.4: Batched multi-lane decode arg structs (mirror src/batch.cu bit-for-bit)
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LaneDesc {
+    kv_swa: u64,
+    kv_full: u64,
+    cs: u64,
+    pos: u32,
+    swa_cap: u32,
+    full_cap: u32,
+    tok: u32,
+    swa_kps: u32,
+    full_kps: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct AttnLanesArgs {
+    b: u32,
+    slot_idx: u32,
+    ring: u32,
+    cs_off: u32,
+    q_off: u32,
+    k_off: u32,
+    v_off: u32,
+    r_off: u32,
+    sink_off: u32,
+    kdyn_off: i32,
+    vdyn_off: i32,
+    part_off: u32,
+    kconv_w: u32,
+    vconv_w: u32,
+    qclip_w: u32,
+    relclip_w: u32,
+    relbias_w: u32,
+    log_alpha: f32,
+    log_floor: f32,
+    nsplit: u32,
+    gate_off: u32,
+    out_off: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SampleFilterArgs {
+    logits_off: u32,
+    stride: u32,
+    n: u32,
+    cand_off: u32,
+    softcap: f32,
+    pad: [u32; 3],
+}
+
+/// Active lane handle passed into `Engine::step_lanes_batch()`.
+pub struct BatchLane<'a> {
+    pub lane: &'a mut LaneState,
+    pub pos: usize,
+    pub cur_tok: u32,
+    pub sampler: &'a mut crate::sampler::Sampler,
+}
+
 // -----------------------------------------------------------------------------
 // Arenas & Weights
 
@@ -745,7 +822,7 @@ impl BArena {
         b.sv = take((NKV * (EXT + t + 2 * KGUARD) * kv_row_bytes).div_ceil(4));
         b.perm = take(t * TOPK);
         b.inv = take(t * TOPK);
-        b.tiles = take((t * TOPK / 32 + NEXP + 1) * 4);
+        b.tiles = take((t * TOPK / 32 + NEXP + 1).max(MAX_BATCH_LANES * TOPK) * 4);
         b.ntiles = take(64);
         b.act = take(t * TOPK * FF);
         b.yd = take(t * TOPK * E);
@@ -951,6 +1028,8 @@ pub struct Engine {
     full_cap: Cell<usize>,
     slot_kind: Vec<(bool, usize)>,
     tok_readback: RefCell<PinnedBuf>,
+    batch_readback: RefCell<PinnedBuf>,
+    batch_logits: RefCell<Option<Buf>>,
     logits_host: RefCell<Vec<f32>>,
     logits_early_host: RefCell<Vec<f32>>,
     pub layers: Vec<Layer>,
@@ -971,6 +1050,7 @@ pub struct Engine {
     pub last_mid: Cell<usize>,
     pub max_ctx: usize,
     pub n_vocab: usize,
+    n_vocab_pad: usize,
     pub loopcd: Cell<LoopCdConfig>,
     eps: f32,
     log_alpha: f32,
@@ -1141,8 +1221,14 @@ impl Engine {
         }
 
         let t_up = std::time::Instant::now();
-        let drop_cache = std::env::var("AWS_LAMBDA_RUNTIME_API").is_ok()
-            || std::env::var("INKY_DROP_PAGE_CACHE").is_ok();
+        // Auto-enable streaming page-cache eviction inside tight cgroups (e.g. 8-16 GiB Lambda)
+        // so streaming a 16.28 GiB model never triggers cgroup OOM, while allowing full 11.6 GiB/s
+        // page-cache speed on 24+ GiB hosts (where release_backing + unlink immediately frees it).
+        let tight_cgroup = std::fs::read_to_string("/sys/fs/cgroup/memory.max")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some_and(|lim| lim < g.file_len.saturating_add(4usize << 30));
+        let drop_cache = std::env::var("INKY_DROP_PAGE_CACHE").is_ok() || tight_cgroup;
         let w = gpu.buffer_streamed_fd(g.raw_fd(), g.file_len, drop_cache);
         if drop_cache {
             g.advise_dontneed();
@@ -1185,6 +1271,7 @@ impl Engine {
         let toks = gpu.buffer_zeroed((max_ctx + 8) * 4);
         let ctr = gpu.buffer_zeroed(4096 * 4);
         let tok_readback = gpu.pinned(16);
+        let batch_readback = gpu.pinned(64 * 4);
 
         eprintln!(
             "[inky-lambda] loaded {} ({:.2} GiB -> VRAM @ {:.1} GiB/s, {:.1} MiB params, kv={}) in {:.2?}",
@@ -1220,6 +1307,8 @@ impl Engine {
             full_cap: Cell::new(cap0),
             slot_kind,
             tok_readback: RefCell::new(tok_readback),
+            batch_readback: RefCell::new(batch_readback),
+            batch_logits: RefCell::new(None),
             logits_host: RefCell::new(vec![0.0; n_vocab]),
             logits_early_host: RefCell::new(vec![0.0; n_vocab]),
             layers,
@@ -1240,6 +1329,7 @@ impl Engine {
             last_mid: Default::default(),
             max_ctx,
             n_vocab,
+            n_vocab_pad,
             loopcd: Cell::new(LoopCdConfig::default()),
         }
     }
@@ -1350,6 +1440,41 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
         grow(&self.kv_full, &self.full_cap, n, self.max_ctx, N_SLOT - n_swa);
+    }
+
+    pub fn reserve_lane(&self, lane: &mut LaneState, n: usize, headroom: bool) {
+        assert!(n <= self.max_ctx, "context full ({} tokens)", self.max_ctx);
+        let grow = |buf: &mut Buf, capc: &mut usize, decode_graph: &mut Option<(GraphKey, CudaGraph)>, need: usize, limit: usize, nslots: usize| {
+            let old = *capc;
+            if need <= old {
+                return;
+            }
+            *decode_graph = None;
+            let want = if headroom { need + (need / 16).max(64) } else { need };
+            let cap = (want.div_ceil(64) * 64).min(limit);
+            let nb = self.gpu.buffer(nslots * 2 * NKV * cap * self.kv_mode.row_bytes());
+            self.gpu.zero_async(&nb);
+            let ka = KvGrowArgs {
+                src_ptr: buf.ptr,
+                dst_ptr: nb.ptr,
+                old_cap: old as u32,
+                new_cap: cap as u32,
+                row_bytes: self.kv_mode.row_bytes() as u32,
+                pad: 0,
+            };
+            let p = self.ptrs_default();
+            self.gpu.launch("k_kv_grow", &p, &ka, (nslots * 2 * NKV, 1, 1), 256);
+            self.gpu.sync();
+            *buf = nb;
+            *capc = cap;
+        };
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        grow(&mut lane.kv_swa, &mut lane.swa_cap, &mut lane.decode_graph, n.min(EXT), EXT, n_swa);
+        grow(&mut lane.kv_full, &mut lane.full_cap, &mut lane.decode_graph, n, self.max_ctx, N_SLOT - n_swa);
+    }
+
+    pub fn batch_cap(&self) -> usize {
+        self.ba.get().cap
     }
 
     pub fn ensure_batch(&self, t: usize) {
@@ -2500,6 +2625,524 @@ impl Engine {
         self.go(C_FFNPOST, "k_state_upd", kv_ptr, &su_f, (E / 256, 1, 1), 256);
         out
     }
+
+    // -------------------------------------------------------------------------
+    // Phase 5.4: Continuous-batched multi-lane decode (B = 2..16)
+    // Shares every quantized weight read across all B lanes simultaneously
+    // while keeping each lane's KV cache & conv state completely independent.
+
+    fn mv_b(&self, cls: u32, segs: &[GSeg], b: usize, out_to_kv: Option<u64>) {
+        let mut a = GemmArgs {
+            nseg: segs.len() as u32,
+            t: b as u32,
+            pad: [out_to_kv.is_some() as u32, 0],
+            ..Default::default()
+        };
+        let mut tiles = 0u32;
+        for (i, &sg) in segs.iter().enumerate() {
+            a.seg[i] = sg;
+            a.seg[i].tile_start = tiles;
+            tiles += sg.nrows.div_ceil(4);
+        }
+        let kname = if b <= 4 {
+            "k_mv_b4"
+        } else if b <= 8 {
+            "k_mv_b8"
+        } else {
+            "k_mv_b16"
+        };
+        let kv_ptr = out_to_kv.unwrap_or_else(|| self.kv_swa.borrow().ptr);
+        self.go(cls, kname, kv_ptr, &a, (tiles as usize, 1, 1), 128);
+    }
+
+    fn ctrl_lanes(&self, lw: &LoopW, jobs: &[(usize, u32, u32, u32, i32)], b: usize) {
+        let ba = self.ba.get();
+        let pb = |off: u32, rows: u32, k: u32, in_off: u32, in2: u32, out: u32| GSeg {
+            w_lo: off,
+            w_hi: 0,
+            row_bytes: k * 2,
+            wtype: T_BF16,
+            nrows: rows,
+            k,
+            in_off,
+            out_off: out,
+            ldo: rows,
+            wsrc: 1,
+            in2,
+            ..Default::default()
+        };
+        let down: Vec<GSeg> = jobs
+            .iter()
+            .map(|&(c, _, _, _, _)| pb(lw.down[c], 64, (2 * E) as u32, ba.cat_u[c], ba.cat_m[c], ba.ctrlg[c]))
+            .collect();
+        self.mv_b(C_CTRLD, &down, b, None);
+
+        let mut gf = Vec::with_capacity(jobs.len() * 2);
+        for &(c, _, _, _, _) in jobs {
+            gf.push(pb(lw.gain[c], E as u32, 64, ba.ctrlg[c], 0, ba.gain_o[c]));
+            gf.push(pb(lw.forget[c], E as u32, 64, ba.ctrlg[c], 0, ba.forget_o[c]));
+        }
+        self.mv_b(C_CTRLA, &gf, b, None);
+
+        let mut a = CtrlBArgs {
+            n: jobs.len() as u32,
+            ..Default::default()
+        };
+        for (i, &(c, u, m, out, nw)) in jobs.iter().enumerate() {
+            a.job[i] = CtrlBJob {
+                u_off: u,
+                m_off: m,
+                g_off: ba.gain_o[c],
+                f_off: ba.forget_o[c],
+                out_off: out,
+                norm_w: nw,
+                h_off: -1,
+                nof32: 0,
+            };
+        }
+        self.go(C_CTRLN, "k_ctrl_apply_b", self.kv_swa.borrow().ptr, &a, (b, jobs.len(), 1), 256);
+    }
+
+    /// Execute one decode step simultaneously across `1..=16` independent active lanes.
+    /// Reads all dense weights, LM head, and unique active MoE experts ONCE for the batch.
+    pub fn step_lanes_batch(&self, batch: &mut [BatchLane<'_>]) -> Vec<u32> {
+        let b = batch.len();
+        assert!((1..=MAX_BATCH_LANES).contains(&b), "batch size {b} out of range 1..={MAX_BATCH_LANES}");
+
+        // 1. Ensure each lane has KV capacity for this token and shared batch scratch is ready
+        for item in batch.iter_mut() {
+            self.reserve_lane(item.lane, item.pos + 2, true);
+        }
+        self.ensure_batch(b);
+        let blogits_ptr = {
+            let mut slot = self.batch_logits.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(self.gpu.buffer(MAX_BATCH_LANES * self.n_vocab_pad * 4));
+            }
+            slot.as_ref().unwrap().ptr
+        };
+
+        // 2. Upload per-lane descriptors (48 B/lane) and per-lane sampling temperatures into D.ctr
+        let max_nkeys = batch.iter().map(|x| x.pos + 1).max().unwrap_or(1);
+        let nsplit = if max_nkeys > 2048 {
+            16usize.min(MAX_SPLIT / b)
+        } else {
+            8usize.min(MAX_SPLIT / b)
+        }
+        .max(1);
+
+        let mut descs = Vec::with_capacity(b);
+        let mut temps = [0.0f32; MAX_BATCH_LANES];
+        let mut any_sampled = false;
+        for (i, item) in batch.iter().enumerate() {
+            let swa_nk = (item.pos + 1).min(EXT);
+            let swa_kps = KPS_CHUNK * swa_nk.div_ceil(KPS_CHUNK * nsplit).max(1);
+            let full_nk = item.pos + 1;
+            let full_kps = KPS_CHUNK * full_nk.div_ceil(KPS_CHUNK * nsplit).max(1);
+            descs.push(LaneDesc {
+                kv_swa: item.lane.kv_swa.ptr,
+                kv_full: item.lane.kv_full.ptr,
+                cs: item.lane.cs.ptr,
+                pos: item.pos as u32,
+                swa_cap: item.lane.swa_cap as u32,
+                full_cap: item.lane.full_cap as u32,
+                tok: item.cur_tok,
+                swa_kps: swa_kps as u32,
+                full_kps: full_kps as u32,
+            });
+            if !item.sampler.greedy() {
+                temps[i] = item.sampler.temp;
+                any_sampled = true;
+            }
+        }
+        let desc_bytes = unsafe {
+            std::slice::from_raw_parts(
+                descs.as_ptr() as *const u8,
+                b * std::mem::size_of::<LaneDesc>(),
+            )
+        };
+        self.gpu.upload_at(&self.ctr, 0, desc_bytes);
+        if any_sampled {
+            let temp_bytes = unsafe {
+                std::slice::from_raw_parts(temps.as_ptr() as *const u8, b * 4)
+            };
+            self.gpu.upload_at(&self.ctr, 304 * 4, temp_bytes);
+        }
+
+        // 3. Embed all B tokens simultaneously
+        let ba = self.ba.get();
+        let ea = EmbedArgs {
+            emb_lo: self.tok_embd.off as u32,
+            emb_hi: (self.tok_embd.off >> 32) as u32,
+            row_bytes: self.tok_embd.row_bytes,
+            norm_off: self.tok_norm,
+            out0: ba.vec(0),
+            out1: ba.vec(0),
+            tok_index: 0,
+            eps: self.eps,
+        };
+        self.go(C_EMBED, "k_embed_lanes", self.kv_swa.borrow().ptr, &ea, (b, 1, 1), 256);
+
+        // 4. 48 virtual looped transformer layers
+        let mut va = VecAlloc { next: 1, n: B_NVEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+
+        for ip in 0..LOOP_START {
+            cur = self.layer_lanes(b, nsplit, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..N_PASS {
+            if pass > 0 {
+                cur = prelude;
+                blocks = prelude_blocks.clone();
+            }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = {
+                let mut p = vec![prelude];
+                if pass > 0 {
+                    p.push(bank.0);
+                    p.push(bank.1);
+                }
+                p
+            };
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer_lanes(b, nsplit, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+            }
+            bank = (blocks[prelude_blocks.len() + 1], cur);
+        }
+        for ip in LOOP_END..N_PHYS {
+            cur = self.layer_lanes(b, nsplit, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+        }
+
+        // 5. Output mix + single-pass batched LM Head + GPU argmax & optional candidate prefilter
+        let mut st: Vec<u32> = blocks.iter().map(|&v| ba.vec(v)).collect();
+        st.push(ba.vec(cur));
+        let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ba.fin], &[self.output_norm as i32], E as u32);
+        self.mix_t(C_OMIX, &[j], b);
+        self.mv_b(C_LMHEAD, &[Self::gseg(&self.output, ba.fin, 0)], b, Some(blogits_ptr));
+
+        let nparts = 128u32;
+        let am = ArgmaxArgs {
+            logits_off: 0,
+            n: self.n_vocab as u32,
+            part_off: self.ar.part,
+            nparts,
+            out_index: 0,
+            pad: [self.n_vocab_pad as u32, 0, 0],
+        };
+        self.go(C_ARGMAX, "k_argmax1_b", blogits_ptr, &am, (nparts as usize, b, 1), 1024);
+        self.go(C_ARGMAX, "k_argmax2_b", blogits_ptr, &am, (1, b, 1), 32);
+
+        let cand_off = self.ar.part + 4096;
+        if any_sampled {
+            let sf = SampleFilterArgs {
+                logits_off: 0,
+                stride: self.n_vocab_pad as u32,
+                n: self.n_vocab as u32,
+                cand_off,
+                softcap: self.softcap,
+                pad: [0; 3],
+            };
+            self.go(C_ARGMAX, "k_sample_filter", blogits_ptr, &sf, (128, b, 1), 256);
+        }
+
+        // 6. Single tiny D2H readback of ctr[256..304] (192 bytes total for all B lanes!)
+        let mut rb = self.batch_readback.borrow_mut();
+        self.gpu.download_at_async(&self.ctr, 256 * 4, &mut rb, 48 * 4);
+        self.gpu.sync();
+        let raw = rb.as_slice();
+        let mut out_toks = [0u32; MAX_BATCH_LANES];
+        let mut cand_cnts = [0u32; MAX_BATCH_LANES];
+        for i in 0..b {
+            let o = i * 4;
+            out_toks[i] = i32::from_le_bytes([raw[o], raw[o + 1], raw[o + 2], raw[o + 3]]) as u32;
+            let c = (32 + i) * 4;
+            cand_cnts[i] = u32::from_le_bytes([raw[c], raw[c + 1], raw[c + 2], raw[c + 3]]);
+        }
+        drop(rb);
+
+        let mut result = Vec::with_capacity(b);
+        let mut cand_raw: Vec<u8> = Vec::new();
+        let mut cands: Vec<(f32, u32)> = Vec::new();
+        for (i, item) in batch.iter_mut().enumerate() {
+            if item.sampler.greedy() {
+                result.push(out_toks[i]);
+            } else {
+                let cnt = cand_cnts[i] as usize;
+                if cnt > 0 && cnt <= CAND_CAP {
+                    cand_raw.resize(cnt * 8, 0);
+                    let byte_off = (cand_off as usize + i * 2 * CAND_CAP) * 4;
+                    self.gpu.download_at(&self.act.borrow(), byte_off, &mut cand_raw);
+                    cands.clear();
+                    for ch in cand_raw.chunks_exact(8) {
+                        let v = f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]);
+                        let id = u32::from_le_bytes([ch[4], ch[5], ch[6], ch[7]]);
+                        cands.push((v, id));
+                    }
+                    result.push(item.sampler.sample_candidates(&cands));
+                } else {
+                    // Fallback for extreme high temperature (> CAND_CAP surviving tokens)
+                    let mut lbuf = self.logits_host.borrow_mut();
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts_mut(lbuf.as_mut_ptr() as *mut u8, self.n_vocab * 4)
+                    };
+                    let bl = self.batch_logits.borrow();
+                    self.gpu
+                        .download_at(bl.as_ref().unwrap(), i * self.n_vocab_pad * 4, bytes);
+                    result.push(item.sampler.sample(&lbuf));
+                }
+            }
+        }
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn layer_lanes(
+        &self,
+        b: usize,
+        nsplit: usize,
+        slot: usize,
+        ip: usize,
+        cur: usize,
+        blocks: &mut Vec<usize>,
+        msg: Option<(usize, usize)>,
+        va: &mut VecAlloc,
+        pinned: &[usize],
+    ) -> usize {
+        let l = &self.layers[ip];
+        let ba = self.ba.get();
+        let vo = |i: usize| ba.vec(i);
+        let ctl = msg.map(|_| &self.loops[ip - LOOP_START]);
+        let cs_slot = (slot * NCH * 3) as u32;
+        let es = E as u32;
+        let kv_dummy = self.kv_swa.borrow().ptr;
+
+        // ---- attention inputs
+        let norms: [i32; 3] = if l.swa {
+            [l.attn_norm; 3]
+        } else {
+            [l.q_inp_norm, l.k_inp_norm, l.v_inp_norm]
+        };
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect();
+        st.push(vo(cur));
+        let nq = if l.attn_res_query >= 0 { l.n_attn_q } else { 1 };
+        let xin: [u32; 3];
+        if let Some(lw) = ctl {
+            let (b0, b1) = msg.unwrap();
+            let mut ja = self.mix_job_off(&st, l.attn_res_query, nq, &ba.inp[..nq as usize], &[], es);
+            let mut jm = self.mix_job_off(&[vo(b0), vo(b1)], lw.msg_query as i32, 4, &ba.msg, &[], es);
+            if l.swa {
+                ja.ncopy[0] = [ba.cat_u[0] as i32, ba.cat_u[1] as i32, ba.cat_u[2] as i32];
+            } else {
+                for j in 0..3 {
+                    ja.ncopy[j][0] = ba.cat_u[j] as i32;
+                }
+            }
+            for j in 0..4 {
+                jm.ncopy[j][0] = ba.cat_m[j] as i32;
+            }
+            self.mix_t(C_MIXA, &[ja, jm], b);
+            let jobs: Vec<(usize, u32, u32, u32, i32)> = (0..3)
+                .map(|j| (j, if l.swa { ba.inp[0] } else { ba.inp[j] }, ba.msg[j], ba.cin[j], norms[j]))
+                .collect();
+            self.ctrl_lanes(lw, &jobs, b);
+            xin = ba.cin;
+        } else {
+            let nn: Vec<i32> = if l.swa { vec![l.attn_norm] } else { norms.to_vec() };
+            let ja = self.mix_job_off(&st, l.attn_res_query, nq, &ba.inp[..nq as usize], &nn, es);
+            self.mix_t(C_MIXA, &[ja], b);
+            xin = if l.swa { [ba.inp[0]; 3] } else { [ba.inp[0], ba.inp[1], ba.inp[2]] };
+        }
+
+        // ---- QKV + gate + rel + sink (+ dynamic conv taps) — reads weights ONCE for all B lanes!
+        let mut segs = vec![
+            Self::gseg(&l.wq, xin[0], ba.q),
+            Self::gseg(&l.wgate, xin[0], ba.gate),
+            Self::gseg(&l.wrel, xin[0], ba.rel),
+            Self::gseg(&l.wsink, xin[0], ba.sink),
+            Self::gseg(&l.wk, xin[1], ba.k),
+            Self::gseg(&l.wv, xin[2], ba.v),
+        ];
+        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
+            segs.push(Self::gseg(kp, xin[1], ba.kdyn));
+            segs.push(Self::gseg(vp, xin[2], ba.vdyn));
+        }
+        self.mv_b(C_QKV, &segs, b, None);
+
+        // ---- Multi-lane Flash-Decoding split-K attention (zero KV copies, FP16/KV8/KV4)
+        let (is_swa, slot_idx) = self.slot_kind[slot];
+        debug_assert_eq!(is_swa, l.swa);
+        let aa = AttnLanesArgs {
+            b: b as u32,
+            slot_idx: slot_idx as u32,
+            ring: l.swa as u32,
+            cs_off: cs_slot,
+            q_off: ba.q,
+            k_off: ba.k,
+            v_off: ba.v,
+            r_off: ba.rel,
+            sink_off: ba.sink,
+            kdyn_off: if l.kconvp.is_some() { ba.kdyn as i32 } else { -1 },
+            vdyn_off: if l.vconvp.is_some() { ba.vdyn as i32 } else { -1 },
+            part_off: self.ar.part,
+            kconv_w: l.k_conv,
+            vconv_w: l.v_conv,
+            qclip_w: l.q_clip,
+            relclip_w: l.rel_clip,
+            relbias_w: l.rel_bias,
+            log_alpha: self.log_alpha,
+            log_floor: self.log_floor,
+            nsplit: nsplit as u32,
+            gate_off: ba.gate,
+            out_off: ba.attn_g,
+            pad0: 0,
+            pad1: 0,
+        };
+        self.go(C_ATTN, "k_attn_lanes", kv_dummy, &aa, (nsplit, NKV, b), 128);
+        let ca = CombineArgs {
+            part_off: self.ar.part,
+            nsplit: nsplit as u32,
+            gate_off: ba.gate,
+            out_off: ba.attn_g,
+        };
+        self.go(C_COMB, "k_attn_combine_lanes", kv_dummy, &ca, (NH, b, 1), 128);
+
+        // ---- Output projection + per-lane post-conv + residual
+        self.mv_b(C_WO, &[Self::gseg(&l.wo, ba.attn_g, ba.wo_y)], b, None);
+        let block_start = ip % BLOCK == 0;
+        let mut live: Vec<usize> = blocks.clone();
+        live.push(cur);
+        live.extend_from_slice(pinned);
+        let mid = va.alloc(&live);
+        let cv = ConvBArgs {
+            y_off: ba.wo_y,
+            ldy: es,
+            res_off: vo(cur),
+            out_off: vo(mid),
+            cs_off: cs_slot + (2 * NKV * HD * 3) as u32,
+            convw_off: l.attn_post_conv,
+            has_res: (!block_start) as u32,
+            pad: 0,
+        };
+        self.go(C_WOPOST, "k_postconv_lanes", kv_dummy, &cv, (E / 256, b, 1), 256);
+        if block_start {
+            blocks.push(cur);
+        }
+
+        // ---- FFN input
+        let mut st: Vec<u32> = blocks.iter().map(|&v| vo(v)).collect();
+        st.push(vo(mid));
+        let x = if let Some(lw) = ctl {
+            let mut jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[ba.fin], &[], es);
+            jf.ncopy[0][0] = ba.cat_u[3] as i32;
+            self.mix_t(C_MIXF, &[jf], b);
+            self.ctrl_lanes(lw, &[(3, ba.fin, ba.msg[3], ba.finc, l.ffn_norm as i32)], b);
+            ba.finc
+        } else {
+            let jf = self.mix_job_off(&st, l.ffn_res_query as i32, 1, &[ba.fin], &[l.ffn_norm as i32], es);
+            self.mix_t(C_MIXF, &[jf], b);
+            ba.fin
+        };
+
+        // ---- Router + top-k + tile=8 counting sort + zero-spill direct quantized MoE
+        let rs = GSeg {
+            w_lo: l.router,
+            w_hi: 0,
+            row_bytes: es * 2,
+            wtype: T_BF16,
+            nrows: NEXP as u32,
+            k: es,
+            in_off: x,
+            out_off: ba.rlog,
+            ldo: NEXP as u32,
+            wsrc: 1,
+            ..Default::default()
+        };
+        self.mv_b(C_ROUTER, &[rs], b, None);
+        let ta = TopkBArgs { logits_off: ba.rlog, bias_off: l.exp_bias, sel_off: ba.sel, t: b as u32, wscale: self.wscale, pad: [0; 3] };
+        self.go(C_TOPK, "k_topk_b", kv_dummy, &ta, (b, 1, 1), 32);
+        let ra = RouteArgs {
+            sel_off: ba.sel,
+            t: b as u32,
+            perm_off: ba.perm,
+            inv_off: ba.inv,
+            tiles_off: ba.tiles,
+            ntiles_off: ba.ntiles,
+            tile: 8,
+            pad: 0,
+        };
+        self.go(C_TOPK, "k_moe_route", kv_dummy, &ra, (1, 1, 1), 1024);
+
+        let max_tiles = b * TOPK;
+        let gu = MoeGemmArgs {
+            w_lo: l.gu.off as u32,
+            w_hi: (l.gu.off >> 32) as u32,
+            expert_bytes: l.gu.expert_bytes as u32,
+            row_bytes: l.gu.row_bytes,
+            wtype: l.gu.ty,
+            nrows: (2 * FF) as u32,
+            k: es,
+            x_off: x,
+            gather: 1,
+            perm_off: ba.perm,
+            tiles_off: ba.tiles,
+            ntiles_off: ba.ntiles,
+            out_off: ba.act,
+            ldo: FF as u32,
+            situ: 1,
+            pad: 0,
+            beta: self.situ_beta,
+            lbeta: self.situ_lbeta,
+            pad2: [0.0; 2],
+        };
+        self.go(C_GU, "k_moe_dir_gu_b", kv_dummy, &gu, (FF / 4, max_tiles, 1), 128);
+
+        let dn = MoeGemmArgs {
+            w_lo: l.dn.off as u32,
+            w_hi: (l.dn.off >> 32) as u32,
+            expert_bytes: l.dn.expert_bytes as u32,
+            row_bytes: l.dn.row_bytes,
+            wtype: l.dn.ty,
+            nrows: es,
+            k: FF as u32,
+            x_off: ba.act,
+            gather: 0,
+            perm_off: ba.perm,
+            tiles_off: ba.tiles,
+            ntiles_off: ba.ntiles,
+            out_off: ba.yd,
+            ldo: es,
+            situ: 0,
+            pad: 0,
+            beta: 0.0,
+            lbeta: 0.0,
+            pad2: [0.0; 2],
+        };
+        self.go(C_DOWN, "k_moe_dir_dn_b", kv_dummy, &dn, (E / 4, max_tiles, 1), 128);
+
+        let mca = MoeCombArgs { yd_off: ba.yd, inv_off: ba.inv, sel_off: ba.sel, out_off: ba.ffn_y };
+        self.go(C_DOWN, "k_moe_comb_b", kv_dummy, &mca, (E / 256, b, 1), 256);
+
+        let mut live: Vec<usize> = blocks.clone();
+        live.push(mid);
+        live.extend_from_slice(pinned);
+        let out = va.alloc(&live);
+        let cv = ConvBArgs {
+            y_off: ba.ffn_y,
+            ldy: es,
+            res_off: vo(mid),
+            out_off: vo(out),
+            cs_off: cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+            convw_off: l.ffn_post_conv,
+            has_res: 1,
+            pad: 0,
+        };
+        self.go(C_FFNPOST, "k_postconv_lanes", kv_dummy, &cv, (E / 256, b, 1), 256);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -2541,6 +3184,9 @@ mod tests {
         assert_eq!(size_of::<AttnBArgs>(), 16 * 4);
         assert_eq!(size_of::<CtrlBJob>(), 32);
         assert_eq!(size_of::<CtrlBArgs>(), 16 + 4 * 32);
+        assert_eq!(size_of::<LaneDesc>(), 48);
+        assert_eq!(size_of::<AttnLanesArgs>(), 96);
+        assert_eq!(size_of::<SampleFilterArgs>(), 32);
 
         // Max param payload (DevPtrs + MvArgs) must stay << 4096 bytes
         assert!(size_of::<DevPtrs>() + size_of::<MvArgs>() < 2048);

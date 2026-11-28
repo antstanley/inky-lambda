@@ -3,7 +3,7 @@
 //! `max_lanes` (1..=48) concurrent inference requests across VRAM-resident `LaneState`s
 //! with fair token-level round-robin interleaving (zero weight duplication, zero KV swap).
 
-use crate::engine::{Engine, KvMode, LaneState, LoopCdConfig};
+use crate::engine::{BatchLane, Engine, KvMode, LaneState, LoopCdConfig, MAX_BATCH_LANES};
 use crate::sampler::{apply_loopcd, Sampler};
 use crate::tokenizer::Tokenizer;
 use std::collections::VecDeque;
@@ -213,6 +213,7 @@ struct ActiveJob {
     sampler: Sampler,
     loopcd: LoopCdConfig,
     gpu_greedy: bool,
+    tok_synced: bool,
     splitter: StreamSplitter,
     include_thinking: bool,
     peak_active: usize,
@@ -370,7 +371,9 @@ pub fn spawn_scheduler(
                     let zf = eng.fetch_logits();
                     sampler.sample(&zf)
                 };
-                eng.release_batch();
+                if eng.batch_cap() > 64 {
+                    eng.release_batch();
+                }
                 eng.swap_lane(&mut lane);
 
                 let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
@@ -449,6 +452,7 @@ pub fn spawn_scheduler(
                         sampler,
                         loopcd: lcd,
                         gpu_greedy,
+                        tok_synced: is_greedy,
                         splitter,
                         include_thinking: item.req.include_thinking,
                         peak_active: cur_active,
@@ -456,20 +460,83 @@ pub fn spawn_scheduler(
                 }
             }
 
-            // Round-robin: execute 1 decode token for each active lane
-            let mut idx = 0;
-            while idx < active.len() {
+            // Continuous-batched decode step:
+            // Partition standard jobs (non-LoopCD) to the front so >=2 concurrent lanes run in
+            // true continuous batching (`step_lanes_batch`, sharing dense/LM-head/MoE weights),
+            // while B=1 or LoopCD lanes use the dynamic-pos CUDA Graph single-lane fast path.
+            let allow_batch = std::env::var("INK_NO_BATCH").is_err();
+            let mut n_std = 0usize;
+            for i in 0..active.len() {
+                if !active[i].loopcd.enabled() {
+                    active.swap(i, n_std);
+                    n_std += 1;
+                }
+            }
+
+            let mut stepped_toks: Vec<(usize, u32)> = Vec::with_capacity(active.len());
+            let mut serial_start = 0usize;
+            if allow_batch && n_std >= 2 {
+                let mut offset = 0usize;
+                while offset < n_std {
+                    let end = (offset + MAX_BATCH_LANES).min(n_std);
+                    let chunk = &mut active[offset..end];
+                    if chunk.len() >= 2 {
+                        let mut refs: Vec<BatchLane<'_>> = chunk
+                            .iter_mut()
+                            .map(|j| BatchLane {
+                                lane: &mut j.lane,
+                                pos: j.n_past,
+                                cur_tok: j.cur_tok,
+                                sampler: &mut j.sampler,
+                            })
+                            .collect();
+                        let toks = eng.step_lanes_batch(&mut refs);
+                        for (k, next_tok) in toks.into_iter().enumerate() {
+                            active[offset + k].tok_synced = false;
+                            stepped_toks.push((offset + k, next_tok));
+                        }
+                        offset = end;
+                    } else {
+                        // Tail single job (e.g. 17th lane) runs on B=1 CUDA Graph fast path
+                        let job = &mut active[offset];
+                        eng.swap_lane(&mut job.lane);
+                        eng.loopcd.set(job.loopcd);
+                        if !job.tok_synced || !job.gpu_greedy {
+                            eng.set_tokens(job.n_past, &[job.cur_tok]);
+                        }
+                        eng.reserve(job.n_past + 2, true);
+                        eng.encode_step(job.n_past, true, job.gpu_greedy);
+                        let next_tok = if job.gpu_greedy {
+                            job.tok_synced = true;
+                            eng.token_at(job.n_past + 1)
+                        } else {
+                            job.tok_synced = false;
+                            eng.gpu.sync();
+                            let zf = eng.fetch_logits();
+                            job.sampler.sample(&zf)
+                        };
+                        eng.swap_lane(&mut job.lane);
+                        stepped_toks.push((offset, next_tok));
+                        offset += 1;
+                    }
+                }
+                serial_start = n_std;
+            }
+
+            for idx in serial_start..active.len() {
                 let job = &mut active[idx];
                 eng.swap_lane(&mut job.lane);
                 eng.loopcd.set(job.loopcd);
-                if !job.gpu_greedy {
+                if !job.tok_synced || !job.gpu_greedy {
                     eng.set_tokens(job.n_past, &[job.cur_tok]);
                 }
                 eng.reserve(job.n_past + 2, true);
                 eng.encode_step(job.n_past, true, job.gpu_greedy);
                 let next_tok = if job.gpu_greedy {
+                    job.tok_synced = true;
                     eng.token_at(job.n_past + 1)
                 } else {
+                    job.tok_synced = false;
                     eng.gpu.sync();
                     let zf = eng.fetch_logits();
                     if job.loopcd.enabled() {
@@ -481,7 +548,13 @@ pub fn spawn_scheduler(
                     }
                 };
                 eng.swap_lane(&mut job.lane);
+                stepped_toks.push((idx, next_tok));
+            }
 
+            // Apply emitted tokens & retire completed lanes (reverse order preserves indices on swap_remove)
+            let mut completed: Vec<(usize, &'static str)> = Vec::new();
+            for (idx, next_tok) in stepped_toks {
+                let job = &mut active[idx];
                 job.n_past += 1;
                 job.gen_tokens += 1;
                 job.cur_tok = next_tok;
@@ -496,37 +569,41 @@ pub fn spawn_scheduler(
                         None
                     }
                 };
-
                 if let Some(reason) = done_reason {
-                    let mut finished = active.swap_remove(idx);
-                    finished.splitter.finish();
-                    let dec_s = finished
-                        .decode_start
-                        .elapsed()
-                        .max(Duration::from_nanos(1))
-                        .as_secs_f64();
-                    let resp = InferenceResponse {
-                        text: finished.splitter.text,
-                        thinking: if finished.include_thinking {
-                            finished.splitter.think_text
-                        } else {
-                            String::new()
-                        },
-                        prompt_tokens: finished.prompt_tokens,
-                        completion_tokens: finished.gen_tokens,
-                        ttft_ms: finished.ttft_ms,
-                        prefill_ms: finished.prefill_ms,
-                        total_ms: finished.started_at.elapsed().as_secs_f64() * 1e3,
-                        decode_tok_s: (finished.gen_tokens.saturating_sub(1)) as f64 / dec_s,
-                        lane_id: finished.lane_id,
-                        peak_active_lanes: finished.peak_active,
-                        finish_reason: reason.into(),
-                    };
-                    let _ = finished.reply.send(Ok(resp));
-                    free_lanes.push((finished.lane_id, finished.lane));
-                } else {
-                    idx += 1;
+                    completed.push((idx, reason));
                 }
+            }
+            completed.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+            for (idx, reason) in completed {
+                let mut finished = active.swap_remove(idx);
+                finished.splitter.finish();
+                let dec_s = finished
+                    .decode_start
+                    .elapsed()
+                    .max(Duration::from_nanos(1))
+                    .as_secs_f64();
+                let resp = InferenceResponse {
+                    text: finished.splitter.text,
+                    thinking: if finished.include_thinking {
+                        finished.splitter.think_text
+                    } else {
+                        String::new()
+                    },
+                    prompt_tokens: finished.prompt_tokens,
+                    completion_tokens: finished.gen_tokens,
+                    ttft_ms: finished.ttft_ms,
+                    prefill_ms: finished.prefill_ms,
+                    total_ms: finished.started_at.elapsed().as_secs_f64() * 1e3,
+                    decode_tok_s: (finished.gen_tokens.saturating_sub(1)) as f64 / dec_s,
+                    lane_id: finished.lane_id,
+                    peak_active_lanes: finished.peak_active,
+                    finish_reason: reason.into(),
+                };
+                let _ = finished.reply.send(Ok(resp));
+                free_lanes.push((finished.lane_id, finished.lane));
+            }
+            if active.is_empty() && pending.is_empty() && eng.batch_cap() > 64 {
+                eng.release_batch();
             }
         }
     });

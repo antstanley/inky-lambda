@@ -141,8 +141,45 @@ impl Sampler {
         if self.cand.is_empty() {
             return 0;
         }
+        self.sample_from_cand()
+    }
+
+    /// Sample from a pre-filtered candidate list `(raw_logit, token_id)` produced on GPU.
+    /// Mathematically identical to `sample()` whenever all tokens within 18*temp of the
+    /// softcapped max are present in `cands`.
+    pub fn sample_candidates(&mut self, cands: &[(f32, u32)]) -> u32 {
+        if cands.is_empty() {
+            return 0;
+        }
+        if self.greedy() {
+            let mut best_v = f32::NEG_INFINITY;
+            let mut best_i = 0u32;
+            for &(v, id) in cands {
+                if !v.is_nan() && (v > best_v || (v == best_v && id < best_i)) {
+                    best_v = v;
+                    best_i = id;
+                }
+            }
+            return best_i;
+        }
+        self.cand.clear();
+        for &(v, id) in cands {
+            if !v.is_nan() {
+                self.cand.push((v, id));
+            }
+        }
+        if self.cand.is_empty() {
+            return 0;
+        }
+        self.sample_from_cand()
+    }
+
+    fn sample_from_cand(&mut self) -> u32 {
         self.cand
             .sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        if self.cand.len() > self.top_k {
+            self.cand.truncate(self.top_k);
+        }
 
         let c = self.softcap as f64;
         let t = self.temp as f64;
