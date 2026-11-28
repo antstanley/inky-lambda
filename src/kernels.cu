@@ -108,11 +108,76 @@ __device__ __forceinline__ float tg_sum(float v, float* sh, int sg, int lane, in
 }
 
 // -----------------------------------------------------------------------------
-// K/V cache element type: FP16 default, or bit-packed int8 (--kv8, half VRAM)
+// K/V cache element type:
+//   Default : FP16 (256 B/vec, 32 KiB/tok global, 160 MiB SWA)
+//   --kv8   : Bit-packed int8 (128 B/vec, 16 KiB/tok global, 80 MiB SWA — 2.0x)
+//   --kv4   : Inkling IKV WHT-KV4 (orthogonal H_128*D rotation + 4-bit symmetric [-7..+7]+8
+//             + FP32 scale = 17 uint32 = 68 B/vec, 8.5 KiB/tok global, 42.5 MiB SWA — 3.76x)
 
-#ifdef KV8
+#ifdef KV4
+typedef uint32_t kv_t;
+static constexpr int KV_ROW_ELEMS = 17; // 16 words (128x4-bit nibbles) + 1 word FP32 scale
+
+// Deterministic per-(g, dim) Rademacher sign in {-1, +1} so Q = H_128 * D is strictly orthogonal.
+__device__ __forceinline__ float rademacher_sign(uint32_t g, uint32_t d) {
+    uint32_t h = (g * 2246822519u) ^ (d * 3266489917u);
+    h ^= h >> 16;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    return (h & 1u) ? -1.0f : 1.0f;
+}
+
+// Normalized 128-point Walsh-Hadamard transform over 128 threads (4 warps, self-inverse H_128^2 = I).
+__device__ __forceinline__ float wht128_tg(float x, int tid, int sg, int lane, float* sh) {
+    float o;
+    o = __shfl_xor_sync(FULL_MASK, x, 1);  x = (lane & 1)  ? (o - x) : (x + o);
+    o = __shfl_xor_sync(FULL_MASK, x, 2);  x = (lane & 2)  ? (o - x) : (x + o);
+    o = __shfl_xor_sync(FULL_MASK, x, 4);  x = (lane & 4)  ? (o - x) : (x + o);
+    o = __shfl_xor_sync(FULL_MASK, x, 8);  x = (lane & 8)  ? (o - x) : (x + o);
+    o = __shfl_xor_sync(FULL_MASK, x, 16); x = (lane & 16) ? (o - x) : (x + o);
+    sh[tid] = x;
+    __syncthreads();
+    const float a0 = sh[lane];
+    const float a1 = sh[32 + lane];
+    const float a2 = sh[64 + lane];
+    const float a3 = sh[96 + lane];
+    const float b0 = a0 + a1, b1 = a0 - a1, b2 = a2 + a3, b3 = a2 - a3;
+    float r;
+    if (sg == 0)      r = b0 + b2;
+    else if (sg == 1) r = b1 + b3;
+    else if (sg == 2) r = b0 - b2;
+    else              r = b1 - b3;
+    __syncthreads();
+    return r * 0.08838834764831845f; // 1 / sqrt(128)
+}
+
+// Quantize 128 rotated floats -> 16 uint32 words (8x 4-bit nibbles/word, [-7..+7]+8) + word[16] = scale.
+// Returns dequantized rotated float for thread `tid` (used for current-token kc/vc).
+__device__ __forceinline__ float kv4_pack_store(
+    float val, uint32_t* dst, bool write_kv, int tid, int sg, int lane, float* red4
+) {
+    const float am = warp_max(fabsf(val));
+    if (lane == 0) red4[sg] = am;
+    __syncthreads();
+    const float mx = fmaxf(fmaxf(red4[0], red4[1]), fmaxf(red4[2], red4[3]));
+    const float sc = fmaxf(mx / 7.0f, 1e-7f);
+    const int qi = max(-7, min(7, (int)rintf(val / sc)));
+    const uint32_t q = (uint32_t)(qi + 8); // 1..15
+    if (write_kv) {
+        uint32_t w = q << ((tid & 7) * 4);
+        w |= __shfl_xor_sync(FULL_MASK, w, 1);
+        w |= __shfl_xor_sync(FULL_MASK, w, 2);
+        w |= __shfl_xor_sync(FULL_MASK, w, 4);
+        if ((tid & 7) == 0) dst[tid >> 3] = w;
+        if (tid == 0) dst[16] = __float_as_uint(sc);
+    }
+    __syncthreads();
+    return (float)qi * sc;
+}
+#elif defined(KV8)
 typedef int8_t kv_t;
 typedef uint32_t kvw_t;
+static constexpr int KV_ROW_ELEMS = HD;
 
 __device__ __forceinline__ float kv_scale(uint32_t c) {
     return (float)(8u + (c & 7u)) * __uint_as_float(((c >> 3) + 107u) << 23);
@@ -148,6 +213,7 @@ __device__ __forceinline__ float kv_quant(float x, float s, uint32_t c, int i) {
 #else
 typedef __half kv_t;
 typedef uint2 kvw_t; // 4 consecutive halfs = 8 bytes
+static constexpr int KV_ROW_ELEMS = HD;
 #endif
 
 // -----------------------------------------------------------------------------
@@ -725,6 +791,10 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
     __shared__ float  red[4][8];
     __shared__ float  ms_[4][3], ls_[4][3];
     __shared__ float4 os_[4][3][32];
+#ifdef KV4
+    __shared__ float  wsh[HD];
+    __shared__ float  wred[4];
+#endif
 
     const uint32_t sp = blockIdx.x, g = blockIdx.y;
     const int tid  = threadIdx.x;
@@ -815,11 +885,21 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
     #pragma unroll
     for (int i = 0; i < 5; ++i) tot[i] = red[0][i] + red[1][i] + red[2][i] + red[3][i];
 
+#ifdef KV4
+    const float rsign = rademacher_sign(g, (uint32_t)tid);
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const float f = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[h]) + 1e-6f))) * tau * 0.08838834764831845f;
+        const float qrot = wht128_tg(q[h] * f * rsign, tid, sg, lane, wsh);
+        ((float*)qs4[h])[tid] = qrot;
+    }
+#else
     #pragma unroll
     for (int h = 0; h < 3; ++h) {
         const float f = fminf(1.0f, fmaxf(0.0f, QK_CLIP / (sqrtf(tot[h]) + 1e-6f))) * tau * 0.08838834764831845f;
         ((float*)qs4[h])[tid] = q[h] * f;
     }
+#endif
     if (tid < 48) {
         rs[tid / 16][tid % 16] = r * fminf(1.0f, fmaxf(0.0f, REL_CLIP / (sqrtf(rn) + 1e-6f))) * tau;
     }
@@ -828,7 +908,12 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
         const float vf = rsqrtf(tot[4] / (float)HD + 1e-6f);
         const float k = kx * kf, v = vx * vf;
         const uint32_t idx = KVIDX(pos);
-#ifdef KV8
+#ifdef KV4
+        const float krot = wht128_tg(k * rsign, tid, sg, lane, wsh);
+        const float vrot = wht128_tg(v * rsign, tid, sg, lane, wsh);
+        kc[tid] = kv4_pack_store(krot, KV + a.k_base + KVROW(g, idx), !ro_state, tid, sg, lane, wred);
+        vc[tid] = kv4_pack_store(vrot, KV + a.v_base + KVROW(g, idx), !ro_state, tid, sg, lane, wred);
+#elif defined(KV8)
         const float kmx = fmaxf(fmaxf(red[0][5], red[1][5]), fmaxf(red[2][5], red[3][5])) * kf;
         const float vmx = fmaxf(fmaxf(red[0][6], red[1][6]), fmaxf(red[2][6], red[3][6])) * vf;
         const uint32_t ck = kv_code(kmx), cv = kv_code(vmx);
@@ -878,7 +963,33 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
                 for (int h = 0; h < 3; ++h) acc[h] += dot4(qs4[h][pp * 8 + c], kf);
             }
         } else {
-#ifdef KV8
+#ifdef KV4
+            const uint32_t* krow = KV + a.k_base + KVROW(g, idx);
+            const float ks = __uint_as_float(krow[16]);
+            #pragma unroll
+            for (int c = 0; c < 4; ++c) {
+                const uint32_t u = krow[pp * 4 + c];
+                const float4 k0 = make_float4(
+                    (float)((int)(u & 0xFu) - 8),
+                    (float)((int)((u >> 4) & 0xFu) - 8),
+                    (float)((int)((u >> 8) & 0xFu) - 8),
+                    (float)((int)((u >> 12) & 0xFu) - 8)
+                );
+                const float4 k1 = make_float4(
+                    (float)((int)((u >> 16) & 0xFu) - 8),
+                    (float)((int)((u >> 20) & 0xFu) - 8),
+                    (float)((int)((u >> 24) & 0xFu) - 8),
+                    (float)((int)((u >> 28) & 0xFu) - 8)
+                );
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    acc[h] += dot4(qs4[h][pp * 8 + c * 2 + 0], k0)
+                            + dot4(qs4[h][pp * 8 + c * 2 + 1], k1);
+                }
+            }
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) acc[h] *= ks;
+#elif defined(KV8)
             const kv_t* krow = KV + a.k_base + KVROW(g, idx);
             const uint32_t* kp4 = (const uint32_t*)(krow + pp * 32);
             #pragma unroll
@@ -943,7 +1054,13 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
             m[h]   = mx;
             o[h].x *= sc_[h]; o[h].y *= sc_[h]; o[h].z *= sc_[h]; o[h].w *= sc_[h];
         }
-#ifdef KV8
+#if defined(KV4)
+        {
+            const float vsc = (p == pos) ? 1.0f : __uint_as_float(KV[a.v_base + KVROW(g, idx) + 16]);
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) pr[h] *= vsc;
+        }
+#elif defined(KV8)
         {
             const float vsc = (p == pos) ? 1.0f : kv_vscale(KV + a.v_base + KVROW(g, idx));
             #pragma unroll
@@ -959,7 +1076,15 @@ extern "C" __global__ void k_attn(DevPtrs D, AttnArgs a) {
             if (pq == pos) {
                 v = *(const float4*)(&vc[lane * 4]);
             } else {
-#ifdef KV8
+#ifdef KV4
+                const uint32_t w = KV[a.v_base + KVROW(g, iq) + (lane >> 1)] >> ((lane & 1) * 16);
+                v = make_float4(
+                    (float)((int)(w & 0xFu) - 8),
+                    (float)((int)((w >> 4) & 0xFu) - 8),
+                    (float)((int)((w >> 8) & 0xFu) - 8),
+                    (float)((int)((w >> 12) & 0xFu) - 8)
+                );
+#elif defined(KV8)
                 const uint32_t w = *(const uint32_t*)(KV + a.v_base + KVROW(g, iq) + lane * 4);
                 v = make_float4(
                     (float)(int8_t)(w & 0xFFu),
@@ -1028,8 +1153,13 @@ extern "C" __global__ void k_attn_combine(DevPtrs D, CombineArgs a) {
         L += w * P[s * (HD + 2) + 1];
         o += w * P[s * (HD + 2) + 2 + tid];
     }
+    float out_v = o / L;
+#ifdef KV4
+    __shared__ float wsh[HD];
+    out_v = wht128_tg(out_v, tid, tid >> 5, tid & 31, wsh) * rademacher_sign(h / 3, (uint32_t)tid);
+#endif
     const uint32_t i = h * HD + tid;
-    A[a.out_off + i] = (o / L) * sigm(A[a.gate_off + i]);
+    A[a.out_off + i] = out_v * sigm(A[a.gate_off + i]);
 }
 
 // -----------------------------------------------------------------------------

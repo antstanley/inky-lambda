@@ -5,7 +5,7 @@
 use crate::cuda::*;
 use crate::gguf::*;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const E: usize = 2304;
 pub const NH: usize = 24;
@@ -28,7 +28,56 @@ pub const MAX_SPLIT: usize = 256;
 const KGUARD: usize = 64;
 const KV_CAP0: usize = 64;
 
-pub static KV8: AtomicBool = AtomicBool::new(false);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KvMode {
+    Fp16 = 0,
+    Kv8 = 1,
+    Kv4 = 2,
+}
+
+impl KvMode {
+    pub fn row_bytes(self) -> usize {
+        match self {
+            KvMode::Fp16 => HD * 2, // 256 B/vec (32 KiB/tok global, 160 MiB SWA)
+            KvMode::Kv8 => HD,      // 128 B/vec (16 KiB/tok global, 80 MiB SWA — 2.0x)
+            KvMode::Kv4 => 17 * 4,  //  68 B/vec (8.5 KiB/tok global, 42.5 MiB SWA — 3.76x IKV WHT-KV4)
+        }
+    }
+    pub fn row_elems(self) -> usize {
+        match self {
+            KvMode::Fp16 | KvMode::Kv8 => HD,
+            KvMode::Kv4 => 17, // 16 uint32 nibbles + 1 uint32 FP32 scale
+        }
+    }
+    pub fn elem_bytes(self) -> usize {
+        match self {
+            KvMode::Fp16 => 2,
+            KvMode::Kv8 => 1,
+            KvMode::Kv4 => 4,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            KvMode::Fp16 => "fp16",
+            KvMode::Kv8 => "int8",
+            KvMode::Kv4 => "wht_kv4",
+        }
+    }
+}
+
+pub static KV_MODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_kv_mode(mode: KvMode) {
+    KV_MODE.store(mode as u8, Ordering::Relaxed);
+}
+
+pub fn get_kv_mode() -> KvMode {
+    match KV_MODE.load(Ordering::Relaxed) {
+        1 => KvMode::Kv8,
+        2 => KvMode::Kv4,
+        _ => KvMode::Fp16,
+    }
+}
 
 pub const CLS_NAMES: &[&str] = &[
     "embed", "mix_attn", "qkv", "attn", "combine", "wo", "mix_ffn", "router",
@@ -89,6 +138,7 @@ pub const KERNELS: &[&str] = &[
 
 static FATBIN_FP16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels_fp16.fatbin"));
 static FATBIN_KV8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels_kv8.fatbin"));
+static FATBIN_KV4: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels_kv4.fatbin"));
 
 // -----------------------------------------------------------------------------
 // Kernel argument structs (mirror src/kernels.cu & src/prefill.cu bit-for-bit)
@@ -655,7 +705,7 @@ pub struct BArena {
 }
 
 impl BArena {
-    fn new(start: u32, t: usize, kvb: usize) -> BArena {
+    fn new(start: u32, t: usize, kv_row_bytes: usize) -> BArena {
         let mut o = start;
         let mut take = |n: usize| {
             let r = o;
@@ -691,8 +741,8 @@ impl BArena {
         b.ffn_y = take(t * E);
         b.rlog = take(t * NEXP);
         b.sel = take(t * 16);
-        b.sk = take((NKV * (EXT + t + 2 * KGUARD) * HD * kvb).div_ceil(4));
-        b.sv = take((NKV * (EXT + t + 2 * KGUARD) * HD * kvb).div_ceil(4));
+        b.sk = take((NKV * (EXT + t + 2 * KGUARD) * kv_row_bytes).div_ceil(4));
+        b.sv = take((NKV * (EXT + t + 2 * KGUARD) * kv_row_bytes).div_ceil(4));
         b.perm = take(t * TOPK);
         b.inv = take(t * TOPK);
         b.tiles = take((t * TOPK / 32 + NEXP + 1) * 4);
@@ -911,9 +961,7 @@ pub struct Engine {
     output_norm: u32,
     output_res_query: u32,
     pub ar: Arena,
-    #[allow(dead_code)]
-    pub kv8: bool,
-    kvb: usize,
+    pub kv_mode: KvMode,
     ba: Cell<BArena>,
     pub chunk: usize,
     pub skip: Cell<u32>,
@@ -938,10 +986,10 @@ pub struct Engine {
 
 impl Engine {
     pub fn load(path: &str, max_ctx: usize) -> Engine {
-        Engine::load_with(path, max_ctx, KV8.load(std::sync::atomic::Ordering::Relaxed))
+        Engine::load_with(path, max_ctx, get_kv_mode())
     }
 
-    pub fn load_with(path: &str, max_ctx: usize, kv8: bool) -> Engine {
+    pub fn load_with(path: &str, max_ctx: usize, kv_mode: KvMode) -> Engine {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] {
@@ -1065,8 +1113,11 @@ impl Engine {
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
         let n_vocab_pad = output.rows as usize;
 
-        let fatbin = if kv8 { FATBIN_KV8 } else { FATBIN_FP16 };
-        let kvb = if kv8 { 1 } else { 2 };
+        let fatbin = match kv_mode {
+            KvMode::Fp16 => FATBIN_FP16,
+            KvMode::Kv8 => FATBIN_KV8,
+            KvMode::Kv4 => FATBIN_KV4,
+        };
         let gpu = Gpu::new(fatbin, KERNELS);
         let (free_vram, total_vram) = gpu.free_vram();
         eprintln!(
@@ -1090,8 +1141,12 @@ impl Engine {
         }
 
         let t_up = std::time::Instant::now();
-        let w = gpu.buffer_streamed_fd(g.raw_fd(), g.file_len);
-        g.advise_dontneed();
+        let drop_cache = std::env::var("AWS_LAMBDA_RUNTIME_API").is_ok()
+            || std::env::var("INKY_DROP_PAGE_CACHE").is_ok();
+        let w = gpu.buffer_streamed_fd(g.raw_fd(), g.file_len, drop_cache);
+        if drop_cache {
+            g.advise_dontneed();
+        }
         let up_s = t_up.elapsed().as_secs_f64().max(1e-6);
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));
         let pbuf = gpu.buffer_with(&pb.data);
@@ -1119,10 +1174,13 @@ impl Engine {
                 n_full += 1;
             }
         }
-        assert!(n_full * 2 * NKV * max_ctx * HD < u32::MAX as usize, "KV cache exceeds 32-bit offsets");
+        assert!(
+            n_full * 2 * NKV * max_ctx * kv_mode.row_elems() < u32::MAX as usize,
+            "KV cache exceeds 32-bit offsets"
+        );
         let cap0 = KV_CAP0.min(max_ctx);
-        let kv_swa = gpu.buffer_zeroed(n_swa * 2 * NKV * cap0 * HD * kvb);
-        let kv_full = gpu.buffer_zeroed(n_full * 2 * NKV * cap0 * HD * kvb);
+        let kv_swa = gpu.buffer_zeroed(n_swa * 2 * NKV * cap0 * kv_mode.row_bytes());
+        let kv_full = gpu.buffer_zeroed(n_full * 2 * NKV * cap0 * kv_mode.row_bytes());
         let cs = gpu.buffer_zeroed(N_SLOT * NCH * 3 * 4);
         let toks = gpu.buffer_zeroed((max_ctx + 8) * 4);
         let ctr = gpu.buffer_zeroed(4096 * 4);
@@ -1134,7 +1192,7 @@ impl Engine {
             g.file_len as f64 / (1u64 << 30) as f64,
             (g.file_len as f64 / (1u64 << 30) as f64) / up_s,
             pb.data.len() as f64 / (1 << 20) as f64,
-            if kv8 { "int8" } else { "fp16" },
+            kv_mode.name(),
             t0.elapsed()
         );
 
@@ -1172,8 +1230,7 @@ impl Engine {
             output_norm,
             output_res_query,
             ar,
-            kv8,
-            kvb,
+            kv_mode,
             ba: Default::default(),
             chunk,
             skip: Default::default(),
@@ -1193,9 +1250,10 @@ impl Engine {
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
         let n_full = N_SLOT - n_swa;
         let cap0 = KV_CAP0.min(self.max_ctx);
+        let rb = self.kv_mode.row_bytes();
         LaneState {
-            kv_swa: self.gpu.buffer_zeroed(n_swa * 2 * NKV * cap0 * HD * self.kvb),
-            kv_full: self.gpu.buffer_zeroed(n_full * 2 * NKV * cap0 * HD * self.kvb),
+            kv_swa: self.gpu.buffer_zeroed(n_swa * 2 * NKV * cap0 * rb),
+            kv_full: self.gpu.buffer_zeroed(n_full * 2 * NKV * cap0 * rb),
             cs: self.gpu.buffer_zeroed(N_SLOT * NCH * 3 * 4),
             toks: self.gpu.buffer_zeroed((self.max_ctx + 8) * 4),
             swa_cap: cap0,
@@ -1236,9 +1294,10 @@ impl Engine {
     fn kv_slot(&self, slot: usize) -> (u32, u32, u32) {
         let (swa, i) = self.slot_kind[slot];
         let cap = if swa { self.swa_cap.get() } else { self.full_cap.get() };
+        let re = self.kv_mode.row_elems();
         (
-            (i * 2 * NKV * cap * HD) as u32,
-            ((i * 2 + 1) * NKV * cap * HD) as u32,
+            (i * 2 * NKV * cap * re) as u32,
+            ((i * 2 + 1) * NKV * cap * re) as u32,
             cap as u32,
         )
     }
@@ -1270,7 +1329,7 @@ impl Engine {
             self.decode_graph.borrow_mut().take();
             let want = if headroom { need + (need / 16).max(64) } else { need };
             let cap = (want.div_ceil(64) * 64).min(limit);
-            let nb = self.gpu.buffer(nslots * 2 * NKV * cap * HD * self.kvb);
+            let nb = self.gpu.buffer(nslots * 2 * NKV * cap * self.kv_mode.row_bytes());
             // Zero the grown allocation before copying old rows so unwritten tail positions
             // (e.g. during `prof`) never contain dirty VRAM NaNs.
             self.gpu.zero_async(&nb);
@@ -1279,7 +1338,7 @@ impl Engine {
                 dst_ptr: nb.ptr,
                 old_cap: old as u32,
                 new_cap: cap as u32,
-                row_bytes: (HD * self.kvb) as u32,
+                row_bytes: self.kv_mode.row_bytes() as u32,
                 pad: 0,
             };
             let p = self.ptrs_default();
@@ -1298,7 +1357,7 @@ impl Engine {
         if t <= self.ba.get().cap {
             return;
         }
-        let nb = BArena::new(self.ar.total, t, self.kvb);
+        let nb = BArena::new(self.ar.total, t, self.kv_mode.row_bytes());
         self.realloc_act(nb.end as usize * 4);
         self.ba.set(nb);
     }
@@ -1452,7 +1511,13 @@ impl Engine {
             jj.ntok = t as u32;
             ma.jobs[i] = jj;
         }
-        self.go(cls, "k_mix_b", self.kv_swa.borrow().ptr, &ma, (t.div_ceil(4), jobs.len(), 1), 128);
+        // For tiny t (decode t=1..3), 768-thread k_mix saturates SMs better across E=2304;
+        // for batched prefill (t>=4), barrier-free single-warp analytic Gram k_mix_b shines!
+        if t < 4 {
+            self.go(cls, "k_mix", self.kv_swa.borrow().ptr, &ma, (jobs.len(), t, 1), 768);
+        } else {
+            self.go(cls, "k_mix_b", self.kv_swa.borrow().ptr, &ma, (t.div_ceil(4), jobs.len(), 1), 128);
+        }
     }
 
     fn mix_job(&self, states: &[usize], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32]) -> MixJob {
@@ -1865,8 +1930,8 @@ impl Engine {
             pad: 1u32 | ((ro_state as u32) << 1) | ((graph_splits.is_some() as u32) << 2),
             sp0: 0,
             noown: 0,
-            gstr: kcap * HD as u32,
-            istr: HD as u32,
+            gstr: kcap * self.kv_mode.row_elems() as u32,
+            istr: self.kv_mode.row_elems() as u32,
             idx0: 0,
             lastbias: 0.0,
         };
@@ -2005,8 +2070,8 @@ impl Engine {
             "k_gemm",
             self.kv_swa.borrow().ptr,
             &a,
-            (tiles as usize, t.div_ceil(32), 1),
-            128,
+            (tiles as usize, t.div_ceil(64), 1),
+            256,
         );
     }
 
@@ -2208,7 +2273,8 @@ impl Engine {
         let (kb, vb, kcap) = self.kv_slot(slot);
         let scap = (EXT + b.cap + 2 * KGUARD) as u32;
         let (pk, pv, cap, kpos0) = if l.swa {
-            (b.sk * (4 / self.kvb) as u32, b.sv * (4 / self.kvb) as u32, scap, p0 as i32 - (EXT + KGUARD) as i32)
+            let f_to_kv = (4 / self.kv_mode.elem_bytes()) as u32;
+            (b.sk * f_to_kv, b.sv * f_to_kv, scap, p0 as i32 - (EXT + KGUARD) as i32)
         } else {
             (kb, vb, kcap, 0)
         };
@@ -2352,7 +2418,7 @@ impl Engine {
         self.gemm(C_ROUTER, &[rs], t);
         let ta = TopkBArgs { logits_off: b.rlog, bias_off: l.exp_bias, sel_off: b.sel, t: tt, wscale: self.wscale, pad: [0; 3] };
         self.go(C_TOPK, "k_topk_b", kv_ptr, &ta, (t, 1, 1), 32);
-        let tile = 32usize;
+        let tile = 64usize;
         let ra = RouteArgs {
             sel_off: b.sel,
             t: tt,
@@ -2387,7 +2453,7 @@ impl Engine {
             lbeta: self.situ_lbeta,
             pad2: [0.0; 2],
         };
-        self.go(C_GU, "k_moe_gemm", kv_ptr, &gu, (FF / 32, max_tiles, 1), 128);
+        self.go(C_GU, "k_moe_gemm", kv_ptr, &gu, (FF / 32, max_tiles, 1), 256);
 
         let dn = MoeGemmArgs {
             w_lo: l.dn.off as u32,
@@ -2410,7 +2476,7 @@ impl Engine {
             lbeta: 0.0,
             pad2: [0.0; 2],
         };
-        self.go(C_DOWN, "k_moe_gemm", kv_ptr, &dn, (E / 64, max_tiles, 1), 128);
+        self.go(C_DOWN, "k_moe_gemm", kv_ptr, &dn, (E / 64, max_tiles, 1), 256);
 
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y };
         self.go(C_DOWN, "k_moe_comb_b", kv_ptr, &ca, (E / 256, t, 1), 256);

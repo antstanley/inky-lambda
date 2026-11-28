@@ -3,7 +3,7 @@
 //! `max_lanes` (1..=48) concurrent inference requests across VRAM-resident `LaneState`s
 //! with fair token-level round-robin interleaving (zero weight duplication, zero KV swap).
 
-use crate::engine::{Engine, LaneState, LoopCdConfig};
+use crate::engine::{Engine, KvMode, LaneState, LoopCdConfig};
 use crate::sampler::{apply_loopcd, Sampler};
 use crate::tokenizer::Tokenizer;
 use std::collections::VecDeque;
@@ -20,7 +20,7 @@ pub struct ModelInfo {
     pub total_vram: usize,
     pub max_ctx: usize,
     pub max_lanes: usize,
-    pub kv8: bool,
+    pub kv_mode: KvMode,
     pub s3_download_ms: f64,
     pub vram_load_ms: f64,
 }
@@ -259,7 +259,7 @@ fn format_prompt(req: &InferenceRequest) -> String {
 pub fn spawn_scheduler(
     model_path: String,
     max_ctx: usize,
-    kv8: bool,
+    kv_mode: KvMode,
     max_lanes: usize,
     s3_download_ms: f64,
 ) -> Result<(SchedulerHandle, thread::JoinHandle<()>), String> {
@@ -269,7 +269,7 @@ pub fn spawn_scheduler(
 
     let jh = thread::spawn(move || {
         let t_load = Instant::now();
-        let mut eng = Engine::load_with(&model_path, max_ctx, kv8);
+        let mut eng = Engine::load_with(&model_path, max_ctx, kv_mode);
         let tk = Tokenizer::load(&eng.g);
         // Unmap GGUF + close fd now that weights are in VRAM and tokenizer is in RAM
         // (frees page cache and lets Lambda reclaim /tmp/model.gguf immediately).
@@ -294,7 +294,7 @@ pub fn spawn_scheduler(
             total_vram: eng.gpu.info.total_vram,
             max_ctx: eng.max_ctx,
             max_lanes,
-            kv8,
+            kv_mode,
             s3_download_ms,
             vram_load_ms,
         };

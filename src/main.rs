@@ -47,7 +47,8 @@ options:
   --temp T                temperature (default 1.0; 0 = greedy)
   --top-p P, --top-k K, --seed S
   --greedy                same as --temp 0
-  --kv8                   8-bit bit-packed K/V cache (half KV VRAM)
+  --kv8                   8-bit bit-packed K/V cache (2.0x smaller KV VRAM)
+  --kv4                   Inkling IKV WHT-KV4 orthogonal 4-bit K/V cache (3.76x smaller KV VRAM)
   --loopcd OMEGA          enable LoopCD contrastive decoding (pass-3 vs pass-1, e.g. 0.5)
   --loopcd-adaptive       scale LoopCD omega dynamically by output entropy
   --hide-thinking         suppress reasoning stream output
@@ -123,7 +124,8 @@ fn parse() -> (String, Opts) {
                 o.ctx = raw.div_ceil(64) * 64;
             }
             "--raw" => o.raw = true,
-            "--kv8" => engine::KV8.store(true, std::sync::atomic::Ordering::Relaxed),
+            "--kv8" => engine::set_kv_mode(engine::KvMode::Kv8),
+            "--kv4" => engine::set_kv_mode(engine::KvMode::Kv4),
             "--loopcd" => o.loopcd.omega = v().parse().unwrap(),
             "--loopcd-adaptive" => {
                 o.loopcd.adaptive = true;
@@ -559,10 +561,10 @@ fn prof(o: &Opts) {
 }
 
 fn bench_lanes(o: &Opts) {
-    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let kv_mode = engine::get_kv_mode();
     let n_tokens = if o.n_set { o.n } else { 128 };
     let n_lanes = o.lanes;
-    let (handle, gpu_thread) = lanes::spawn_scheduler(o.model.clone(), o.ctx, kv8, n_lanes, 0.0)
+    let (handle, gpu_thread) = lanes::spawn_scheduler(o.model.clone(), o.ctx, kv_mode, n_lanes, 0.0)
         .unwrap_or_else(|e| panic!("failed to start scheduler: {e}"));
     // Warmup single request
     let _ = handle.generate(lanes::InferenceRequest {
@@ -620,15 +622,15 @@ fn bench_lanes(o: &Opts) {
 
 fn main() {
     let (cmd, o) = parse();
-    let kv8 = engine::KV8.load(std::sync::atomic::Ordering::Relaxed);
+    let kv_mode = engine::get_kv_mode();
     match cmd.as_str() {
         "info" => info(),
         "run" => run(&o),
         "chat" => chat(&o),
         "bench" => bench(&o),
         "bench-lanes" => bench_lanes(&o),
-        "serve" => lambda::run_http_server(&o.model, o.ctx, kv8, o.lanes, &o.bind, &o.effort),
-        "lambda" => lambda::run_lambda_runtime(&o.model, o.ctx, kv8),
+        "serve" => lambda::run_http_server(&o.model, o.ctx, kv_mode, o.lanes, &o.bind, &o.effort),
+        "lambda" => lambda::run_lambda_runtime(&o.model, o.ctx, kv_mode),
         "check" => check(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),

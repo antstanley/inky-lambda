@@ -5,6 +5,7 @@
 //! environment), multiplexing all concurrent Lambda requests onto a single VRAM-resident
 //! multi-lane GPU scheduler.
 
+use crate::engine::KvMode;
 use crate::json::JsonValue;
 use crate::lanes::{spawn_scheduler, InferenceRequest, InferenceResponse, ModelInfo};
 use std::io::{BufRead, BufReader, Write};
@@ -203,7 +204,8 @@ fn info_json(info: &ModelInfo) -> String {
         ),
         ("max_ctx".into(), JsonValue::Num(info.max_ctx as f64)),
         ("max_lanes".into(), JsonValue::Num(info.max_lanes as f64)),
-        ("kv8".into(), JsonValue::Bool(info.kv8)),
+        ("kv_mode".into(), JsonValue::Str(info.kv_mode.name().into())),
+        ("kv8".into(), JsonValue::Bool(info.kv_mode == KvMode::Kv8)),
         (
             "s3_download_ms".into(),
             JsonValue::Num((info.s3_download_ms * 10.0).round() / 10.0),
@@ -460,7 +462,7 @@ fn post_lambda_error(api: &str, path: &str, err_type: &str, msg: &str) {
 }
 
 /// Entrypoint for `inky-lambda lambda` running inside AWS Lambda Managed Instances (GPU).
-pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv8_flag: bool) {
+pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv_mode_flag: KvMode) {
     let api = std::env::var("AWS_LAMBDA_RUNTIME_API").unwrap_or_else(|_| {
         eprintln!("ERROR: AWS_LAMBDA_RUNTIME_API is not set (expected to run inside AWS Lambda)");
         std::process::exit(2);
@@ -483,11 +485,19 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv8_flag: boo
         .and_then(|v| v.parse::<usize>().ok())
         .map(|c| c.max(64).div_ceil(64) * 64)
         .unwrap_or(default_ctx.min(8192));
-    let kv8 = kv8_flag
-        || matches!(
-            std::env::var("INKY_KV8").ok().as_deref(),
-            Some("1" | "true" | "TRUE")
-        );
+    let kv_mode = if matches!(
+        std::env::var("INKY_KV4").ok().as_deref(),
+        Some("1" | "true" | "TRUE")
+    ) {
+        KvMode::Kv4
+    } else if matches!(
+        std::env::var("INKY_KV8").ok().as_deref(),
+        Some("1" | "true" | "TRUE")
+    ) {
+        KvMode::Kv8
+    } else {
+        kv_mode_flag
+    };
     let default_effort = std::env::var("INKY_EFFORT").unwrap_or_else(|_| "low".into());
 
     let t_init = Instant::now();
@@ -500,7 +510,7 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv8_flag: boo
         }
     };
 
-    let (handle, _gpu_thread) = match spawn_scheduler(local_path.clone(), ctx, kv8, max_conc, s3_ms) {
+    let (handle, _gpu_thread) = match spawn_scheduler(local_path.clone(), ctx, kv_mode, max_conc, s3_ms) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("[inky-lambda] GPU init error: {e}");
@@ -519,12 +529,12 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv8_flag: boo
     }
 
     eprintln!(
-        "[inky-lambda] Lambda runtime ready in {:.2}s | GPU={} | max_concurrency={} | ctx={} | kv8={}",
+        "[inky-lambda] Lambda runtime ready in {:.2}s | GPU={} | max_concurrency={} | ctx={} | kv={}",
         t_init.elapsed().as_secs_f64(),
         handle.info.gpu_name,
         max_conc,
         ctx,
-        kv8
+        kv_mode.name()
     );
 
     let api = Arc::new(api);
@@ -604,18 +614,19 @@ fn write_http_response(stream: &mut TcpStream, status: &str, body: &str) {
 pub fn run_http_server(
     model_path: &str,
     max_ctx: usize,
-    kv8: bool,
+    kv_mode: KvMode,
     lanes: usize,
     bind: &str,
     default_effort: &str,
 ) {
-    let (handle, _gpu_thread) = spawn_scheduler(model_path.to_string(), max_ctx, kv8, lanes, 0.0)
+    let (handle, _gpu_thread) = spawn_scheduler(model_path.to_string(), max_ctx, kv_mode, lanes, 0.0)
         .unwrap_or_else(|e| panic!("failed to start multi-lane engine: {e}"));
     let listener =
         TcpListener::bind(bind).unwrap_or_else(|e| panic!("failed to bind {bind}: {e}"));
     eprintln!(
-        "[inky-lambda] HTTP server listening on http://{bind} (GPU={}, lanes={lanes}, ctx={max_ctx}, kv8={kv8})",
-        handle.info.gpu_name
+        "[inky-lambda] HTTP server listening on http://{bind} (GPU={}, lanes={lanes}, ctx={max_ctx}, kv={})",
+        handle.info.gpu_name,
+        kv_mode.name()
     );
     let default_effort = Arc::new(default_effort.to_string());
     for incoming in listener.incoming() {

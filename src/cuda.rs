@@ -414,10 +414,16 @@ mod imp {
         }
 
         /// Upload a large weight file (e.g. 16.28 GiB GGUF) directly from `fd` into GPU VRAM
-        /// using double-buffered 64 MiB pinned host staging + async H2D DMA + `POSIX_FADV_DONTNEED`.
-        /// Overlaps NVMe/disk read with PCIe transfer and keeps Linux cgroup page-cache footprint
-        /// under ~256 MiB (eliminates 8 GiB container OOMs and ~10x faster than mmap thrashing).
-        pub fn buffer_streamed_fd(&self, fd: std::os::unix::io::RawFd, len: usize) -> Buf {
+        /// using double-buffered 64 MiB pinned host staging + 4-thread parallel `pread` + async H2D DMA.
+        /// When `drop_page_cache` is true (auto-enabled on AWS Lambda), evicts read chunks via
+        /// `POSIX_FADV_DONTNEED` so container cgroup memory stays < 256 MiB (eliminating 8 GiB OOMs)
+        /// while parallel QD=4 `pread` saturates local NVMe bandwidth (~2-5 GiB/s).
+        pub fn buffer_streamed_fd(
+            &self,
+            fd: std::os::unix::io::RawFd,
+            len: usize,
+            drop_page_cache: bool,
+        ) -> Buf {
             let b = self.buffer(len);
             if len == 0 {
                 return b;
@@ -435,39 +441,55 @@ mod imp {
                     ev[slot].sync();
                     in_flight[slot] = false;
                 }
-                // Direct pread into pinned host staging buffer (zero mmap page-fault storm)
+                // Parallel 4-thread pread (16 MiB stripes) to saturate NVMe queue depth even cold
                 let dst_slice = &mut stg[slot].as_mut_slice()[..n];
-                let mut done = 0usize;
-                while done < n {
-                    let rc = unsafe {
-                        libc::pread(
+                let n_threads = if n >= (4 << 20) { 4usize } else { 1usize };
+                let stripe = (n.div_ceil(n_threads)).div_ceil(4096) * 4096;
+                std::thread::scope(|s| {
+                    let mut rem = dst_slice;
+                    let mut cur_off = off;
+                    while !rem.is_empty() {
+                        let take = stripe.min(rem.len());
+                        let (part, rest) = rem.split_at_mut(take);
+                        rem = rest;
+                        let part_off = cur_off;
+                        cur_off += take;
+                        s.spawn(move || {
+                            let mut done = 0usize;
+                            while done < part.len() {
+                                let rc = unsafe {
+                                    libc::pread(
+                                        fd,
+                                        part.as_mut_ptr().add(done) as *mut libc::c_void,
+                                        part.len() - done,
+                                        (part_off + done) as libc::off_t,
+                                    )
+                                };
+                                if rc < 0 {
+                                    let err = std::io::Error::last_os_error();
+                                    if err.kind() == std::io::ErrorKind::Interrupted {
+                                        continue;
+                                    }
+                                    panic!("pread(model, off={}) failed: {err}", part_off + done);
+                                }
+                                if rc == 0 {
+                                    panic!("unexpected EOF reading model at offset {}", part_off + done);
+                                }
+                                done += rc as usize;
+                            }
+                        });
+                    }
+                });
+                if drop_page_cache {
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        libc::posix_fadvise(
                             fd,
-                            dst_slice.as_mut_ptr().add(done) as *mut libc::c_void,
-                            n - done,
-                            (off + done) as libc::off_t,
-                        )
-                    };
-                    if rc < 0 {
-                        let err = std::io::Error::last_os_error();
-                        if err.kind() == std::io::ErrorKind::Interrupted {
-                            continue;
-                        }
-                        panic!("pread(model, off={}) failed: {err}", off + done);
+                            off as libc::off_t,
+                            n as libc::off_t,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
                     }
-                    if rc == 0 {
-                        panic!("unexpected EOF reading model at offset {}", off + done);
-                    }
-                    done += rc as usize;
-                }
-                // Evict just-read file pages from OS page cache so container cgroup RSS stays tiny
-                #[cfg(target_os = "linux")]
-                unsafe {
-                    libc::posix_fadvise(
-                        fd,
-                        off as libc::off_t,
-                        n as libc::off_t,
-                        libc::POSIX_FADV_DONTNEED,
-                    );
                 }
                 unsafe {
                     check(
@@ -781,7 +803,12 @@ mod imp {
                 len: data.len(),
             }
         }
-        pub fn buffer_streamed_fd(&self, _fd: std::os::unix::io::RawFd, len: usize) -> Buf {
+        pub fn buffer_streamed_fd(
+            &self,
+            _fd: std::os::unix::io::RawFd,
+            len: usize,
+            _drop_page_cache: bool,
+        ) -> Buf {
             Buf { ptr: 0, len }
         }
         pub fn buffer_streamed(&self, data: &[u8]) -> Buf {

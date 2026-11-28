@@ -27,7 +27,7 @@ fn find_nvcc() -> Option<PathBuf> {
     None
 }
 
-fn compile_fatbin(nvcc: &Path, src: &Path, out: &Path, kv8: bool) {
+fn compile_fatbin(nvcc: &Path, src: &Path, out: &Path, define: Option<&str>) {
     let mut cmd = Command::new(nvcc);
     cmd.arg("--fatbin")
         .arg("-O3")
@@ -37,8 +37,8 @@ fn compile_fatbin(nvcc: &Path, src: &Path, out: &Path, kv8: bool) {
         .arg("-I")
         .arg("src");
 
-    if kv8 {
-        cmd.arg("-DKV8=1");
+    if let Some(def) = define {
+        cmd.arg(def);
     }
 
     // Default multi-arch fatbin covers all AWS EC2 / LMI G-series spot GPUs:
@@ -71,7 +71,7 @@ fn compile_fatbin(nvcc: &Path, src: &Path, out: &Path, kv8: bool) {
         .unwrap_or_else(|e| panic!("failed to invoke nvcc ({}): {e}", nvcc.display()));
     assert!(
         status.success(),
-        "nvcc failed compiling {} (kv8={kv8})",
+        "nvcc failed compiling {} (define={define:?})",
         src.display()
     );
 }
@@ -108,11 +108,13 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let fp16_out = out_dir.join("kernels_fp16.fatbin");
     let kv8_out = out_dir.join("kernels_kv8.fatbin");
+    let kv4_out = out_dir.join("kernels_kv4.fatbin");
 
     if let Some(nvcc) = nvcc {
         let entry = Path::new("src/all_kernels.cu");
-        compile_fatbin(&nvcc, entry, &fp16_out, false);
-        compile_fatbin(&nvcc, entry, &kv8_out, true);
+        compile_fatbin(&nvcc, entry, &fp16_out, None);
+        compile_fatbin(&nvcc, entry, &kv8_out, Some("-DKV8=1"));
+        compile_fatbin(&nvcc, entry, &kv4_out, Some("-DKV4=1"));
         println!("cargo:rustc-cfg=cuda_enabled");
         println!("cargo:rustc-link-lib=dylib=cuda");
         // Standard CUDA driver stub search paths for container/EC2 builds
@@ -137,5 +139,6 @@ fn main() {
         );
         std::fs::write(&fp16_out, b"").unwrap();
         std::fs::write(&kv8_out, b"").unwrap();
+        std::fs::write(&kv4_out, b"").unwrap();
     }
 }
