@@ -2,7 +2,7 @@
 
 A zero-dependency (only `libc = "0.2"`) hand-fused **Rust + CUDA** inference engine for Thinking Machines' **Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active looped MoE), ported from [Eriskii/erisinky](https://github.com/Eriskii/erisinky) (Rust + Metal 4) to NVIDIA GPUs with **multi-arch spot EC2 optionality**, **Inkling IKV `WHT-KV4` 3.76× KV compression**, **Sparse Paged `KvPageWht2` 256K–512K+ context**, **position-free `.ikv` context cartridges**, **zero-copy multi-lane SharedPrefix cascade attention**, and **AWS Lambda Managed Instances (GPU)** as the deployment target.
 
-> **Full Before & After Benchmarks (Phases 2b -> 5 -> 6, Spot EC2 L40S + Live AWS Lambda Managed Instances GPU):** See **[BENCHMARKS.md](BENCHMARKS.md)**.
+> **Full Before & After Benchmarks (Phases 2b -> 5 -> 6, Spot EC2 L40S + Live AWS Lambda Managed Instances GPU):** See **[BENCHMARKS.md](BENCHMARKS.md)** and the **[Phase 6 Outcome Write-Up](PHASE6_OUTCOME.md)**.
 
 ## Headline Numbers (NVIDIA L40S `g6e.xlarge`)
 
