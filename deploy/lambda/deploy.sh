@@ -390,9 +390,11 @@ except urllib.error.HTTPError as e:
   wait_last_update_successful
 
   aws "${AWS_ARGS[@]}" lambda update-function-code \
-    --function-name "$FN_NAME" --image-uri "$IMAGE_URI" --publish-to LATEST_PUBLISHED >/dev/null
+    --function-name "$FN_NAME" --image-uri "$IMAGE_URI" >/dev/null
   wait_last_update_successful
+  NEEDS_PUBLISH=1
 else
+  NEEDS_PUBLISH=0
   echo "Creating Lambda Managed Instances GPU function '$FN_NAME' (${ACCEL_GIB} GiB GPU, ${MEMORY_MB} MB RAM, ${EPHEMERAL_MB} MB NVMe /tmp)..."
   CREATE_PAYLOAD=$(jq -n \
     --arg fn "$FN_NAME" \
@@ -519,8 +521,28 @@ if [[ "$BASE_READY" != "1" ]]; then
   exit 1
 fi
 
-if ! aws "${AWS_ARGS[@]}" lambda get-function-configuration \
+if [[ "$NEEDS_PUBLISH" == "1" ]] || ! aws "${AWS_ARGS[@]}" lambda get-function-configuration \
   --function-name "$FN_NAME" --qualifier "$QUALIFIER" >/dev/null 2>&1; then
+  # Wait for any prior $LATEST.PUBLISHED rollout to settle before calling publish-version
+  if aws "${AWS_ARGS[@]}" lambda get-function-configuration \
+    --function-name "$FN_NAME" --qualifier "$QUALIFIER" >/dev/null 2>&1; then
+    PRE_OK=0
+    for _ in $(seq 1 120); do
+      PRE_LUS=$(aws "${AWS_ARGS[@]}" lambda get-function-configuration \
+        --function-name "$FN_NAME" --qualifier "$QUALIFIER" \
+        --query 'LastUpdateStatus' --output text 2>/dev/null || echo "InProgress")
+      if [[ "$PRE_LUS" != "InProgress" ]]; then
+        PRE_OK=1
+        break
+      fi
+      echo "  Waiting for prior $QUALIFIER rollout to settle (LastUpdateStatus: $PRE_LUS)..."
+      sleep 5
+    done
+    if [[ "$PRE_OK" != "1" ]]; then
+      echo "Error: timed out waiting for prior $QUALIFIER rollout to finish before republishing." >&2
+      exit 1
+    fi
+  fi
   echo "Publishing invocable LMI version ($QUALIFIER)..."
   aws "${AWS_ARGS[@]}" lambda publish-version \
     --function-name "$FN_NAME" --publish-to LATEST_PUBLISHED >/dev/null
@@ -528,23 +550,25 @@ fi
 
 PUB_READY=0
 FN_STATE="Pending"
+FN_LUS="InProgress"
 for _ in $(seq 1 120); do
-  FN_STATE=$(aws "${AWS_ARGS[@]}" lambda get-function-configuration \
+  PUB_INFO=$(aws "${AWS_ARGS[@]}" lambda get-function-configuration \
     --function-name "$FN_NAME" --qualifier "$QUALIFIER" \
-    --query 'State' --output text 2>/dev/null || echo "Pending")
-  echo "  Published version state: $FN_STATE"
-  if [[ "$FN_STATE" == "Active" ]]; then
+    --query '[State, LastUpdateStatus]' --output text 2>/dev/null || echo "Pending InProgress")
+  read -r FN_STATE FN_LUS <<<"$PUB_INFO"
+  echo "  Published version state: $FN_STATE (LastUpdateStatus: $FN_LUS)"
+  if [[ "$FN_STATE" == "Active" && ( "$FN_LUS" == "Successful" || "$FN_LUS" == "None" ) ]]; then
     PUB_READY=1
     break
   fi
-  [[ "$FN_STATE" == "Failed" ]] && {
+  if [[ "$FN_STATE" == "Failed" || "$FN_LUS" == "Failed" ]]; then
     aws "${AWS_ARGS[@]}" lambda get-function-configuration --function-name "$FN_NAME" --qualifier "$QUALIFIER" >&2
     exit 1
-  }
+  fi
   sleep 5
 done
 if [[ "$PUB_READY" != "1" ]]; then
-  echo "Error: timed out waiting for published version '$FN_NAME:$QUALIFIER' to become Active (last state: $FN_STATE)." >&2
+  echo "Error: timed out waiting for published version '$FN_NAME:$QUALIFIER' to become Active (last state: $FN_STATE / $FN_LUS)." >&2
   exit 1
 fi
 
