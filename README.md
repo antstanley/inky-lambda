@@ -19,6 +19,32 @@ A zero-dependency (only `libc = "0.2"`) hand-fused **Rust + CUDA** inference eng
 | **24 GiB Lambda Cold Init (`16.28 GiB`)** | — | `94.76s` *(Phase 5 w/ flush)* | **`72.00s`** (`2.06s @ 11.3 GiB/s` VRAM + `/tmp` unlinked) | **`-22.76s`** via unlink-before-evict |
 | **Slim Multi-Arch OCI Container** | — | `38.6 MB` compressed | **`40.5 MB` compressed / `164 MB` unpacked** | **~250–375× smaller** than vLLM |
 
+## Architectural Progression (Phases 2b → 5 → 6)
+
+Benchmark tables in this repository compare three major milestones (**BEFORE = Phase 2b**, **AFTER = Phase 5**, and **AFTER = Phase 6**). Phases 1–4 established the initial CUDA port, CUDA Graph decode, and AWS Lambda deployment harness; below are the exact architectural shifts between the three benchmarked milestones:
+
+### Phase 2b — Baseline Single-Stream CUDA Engine (`5e43f72` / `f903698`)
+The baseline end-to-end Rust + CUDA engine running on Spot EC2 and AWS Lambda Managed Instances (GPU):
+* **Fast `B=1` decode:** Dynamic-position CUDA Graph decode with vectorized Q4_K/BF16/KV loads and high-occupancy `k_moe_down` (`118.89 tok/s` on L40S, 1.44× `llama.cpp`), plus FP16 and bit-packed INT8 (`--kv8`) KV caches.
+* **Limitations that motivated Phase 5:**
+  * Scalar prefill attention (`k_attn_b`) and narrow GEMMs capped prompt ingestion at `~1.4–1.7K tok/s`.
+  * Concurrent requests executed serially at `B=1` (an 8-way burst shared `~119 tok/s` total).
+  * Full-file `mmap` weight loading left all `16.28 GiB` in host page cache, crashing `8 GiB` RAM Lambda containers (`InitResourceExhausted`).
+
+### Phase 5 — Tensor-Core Prefill, Orthogonal `WHT-KV4` & Continuous Batching (`e170517` → `4ed0b3b`)
+Removed Phase 2b's prefill, concurrency, KV-footprint, and tight-RAM bottlenecks (informed by [Eriskii/erisinky](https://github.com/Eriskii/erisinky) and [Inkling IKV](https://eriskii.net/research/inkling-ikv)):
+* **Tensor-Core FlashAttention + 64-token prefill GEMM:** Replaced scalar prefill with WMMA `16×16×16` FP16 FlashAttention (`k_attn_wmma`), 8-warp `GM_BN=64` Q4_K GEMMs with cached `WHead` headers, and barrier-free single-warp `k_mix_b` — **2.07×–2.26× faster prefill** (up to `3,467 tok/s`).
+* **Orthogonal `WHT-KV4` 4-bit KV cache (`--kv4`):** Applies a per-KV-head Walsh-Hadamard transform ($H_{128} D_g$) and symmetric 4-bit quantization (`68 B/vec`, **3.76× less KV VRAM** than FP16, 100% greedy parity) while running attention directly in the rotated basis.
+* **Continuous-batched multi-lane decode (`B=2..16`) + batched CUDA Graphs:** Added direct multi-token quantized GEMV (`k_mv_b{4,8,16}`), zero-spill 8-register packed-int8 batched MoE (`k_moe_dir_gu_b` / `k_moe_dir_dn_b`), GPU candidate prefiltering, and cached batched CUDA Graphs — more than **doubling 8-way Lambda cumulative throughput** (`~119 → ~247 tok/s`, and `271 tok/s` at 16 lanes on EC2).
+* **Cgroup-aware streaming VRAM loader:** 4-thread `pread` into double-buffered 64 MiB pinned H2D (**2.1× faster warm VRAM load @ `11.6 GiB/s`**) with automatic streaming `POSIX_FADV_DONTNEED` inside tight container cgroups, enabling **`8 GiB` RAM AWS Lambda containers to load the `16.28 GiB` model with 0 OOM**.
+
+### Phase 6 — 512K Sparse `KvPageWht2`, Zero-Prefill `.ikv` Cartridges & Zero-Copy `SharedPrefix` (`db42268` → `35305f4`)
+Extended the Phase 5 engine from medium-context serving to half-million-token context, zero-prefill context cartridges, and shared-prefix serverless fan-out (detailed in [PHASE6_OUTCOME.md](PHASE6_OUTCOME.md)):
+* **Sparse Paged `KvPageWht2` 256K–1M+ engine (`--sparse`):** Compiles every 128-token full-KV page into a 416-byte index card (8×16-tok WHT-2bit Lloyd-Max key sketches + WHT-4bit background centroids) directly over native `WHT-KV4`. Uses exact 2-pass radix Top-K routing (`top_k=64` sharp pages + `1,024`-tok local window + centroid background), linear-time $O(N/P)$ sparse prefill, and dynamic-position CUDA-Graphed `nsplit=16` sparse decode — scaling to **512K (`476K` tokens) in `4.25 GiB` VRAM** (`1,689 tok/s` prefill, `55.0 tok/s` decode, 8/8 NIAH PASS).
+* **Position-free `.ikv` context cartridges (`pack`, `--ikv`, `--slice`, `INKY_IKV_S3`):** Exploits Inkling 2 Mini's NoPE global layers + 40/48 SWA to pre-compile documents/codebases offline into native `WHT-KV4` cartridges with 8-token offline BOS-stripping, zero-prefill mounting (**65.5×–86.4× faster TTFT** on a 25K codebase), and mid-file hybrid slicing.
+* **Zero-copy `SharedPrefix` cascade attention (`PrefixDesc`):** Mounts an `.ikv` cartridge **once** in VRAM and shares it across all concurrent lanes in both WMMA suffix prefill and batched CUDA-Graphed decode via online log-sum-exp merge — serving **8 concurrent 25K queries (`202K` effective tokens) in `255.6 MiB` total prefix VRAM (`8×` less KV VRAM)** on an `8 GiB` Lambda container (`123 ms` single TTFT, `207.5 tok/s` cumulative decode, 8/8 recall PASS).
+* **Unlink-before-evict Lambda cold-start fix:** Unlinks `/tmp/model.gguf` *before* closing the GGUF mmap/fd so Linux immediately drops all `16.28 GiB` of dirty `s5cmd` page cache without stalling on NVMe writeback — cutting `24 GiB` Lambda cold init from `94.76s` back down to **`72.00s` (`-22.76s`)**.
+
 ## Why Rust + CUDA for AWS Lambda Managed Instances (GPU)?
 
 AWS Lambda Managed Instances with GPU (`g4dn`, `g5`, `g6`, `g6e`) impose strict per-environment boundaries: **1 GPU**, **up to 32 GB system RAM**, **32 GB OCI container image**, **32 GB `/tmp` NVMe**, and **no EFS / S3 Files mount** — while supporting **up to 48 concurrent requests per execution environment** and **Scale-to-Zero**.
@@ -135,6 +161,7 @@ deploy/Dockerfile.lambda Multi-stage ~40.5 MB compressed CUDA OCI container for 
 deploy/lambda/           Dedicated-VPC LMI-GPU deploy.sh & destroy.sh (Scale-to-Zero, SigV4 AcceleratorConfig, --ikv-s3, --sparse)
 deploy/ec2/              Dedicated-VPC Spot GPU launch.sh, terminate.sh, vpc.sh, user-data.sh (8h auto-terminate)
 BENCHMARKS.md            Complete BEFORE & AFTER (Phases 2b, 5, 6) Spot EC2 and AWS Lambda LMI-GPU benchmark report
+PHASE6_OUTCOME.md        Phase 6 engineering write-up: 512K KvPageWht2, .ikv cartridges & live Lambda SharedPrefix
 ```
 
 ## Attribution & License
