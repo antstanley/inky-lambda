@@ -346,10 +346,9 @@ destroy_vpc() {
 
   # 3. Non-main Route Tables (disassociate first)
   local rts
-  # shellcheck disable=SC2016
   rts=$(aws "${AWS_ARGS[@]}" ec2 describe-route-tables \
-    --filters "Name=vpc-id,Values=$vpc_id" \
-    --query 'RouteTables[?!Associations[?Main==`true`]].RouteTableId' --output text)
+    --filters "Name=vpc-id,Values=$vpc_id" --output json \
+    | jq -r '.RouteTables[] | select((.Associations // [] | any(.Main == true)) | not) | .RouteTableId')
   for rt in $rts; do
     local assocs
     # shellcheck disable=SC2016
