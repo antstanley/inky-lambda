@@ -785,22 +785,15 @@ extern "C" __global__ void k_moe_dir_dn_b(DevPtrs D, MoeGemmArgs a) {
     float sumf[8] = {0,0,0,0,0,0,0,0};
 
     for (int ib = lane; ib < nb; ib += 32) {
-        float4 wv[8];
+        // Pack all 32 int8 weights into just 8 uint32 registers (saves 24 regs -> 2x occupancy!)
+        uint32_t qv[8];
         float d;
         if (a.wtype == 8u) {
             const block_q8_0* bq = (const block_q8_0*)rowp + ib;
             d = half_bits_to_f32(bq->d);
             const uint8_t* qp = (const uint8_t*)bq->qs;
             #pragma unroll
-            for (int i = 0; i < 8; ++i) {
-                const uint32_t w = ld_u32(qp + 4 * i);
-                wv[i] = make_float4(
-                    (float)(int8_t)( w        & 0xFFu),
-                    (float)(int8_t)((w >>  8) & 0xFFu),
-                    (float)(int8_t)((w >> 16) & 0xFFu),
-                    (float)(int8_t)((w >> 24) & 0xFFu)
-                );
-            }
+            for (int i = 0; i < 8; ++i) qv[i] = ld_u32(qp + 4 * i);
         } else {
             const block_q5_0* bq = (const block_q5_0*)rowp + ib;
             d = half_bits_to_f32(bq->d);
@@ -808,32 +801,29 @@ extern "C" __global__ void k_moe_dir_dn_b(DevPtrs D, MoeGemmArgs a) {
             const uint8_t* qs = bq->qs;
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint32_t hl = qh >> (4 * i);
-                const uint32_t hh = qh >> (4 * i + 16);
                 const uint32_t qw = ld_u32(qs + 4 * i);
-                const uint8_t q0 = (uint8_t)( qw        & 0xFFu);
-                const uint8_t q1 = (uint8_t)((qw >>  8) & 0xFFu);
-                const uint8_t q2 = (uint8_t)((qw >> 16) & 0xFFu);
-                const uint8_t q3 = (uint8_t)((qw >> 24) & 0xFFu);
-                wv[i] = make_float4(
-                    (float)((int)((q0 & 0xF) | (((hl >> 0) & 1u) << 4)) - 16),
-                    (float)((int)((q1 & 0xF) | (((hl >> 1) & 1u) << 4)) - 16),
-                    (float)((int)((q2 & 0xF) | (((hl >> 2) & 1u) << 4)) - 16),
-                    (float)((int)((q3 & 0xF) | (((hl >> 3) & 1u) << 4)) - 16)
-                );
-                wv[4 + i] = make_float4(
-                    (float)((int)((q0 >> 4)  | (((hh >> 0) & 1u) << 4)) - 16),
-                    (float)((int)((q1 >> 4)  | (((hh >> 1) & 1u) << 4)) - 16),
-                    (float)((int)((q2 >> 4)  | (((hh >> 2) & 1u) << 4)) - 16),
-                    (float)((int)((q3 >> 4)  | (((hh >> 3) & 1u) << 4)) - 16)
-                );
+                const uint32_t n0 = qw & 0x0F0F0F0Fu;
+                const uint32_t h0 = (((qh >> (4 * i)) & 0xFu) * 0x00204081u) & 0x01010101u;
+                qv[i] = n0 | ((0x01010101u - h0) * 0xF0u);
+                const uint32_t n1 = (qw >> 4) & 0x0F0F0F0Fu;
+                const uint32_t h1 = (((qh >> (16 + 4 * i)) & 0xFu) * 0x00204081u) & 0x01010101u;
+                qv[4 + i] = n1 | ((0x01010101u - h1) * 0xF0u);
             }
         }
         for (uint32_t t = 0; t < cnt; ++t) {
             const float4* xp = (const float4*)(X + (uint64_t)(as0 + t) * a.K + (uint64_t)ib * 32u);
             float s = 0.0f;
             #pragma unroll
-            for (int i = 0; i < 8; ++i) s += dot4(xp[i], wv[i]);
+            for (int i = 0; i < 8; ++i) {
+                const uint32_t w = qv[i];
+                const float4 wf = make_float4(
+                    (float)(int8_t)( w        & 0xFFu),
+                    (float)(int8_t)((w >>  8) & 0xFFu),
+                    (float)(int8_t)((w >> 16) & 0xFFu),
+                    (float)(int8_t)((w >> 24) & 0xFFu)
+                );
+                s += dot4(xp[i], wf);
+            }
             sumf[t] += s * d;
         }
     }

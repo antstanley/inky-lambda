@@ -42,6 +42,7 @@ MAX_ENVS=1
 MIN_ENVS=0
 TIMEOUT_S=900
 KV8=0
+KV4=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -61,6 +62,7 @@ while [[ $# -gt 0 ]]; do
     --max-envs)        MAX_ENVS="$2"; shift 2 ;;
     --min-envs)        MIN_ENVS="$2"; shift 2 ;;
     --kv8)             KV8=1; shift ;;
+    --kv4)             KV4=1; shift ;;
     -h|--help)
       sed -n '2,20p' "$0"
       exit 0 ;;
@@ -207,11 +209,13 @@ CP_FN_CFG=$(jq -n \
 ENV_JSON=$(jq -n \
   --arg s3 "$MODEL_S3" \
   --arg kv8 "$KV8" \
+  --arg kv4 "$KV4" \
   '{Variables: {
       INKY_MODEL_S3: $s3,
       INKY_MODEL_PATH: "/tmp/model.gguf",
       INKY_CTX: "8192",
       INKY_KV8: $kv8,
+      INKY_KV4: $kv4,
       INKY_EFFORT: "low"
    }}')
 

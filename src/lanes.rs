@@ -273,8 +273,10 @@ pub fn spawn_scheduler(
         let mut eng = Engine::load_with(&model_path, max_ctx, kv_mode);
         let tk = Tokenizer::load(&eng.g);
         // Unmap GGUF + close fd now that weights are in VRAM and tokenizer is in RAM
-        // (frees page cache and lets Lambda reclaim /tmp/model.gguf immediately).
-        eng.g.release_backing();
+        // (only evict OS page cache inside Lambda or when explicitly requested so local EC2 reloads stay warm).
+        let evict = std::env::var("AWS_LAMBDA_RUNTIME_API").is_ok()
+            || std::env::var("INKY_DROP_PAGE_CACHE").is_ok();
+        eng.g.release_backing(evict);
         let vram_load_ms = t_load.elapsed().as_secs_f64() * 1e3;
 
         // Allocate `max_lanes` VRAM-resident lane states (each starts at ~6 MiB KV+conv).

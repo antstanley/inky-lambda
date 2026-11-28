@@ -470,8 +470,10 @@ impl Gguf {
 
     /// Unmap the GGUF file and close its fd after weights + tokenizer have been loaded,
     /// allowing `/tmp/model.gguf` to be unlinked and immediately reclaiming container disk/page cache.
-    pub fn release_backing(&mut self) {
-        self.advise_dontneed();
+    pub fn release_backing(&mut self, evict_page_cache: bool) {
+        if evict_page_cache {
+            self.advise_dontneed();
+        }
         if !self.map.is_null() && self.map_len > 0 {
             unsafe {
                 libc::munmap(self.map as *mut _, self.map_len);

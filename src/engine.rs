@@ -5,6 +5,7 @@
 use crate::cuda::*;
 use crate::gguf::*;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 pub const E: usize = 2304;
@@ -1000,6 +1001,15 @@ struct GraphKey {
     loopcd_adaptive: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BatchGraphKey {
+    b: usize,
+    nsplit: usize,
+    act_ptr: u64,
+    blogits_ptr: u64,
+    any_sampled: bool,
+}
+
 /// Isolated per-lane GPU sequence state (KV caches, short-conv history, token tape, CUDA Graph).
 /// Multiple lanes share a single Engine's quantized weights in VRAM and swap in O(1) with zero copies.
 pub struct LaneState {
@@ -1023,6 +1033,7 @@ pub struct Engine {
     kv_swa: RefCell<Buf>,
     kv_full: RefCell<Buf>,
     decode_graph: RefCell<Option<(GraphKey, CudaGraph)>>,
+    batch_graphs: RefCell<HashMap<BatchGraphKey, CudaGraph>>,
     use_graph: bool,
     swa_cap: Cell<usize>,
     full_cap: Cell<usize>,
@@ -1302,6 +1313,7 @@ impl Engine {
             kv_swa: RefCell::new(kv_swa),
             kv_full: RefCell::new(kv_full),
             decode_graph: RefCell::new(None),
+            batch_graphs: RefCell::new(HashMap::new()),
             use_graph: std::env::var("INK_NO_GRAPH").is_err(),
             swa_cap: Cell::new(cap0),
             full_cap: Cell::new(cap0),
@@ -1497,6 +1509,7 @@ impl Engine {
 
     fn realloc_act(&self, bytes: usize) {
         self.decode_graph.borrow_mut().take();
+        self.batch_graphs.borrow_mut().clear();
         let nb = self.gpu.buffer(bytes);
         self.gpu
             .copy_d2d_async(&self.act.borrow(), 0, &nb, 0, self.ar.total as usize * 4);
@@ -2769,84 +2782,107 @@ impl Engine {
             self.gpu.upload_at(&self.ctr, 304 * 4, temp_bytes);
         }
 
-        // 3. Embed all B tokens simultaneously
-        let ba = self.ba.get();
-        let ea = EmbedArgs {
-            emb_lo: self.tok_embd.off as u32,
-            emb_hi: (self.tok_embd.off >> 32) as u32,
-            row_bytes: self.tok_embd.row_bytes,
-            norm_off: self.tok_norm,
-            out0: ba.vec(0),
-            out1: ba.vec(0),
-            tok_index: 0,
-            eps: self.eps,
-        };
-        self.go(C_EMBED, "k_embed_lanes", self.kv_swa.borrow().ptr, &ea, (b, 1, 1), 256);
-
-        // 4. 48 virtual looped transformer layers
-        let mut va = VecAlloc { next: 1, n: B_NVEC };
-        let mut blocks: Vec<usize> = Vec::new();
-        let mut cur = 0usize;
-
-        for ip in 0..LOOP_START {
-            cur = self.layer_lanes(b, nsplit, ip, ip, cur, &mut blocks, None, &mut va, &[]);
-        }
-        let prelude = cur;
-        let prelude_blocks = blocks.clone();
-        let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
-            if pass > 0 {
-                cur = prelude;
-                blocks = prelude_blocks.clone();
-            }
-            let msg = if pass > 0 { Some(bank) } else { None };
-            let pinned: Vec<usize> = {
-                let mut p = vec![prelude];
-                if pass > 0 {
-                    p.push(bank.0);
-                    p.push(bank.1);
-                }
-                p
-            };
-            for ip in LOOP_START..LOOP_END {
-                cur = self.layer_lanes(b, nsplit, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
-            }
-            bank = (blocks[prelude_blocks.len() + 1], cur);
-        }
-        for ip in LOOP_END..N_PHYS {
-            cur = self.layer_lanes(b, nsplit, ip, ip, cur, &mut blocks, None, &mut va, &[]);
-        }
-
-        // 5. Output mix + single-pass batched LM Head + GPU argmax & optional candidate prefilter
-        let mut st: Vec<u32> = blocks.iter().map(|&v| ba.vec(v)).collect();
-        st.push(ba.vec(cur));
-        let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ba.fin], &[self.output_norm as i32], E as u32);
-        self.mix_t(C_OMIX, &[j], b);
-        self.mv_b(C_LMHEAD, &[Self::gseg(&self.output, ba.fin, 0)], b, Some(blogits_ptr));
-
-        let nparts = 128u32;
-        let am = ArgmaxArgs {
-            logits_off: 0,
-            n: self.n_vocab as u32,
-            part_off: self.ar.part,
-            nparts,
-            out_index: 0,
-            pad: [self.n_vocab_pad as u32, 0, 0],
-        };
-        self.go(C_ARGMAX, "k_argmax1_b", blogits_ptr, &am, (nparts as usize, b, 1), 1024);
-        self.go(C_ARGMAX, "k_argmax2_b", blogits_ptr, &am, (1, b, 1), 32);
-
         let cand_off = self.ar.part + 4096;
-        if any_sampled {
-            let sf = SampleFilterArgs {
-                logits_off: 0,
-                stride: self.n_vocab_pad as u32,
-                n: self.n_vocab as u32,
-                cand_off,
-                softcap: self.softcap,
-                pad: [0; 3],
+        let encode_batch_body = || {
+            // 3. Embed all B tokens simultaneously
+            let ba = self.ba.get();
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32,
+                emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes,
+                norm_off: self.tok_norm,
+                out0: ba.vec(0),
+                out1: ba.vec(0),
+                tok_index: 0,
+                eps: self.eps,
             };
-            self.go(C_ARGMAX, "k_sample_filter", blogits_ptr, &sf, (128, b, 1), 256);
+            self.go(C_EMBED, "k_embed_lanes", self.kv_swa.borrow().ptr, &ea, (b, 1, 1), 256);
+
+            // 4. 48 virtual looped transformer layers
+            let mut va = VecAlloc { next: 1, n: B_NVEC };
+            let mut blocks: Vec<usize> = Vec::new();
+            let mut cur = 0usize;
+
+            for ip in 0..LOOP_START {
+                cur = self.layer_lanes(b, nsplit, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            }
+            let prelude = cur;
+            let prelude_blocks = blocks.clone();
+            let mut bank = (0usize, 0usize);
+            for pass in 0..N_PASS {
+                if pass > 0 {
+                    cur = prelude;
+                    blocks = prelude_blocks.clone();
+                }
+                let msg = if pass > 0 { Some(bank) } else { None };
+                let pinned: Vec<usize> = {
+                    let mut p = vec![prelude];
+                    if pass > 0 {
+                        p.push(bank.0);
+                        p.push(bank.1);
+                    }
+                    p
+                };
+                for ip in LOOP_START..LOOP_END {
+                    cur = self.layer_lanes(b, nsplit, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned);
+                }
+                bank = (blocks[prelude_blocks.len() + 1], cur);
+            }
+            for ip in LOOP_END..N_PHYS {
+                cur = self.layer_lanes(b, nsplit, ip, ip, cur, &mut blocks, None, &mut va, &[]);
+            }
+
+            // 5. Output mix + single-pass batched LM Head + GPU argmax & optional candidate prefilter
+            let mut st: Vec<u32> = blocks.iter().map(|&v| ba.vec(v)).collect();
+            st.push(ba.vec(cur));
+            let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ba.fin], &[self.output_norm as i32], E as u32);
+            self.mix_t(C_OMIX, &[j], b);
+            self.mv_b(C_LMHEAD, &[Self::gseg(&self.output, ba.fin, 0)], b, Some(blogits_ptr));
+
+            let nparts = 128u32;
+            let am = ArgmaxArgs {
+                logits_off: 0,
+                n: self.n_vocab as u32,
+                part_off: self.ar.part,
+                nparts,
+                out_index: 0,
+                pad: [self.n_vocab_pad as u32, 0, 0],
+            };
+            self.go(C_ARGMAX, "k_argmax1_b", blogits_ptr, &am, (nparts as usize, b, 1), 1024);
+            self.go(C_ARGMAX, "k_argmax2_b", blogits_ptr, &am, (1, b, 1), 32);
+
+            if any_sampled {
+                let sf = SampleFilterArgs {
+                    logits_off: 0,
+                    stride: self.n_vocab_pad as u32,
+                    n: self.n_vocab as u32,
+                    cand_off,
+                    softcap: self.softcap,
+                    pad: [0; 3],
+                };
+                self.go(C_ARGMAX, "k_sample_filter", blogits_ptr, &sf, (128, b, 1), 256);
+            }
+        };
+
+        let graph_ok = cfg!(cuda_enabled)
+            && self.use_graph
+            && self.skip.get() == 0
+            && self.stop.get() == usize::MAX;
+        if graph_ok {
+            let key = BatchGraphKey {
+                b,
+                nsplit,
+                act_ptr: self.act.borrow().ptr,
+                blogits_ptr,
+                any_sampled,
+            };
+            let mut map = self.batch_graphs.borrow_mut();
+            let g = map
+                .entry(key)
+                .or_insert_with(|| self.gpu.capture_graph(encode_batch_body));
+            g.launch(&self.gpu);
+        } else {
+            encode_batch_body();
         }
 
         // 6. Single tiny D2H readback of ctr[256..304] (192 bytes total for all B lanes!)
