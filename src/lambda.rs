@@ -40,9 +40,9 @@ pub fn ensure_model_local(model_path: &str, s3_uri: Option<&str>) -> Result<(Str
             .args([
                 "cp",
                 "--concurrency",
-                "32",
+                "16",
                 "--part-size",
-                "64",
+                "32",
                 uri,
                 model_path,
             ])
@@ -500,7 +500,7 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv8_flag: boo
         }
     };
 
-    let (handle, _gpu_thread) = match spawn_scheduler(local_path, ctx, kv8, max_conc, s3_ms) {
+    let (handle, _gpu_thread) = match spawn_scheduler(local_path.clone(), ctx, kv8, max_conc, s3_ms) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("[inky-lambda] GPU init error: {e}");
@@ -508,6 +508,15 @@ pub fn run_lambda_runtime(default_model: &str, default_ctx: usize, kv8_flag: boo
             std::process::exit(1);
         }
     };
+    // Weights are now 100% resident in GPU VRAM and Gguf fd/mmap is closed: unlink the
+    // downloaded /tmp/model.gguf to reclaim ~16 GiB of NVMe ephemeral storage for KV/IKV!
+    if s3_uri.is_some() && s3_ms > 0.0 {
+        if let Err(e) = std::fs::remove_file(&local_path) {
+            eprintln!("[inky-lambda] note: could not unlink {local_path}: {e}");
+        } else {
+            eprintln!("[inky-lambda] unlinked {local_path} (weights resident in VRAM; /tmp reclaimed)");
+        }
+    }
 
     eprintln!(
         "[inky-lambda] Lambda runtime ready in {:.2}s | GPU={} | max_concurrency={} | ctx={} | kv8={}",

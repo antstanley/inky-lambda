@@ -146,7 +146,7 @@ impl Drop for MmapGuard {
 }
 
 pub struct Gguf {
-    _file: File,
+    _file: Option<File>,
     pub map: *mut u8,
     pub map_len: usize,
     pub file_len: usize,
@@ -398,7 +398,7 @@ impl Gguf {
         let map_len_val = guard.map_len;
         std::mem::forget(guard);
         Ok(Gguf {
-            _file: file,
+            _file: Some(file),
             map: map_ptr,
             map_len: map_len_val,
             file_len,
@@ -445,8 +445,47 @@ impl Gguf {
         unsafe { std::slice::from_raw_parts(self.map.add(start), len) }
     }
 
+    /// Raw file descriptor for direct `pread` + `POSIX_FADV_DONTNEED` streaming into VRAM.
+    pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
+        self._file
+            .as_ref()
+            .expect("GGUF backing file already released")
+            .as_raw_fd()
+    }
+
+    /// Advise the OS kernel to evict cached file pages (prevents container cgroup OOM on Lambda).
+    pub fn advise_dontneed(&self) {
+        if !self.map.is_null() && self.map_len > 0 {
+            unsafe {
+                libc::madvise(self.map as *mut _, self.map_len, libc::MADV_DONTNEED);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(ref f) = self._file {
+            unsafe {
+                libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            }
+        }
+    }
+
+    /// Unmap the GGUF file and close its fd after weights + tokenizer have been loaded,
+    /// allowing `/tmp/model.gguf` to be unlinked and immediately reclaiming container disk/page cache.
+    pub fn release_backing(&mut self) {
+        self.advise_dontneed();
+        if !self.map.is_null() && self.map_len > 0 {
+            unsafe {
+                libc::munmap(self.map as *mut _, self.map_len);
+            }
+            self.map = std::ptr::null_mut();
+            self.map_len = 0;
+        }
+        self._file = None;
+    }
+
     /// Raw slice of the entire mapped file (useful for chunked GPU weight upload).
+    #[allow(dead_code)]
     pub fn raw_slice(&self) -> &[u8] {
+        assert!(!self.map.is_null(), "GGUF mmap already released");
         unsafe { std::slice::from_raw_parts(self.map, self.file_len) }
     }
 }

@@ -82,6 +82,8 @@ pub const KERNELS: &[&str] = &[
     "k_kvcopy",
     "k_kvprep_b",
     "k_attn_b",
+    "k_attn_wmma",
+    "k_mix_b",
     "k_ctrl_apply_b",
 ];
 
@@ -1088,7 +1090,8 @@ impl Engine {
         }
 
         let t_up = std::time::Instant::now();
-        let w = gpu.buffer_streamed(g.raw_slice());
+        let w = gpu.buffer_streamed_fd(g.raw_fd(), g.file_len);
+        g.advise_dontneed();
         let up_s = t_up.elapsed().as_secs_f64().max(1e-6);
         pb.data.extend(std::iter::repeat(0u8).take(128 * NREL * 4));
         let pbuf = gpu.buffer_with(&pb.data);
@@ -1445,9 +1448,11 @@ impl Engine {
             ..Default::default()
         };
         for (i, &j) in jobs.iter().enumerate() {
-            ma.jobs[i] = j;
+            let mut jj = j;
+            jj.ntok = t as u32;
+            ma.jobs[i] = jj;
         }
-        self.go(cls, "k_mix", self.kv_swa.borrow().ptr, &ma, (jobs.len(), t, 1), 768);
+        self.go(cls, "k_mix_b", self.kv_swa.borrow().ptr, &ma, (t.div_ceil(4), jobs.len(), 1), 128);
     }
 
     fn mix_job(&self, states: &[usize], q_off: i32, n_q: u32, outs: &[u32], norms: &[i32]) -> MixJob {
@@ -2266,7 +2271,7 @@ impl Engine {
         let su_v = StateArgs { x_off: b.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
         self.go(C_KVPREP, "k_state_upd", kv_ptr, &su_v, (NKV * HD / 256, 1, 1), 256);
 
-        // ---- Causal batched attention
+        // ---- Causal batched attention (CUDA WMMA Tensor-Core FlashAttention!)
         let aa = AttnBArgs {
             t: tt,
             p0: p0 as u32,
@@ -2285,7 +2290,11 @@ impl Engine {
             kpos0,
             pad: 0,
         };
-        self.go(C_ATTN, "k_attn_b", kv_ptr, &aa, (t.div_ceil(8), NKV, 1), 128);
+        if std::env::var("INK_SCALAR_ATTN").is_ok() {
+            self.go(C_ATTN, "k_attn_b", kv_ptr, &aa, (t.div_ceil(8), NKV, 1), 128);
+        } else {
+            self.go(C_ATTN, "k_attn_wmma", kv_ptr, &aa, (t.div_ceil(16), NH, 1), 128);
+        }
 
         // ---- Output projection + post-conv + residual
         self.gemm(C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
