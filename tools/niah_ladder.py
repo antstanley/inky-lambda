@@ -167,6 +167,8 @@ def http_query(url: str, payload_obj: dict, timeout_s: int = 1800) -> tuple[int,
         except Exception:
             body = {"error": raw}
         return e.code, body, time.time() - t0
+    except Exception as e:
+        return 0, {"error": f"{type(e).__name__}: {e}"}, time.time() - t0
 
 
 def cli_query(
@@ -315,7 +317,8 @@ def main():
     ap.add_argument("--depths", default="0.35", help="Comma-separated needle depths in (0,1), e.g. 0.15,0.50,0.85")
     ap.add_argument("--fill-ratio", type=float, default=0.94, help="Fraction of rung target to fill with tokens")
     ap.add_argument("--max-tokens", type=int, default=128)
-    ap.add_argument("--max-wall-s", type=float, default=820.0, help="Stop before exceeding this wall time (default 820s for 900s Lambda)")
+    ap.add_argument("--max-wall-s", type=float, default=820.0, help="Stop before exceeding this wall time (0 = unlimited; default 820s for 900s Lambda)")
+    ap.add_argument("--http-timeout-s", type=int, default=7200, help="HTTP request read timeout in seconds for --target http (default 7200s)")
     ap.add_argument("--keep-going", action="store_true", help="Continue remaining rungs after a failure")
     # Lambda options
     ap.add_argument("--region", default="us-east-1")
@@ -358,7 +361,7 @@ def main():
             break
 
         desired_toks = min(int(target_ctx * args.fill_ratio), (deployed_max_ctx or target_ctx) - args.max_tokens - 128)
-        if last_pf_tok_s > 0 and args.target == "lambda":
+        if last_pf_tok_s > 0 and args.target == "lambda" and args.max_wall_s > 0:
             est_s = desired_toks / last_pf_tok_s + 15.0
             if est_s > args.max_wall_s:
                 print(
@@ -411,7 +414,7 @@ def main():
                     if meta.get("FunctionError") or meta.get("_cli_error"):
                         err_msg = str(body.get("errorMessage") or body.get("error") or meta.get("FunctionError"))
                 elif args.target == "http":
-                    st, body, wall_s = http_query(args.url, req_payload)
+                    st, body, wall_s = http_query(args.url, req_payload, timeout_s=args.http_timeout_s)
                     if st != 200:
                         err_msg = f"HTTP {st}: {body.get('error', body)}"
                 else:
@@ -461,6 +464,17 @@ def main():
                 "answer_preview": (body.get("text", "") if isinstance(body, dict) else "")[:140],
             }
             rows.append(row)
+            # Flush incremental results after every rung so long Spot runs never lose progress
+            if args.out_md:
+                tmp_md = args.out_md + ".tmp"
+                with open(tmp_md, "w") as f:
+                    f.write(format_markdown(rows, info))
+                os.replace(tmp_md, args.out_md)
+            if args.out_json:
+                tmp_js = args.out_json + ".tmp"
+                with open(tmp_js, "w") as f:
+                    json.dump({"info": info, "rows": rows}, f, indent=2)
+                os.replace(tmp_js, args.out_json)
             status_str = "PASS" if passed else f"FAIL ({err_msg or 'needle missed'})"
             print(
                 f"   [{status_str}] tok={prompt_toks:,} | pf={pf_tok_s:,.1f} tok/s ({pf_s:.1f}s) | "
@@ -471,7 +485,7 @@ def main():
             if not passed and not args.keep_going:
                 stop_all = True
                 break
-            if wall_s >= args.max_wall_s:
+            if args.max_wall_s > 0 and wall_s >= args.max_wall_s:
                 print(f"[stop] Rung {tier} wall time ({wall_s:.1f}s) reached --max-wall-s ({args.max_wall_s:.0f}s).")
                 stop_all = True
                 break
