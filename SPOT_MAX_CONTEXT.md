@@ -1,12 +1,12 @@
-# Maximizing Context on Spot GPU EC2 (`g6e.xlarge`, Local NVMe SSD): 3.0M–3.25M+ Token NIAH Ladder to the Physical L40S VRAM Ceiling
+# Maximizing Context on Spot GPU EC2 (`g6e.xlarge`, Local NVMe SSD): 3.25M-Token NIAH Ladder to 99.4% of Physical L40S VRAM
 
 This report documents the bare-metal **AWS Spot EC2 (`g6e.xlarge`, NVIDIA L40S 48 GiB + 232.8 GiB Local NVMe SSD)** follow-up to our [AWS Lambda Managed Instances GPU max-context study](LAMBDA_MAX_CONTEXT.md).
 
 On AWS Lambda, `inky-lambda` passed `1,150,045` tokens (`1.15M`) in `821.7s` with **`17.78 GiB` of GPU VRAM still unused** — proving that **Lambda's hard `900s` invocation timeout**, not GPU VRAM, capped single-call raw prefill at `~1.15M–1.225M` tokens. Moving the exact same `WHT-KV4` + `KvPageWht2` sparse engine onto a **Spot `g6e.xlarge` with no invocation timeout and local NVMe instance storage** allowed us to:
 
 1. **Benchmark local NVMe SSD model loading vs Lambda S3 cold start:** loading the `16.28 GiB` `Inkling-2-Mini-Q4_K_M.gguf` directly from local NVMe (`/opt/dlami/nvme`, `449 MB/s` raw `O_DIRECT`) cuts cold start from `72.6s` (Lambda S3) to **`45.44s` (`-27.2s`, `1.60×` faster)** with zero S3 transfer, and **`1.71s` (`11.6 GiB/s`, `42.5×` faster)** from warm Linux page cache.
-2. **Pass 8/8 (100%) Needle-in-a-Haystack (NIAH) recall all the way to `3,019,894` tokens (`3.0M`)** on a **single 48 GiB L40S GPU** (`806.1 tok/s` prefill, `15.67 tok/s` decode, `25.16 GiB` KV+index VRAM, `2.38 GiB` free VRAM) — a context length whose FP16 KV cache alone would require **`92.32 GiB`** (larger than an entire 80 GiB A100/H100!).
-3. **Empirically saturate >99.4% of all usable L40S VRAM (`45,195 / 45,461 MiB` live `nvidia-smi` at `3.25M` tokens)** and pin down the exact physical **`CUDA_ERROR_OUT_OF_MEMORY` cliff at `3.33M` tokens**.
+2. **Pass 9/9 (100%) Needle-in-a-Haystack (NIAH) recall all the way to `3,249,964` tokens (`3.25M`)** on a **single 48 GiB L40S GPU** (`774.0 tok/s` prefill, `14.73 tok/s` decode, `27.02 GiB` KV+index VRAM, `0.51 GiB` free post-prefill) — a context length whose FP16 KV cache alone would require **`99.34 GiB`** (**more than 2× the entire physical VRAM of an L40S and >1.24× an entire 80 GiB H100/A100!**).
+3. **Empirically saturate `99.41%` of all usable L40S VRAM (`45,195 / 45,461 MiB` live `nvidia-smi` during `3.25M` prefill)** and pin down the exact physical **`CUDA_ERROR_OUT_OF_MEMORY` cliff at `3.33M` tokens**.
 
 ---
 
@@ -14,13 +14,14 @@ On AWS Lambda, `inky-lambda` passed `1,150,045` tokens (`1.15M`) in `821.7s` wit
 
 | Metric | AWS Lambda LMI-GPU (`g6e.xlarge`, L40S) | **Spot EC2 `g6e.xlarge` (L40S + Local NVMe SSD)** | Comparison / Takeaway |
 | :--- | :--- | :--- | :--- |
-| **Max Verified Single-Call Context (NIAH PASS)** | `1,150,045` tokens (`1.15M`, `821.7s`) | **`3,019,894` tokens (`3.0M`) verified** *(+ `3.25M` in progress @ `99.41%` VRAM)* | **2.63× longer context** (up to **2.83×** at `3.25M`), zero timeout wall |
-| **FP16 KV Equivalent at Max Verified Context** | `35.25 GiB` (`1.15M`) | **`92.32 GiB` (`3.0M`)** / `99.34 GiB` (`3.25M`) | Exceeds an entire **80 GiB H100/A100** for KV alone — fits on 1× 48 GiB L40S! |
-| **KV + Sparse Index VRAM (`WHT-KV4` + `KvPageWht2`)** | `9.77 GiB` (`17.78 GiB` free @ `1.15M`) | **`25.16 GiB` (`2.38 GiB` free @ `3.0M`)**; `45,195 / 45,461 MiB` peak @ `3.25M` | **3.67× smaller than FP16**; exact `8.500 KiB/tok` linear slope, zero 2× spike |
+| **Max Verified Single-Call Context (NIAH PASS)** | `1,150,045` tokens (`1.15M`, `821.7s`) | **`3,249,964` tokens (`3.25M`, `70.0m`)** | **2.83× longer context**, **9/9 (100%) exact recall** (`64K → 3.25M`), zero timeout wall |
+| **FP16 KV Equivalent at Max Verified Context** | `35.25 GiB` (`1.15M`) | **`99.34 GiB` (`3.25M`)** (`92.32 GiB` @ `3.0M`) | **>1.24× an entire 80 GiB H100/A100** for KV alone — fits on 1× 48 GiB L40S! |
+| **KV + Sparse Index VRAM (`WHT-KV4` + `KvPageWht2`)** | `9.77 GiB` (`17.78 GiB` free @ `1.15M`) | **`27.02 GiB`** (`0.51 GiB` free post-PF; **`45,195 / 45,461 MiB` [`99.41%`]** peak live) | **3.68× smaller than FP16**; exact `8.500 KiB/tok` linear slope, zero 2× spike |
+| **Decode Throughput at Max Context** | `38.23 tok/s` (`1.15M`) | **`14.73 tok/s` (`3.25M`)** / `15.67 tok/s` (`3.0M`) | Still ~3× human reading speed over **3.25 million tokens** on one GPU |
 | **Empirical Physical VRAM OOM Cliff** | *(unreachable due to 900s timeout)* | **`3.33M` tokens (`max_ctx=3,358,720`)** | Tripped `cuMemAlloc(698613760): CUDA_ERROR_OUT_OF_MEMORY` on `666.2 MiB` sparse index |
 | **Cold Model Load (`16.28 GiB` → VRAM)** | `72.6s` (`66.95s` S3 + `5.66s` VRAM) | **`45.44s`** (`drop_caches=3`, `0.36 GiB/s` local NVMe SSD) | **`-27.2s` (`1.60×`) faster** than Lambda S3; `45.47s` with `INKY_DROP_PAGE_CACHE=1` |
 | **Warm Restart Model Load (Page Cache → VRAM)** | *(warm container stays loaded)* | **`1.71s` (`11.6 GiB/s` PCIe Gen4 H2D)** | **`42.5×` faster** than Lambda cold start across process restarts |
-| **Hardware Bottleneck** | **AWS Lambda `900s` timeout** (`~1.225M` ceiling) | **44.39 GiB L40S VRAM** (`~3.25M–3.285M` ceiling) | Spot removes timeout & 6 MB payload limits; Lambda `.ikv` bridges gap for static corpora |
+| **Hardware Bottleneck** | **AWS Lambda `900s` timeout** (`~1.225M` ceiling) | **44.39 GiB L40S VRAM** (`3.25M` PASS / `3.33M` OOM) | Spot removes timeout & 6 MB payload limits; Lambda `.ikv` bridges gap for static corpora |
 
 ---
 
@@ -46,7 +47,7 @@ On AWS Lambda, `inky-lambda` passed `1,150,045` tokens (`1.15M`) in `821.7s` wit
 
 ---
 
-## 3. Live Spot EC2 Results: `64K → 3.0M` Incremental NIAH Ladder (+ `3.25M` Saturation & `3.33M` OOM Cliff)
+## 3. Live Spot EC2 Results: `64K → 3.25M` Incremental NIAH Ladder (+ `3.33M` OOM Cliff)
 
 All rungs tested at **`depth = 35%`** (deep inside the sparse-retrieved far zone), `temperature = 0.0` (greedy), `effort = "none"`, `max_tokens = 128`, `wht_kv4` + `sparse=True` (`KvPageWht2`: `page_toks=128`, `top_k=64` sharp far pages + `1,024`-tok local window + `2` pinned pages + WHT-4bit background centroids):
 
@@ -56,56 +57,57 @@ All rungs tested at **`depth = 35%`** (deep inside the sparse-retrieved far zone
 | **256K** | `35%` | `251,727` | `0.62 MB` | `512` | `1,645.8 tok/s` (`153.0s`) | `68.64 tok/s` | `154.7s` | `2.72 GiB` (`2,784 MiB`) | `24.82 GiB` (`25,413 MiB`) | `7.84 GiB` | **PASS** (`FIRMWARE-256K-D35-6E86`) |
 | **512K** | `35%` | `503,304` | `1.25 MB` | `512` | `1,499.3 tok/s` (`335.7s`) | `52.63 tok/s` | `337.7s` | `4.76 GiB` (`4,872 MiB`) | `22.78 GiB` (`23,325 MiB`) | `15.52 GiB` | **PASS** (`FIRMWARE-512K-D35-49E2`) |
 | **1M** | `35%` | `1,006,662` | `2.49 MB` | `512` | `1,278.3 tok/s` (`787.5s`) | `35.81 tok/s` | `790.9s` | `8.84 GiB` (`9,050 MiB`) | `18.70 GiB` (`19,147 MiB`) | `30.88 GiB` *(>L40S free)* | **PASS** (`FIRMWARE-1M-D35-3E85`) |
-| **1.50M** | `35%` | **`1,509,926`** | `3.74 MB` | `512` | **`1,114.5 tok/s`** (`22.6m`) | **`27.18 tok/s`** | `1,359.4s` | **`12.92 GiB`** (`13,227 MiB`) | `14.62 GiB` (`14,969 MiB`) | `46.24 GiB` *(>L40S)* | **PASS** (`FIRMWARE-1.50M-D35-EA92`) |
-| **2M** | `35%` | **`2,013,253`** | `4.99 MB` | `512` | **`988.3 tok/s`** (`34.0m`) | **`21.84 tok/s`** | `2,042.8s` | **`17.00 GiB`** (`17,406 MiB`) | `10.54 GiB` (`10,791 MiB`) | `61.60 GiB` *(>L40S)* | **PASS** (`FIRMWARE-2M-D35-3B6B`) |
-| **2.50M** | `35%` | **`2,516,583`** | `6.23 MB` | `512` | **`888.1 tok/s`** (`47.2m`) | **`18.25 tok/s`** | `2,839.8s` | **`21.08 GiB`** (`21,583 MiB`) | `6.46 GiB` (`6,613 MiB`) | `76.96 GiB` *(~H100)* | **PASS** (`FIRMWARE-2.50M-D35-C0E3`) |
-| **3M** | `35%` | **`3,019,894`** | `7.48 MB` | `512` | **`806.1 tok/s`** (`62.4m`) | **`15.67 tok/s`** | `3,752.9s` | **`25.16 GiB`** (`25,761 MiB`) | **`2.38 GiB`** (`2,435 MiB`) | **`92.32 GiB`** *(>80G H100!)* | **PASS** (`FIRMWARE-3M-D35-212A`) |
-| **3.25M** | `35%` | *~3,250,000* | `8.05 MB` | `512` | *in progress (~70m est.)* | *pending* | *running* | *peak **`45,195 / 45,461 MiB`** (`99.41%`)* | *`266 MiB` live during PF* | *`99.34 GiB`* | *In progress (will update upon completion)* |
-| **3.285M** | `35%` | *~3,285,000* | `8.14 MB` | `128` | *hit 7200s HTTP client timeout* | — | `7,200.0s` | *peak **`45,275 / 45,461 MiB`** (`99.59%`)* | *`186 MiB` live during PF* | *`100.41 GiB`* | *Timed out (`chunk=128` 4× MoE sweep penalty)* |
+| **1.50M** | `35%` | `1,509,926` | `3.74 MB` | `512` | `1,114.5 tok/s` (`22.6m`) | `27.18 tok/s` | `1,359.4s` | `12.92 GiB` (`13,227 MiB`) | `14.62 GiB` (`14,969 MiB`) | `46.24 GiB` *(>L40S)* | **PASS** (`FIRMWARE-1.50M-D35-EA92`) |
+| **2M** | `35%` | `2,013,253` | `4.99 MB` | `512` | `988.3 tok/s` (`34.0m`) | `21.84 tok/s` | `2,042.8s` | `17.00 GiB` (`17,406 MiB`) | `10.54 GiB` (`10,791 MiB`) | `61.60 GiB` *(>L40S)* | **PASS** (`FIRMWARE-2M-D35-3B6B`) |
+| **2.50M** | `35%` | `2,516,583` | `6.23 MB` | `512` | `888.1 tok/s` (`47.2m`) | `18.25 tok/s` | `2,839.8s` | `21.08 GiB` (`21,583 MiB`) | `6.46 GiB` (`6,613 MiB`) | `76.96 GiB` *(~H100)* | **PASS** (`FIRMWARE-2.50M-D35-C0E3`) |
+| **3M** | `35%` | `3,019,894` | `7.48 MB` | `512` | `806.1 tok/s` (`62.4m`) | `15.67 tok/s` | `3,752.9s` | `25.16 GiB` (`25,761 MiB`) | `2.38 GiB` (`2,435 MiB`) | `92.32 GiB` *(>80G H100!)* | **PASS** (`FIRMWARE-3M-D35-212A`) |
+| **3.25M** | `35%` | **`3,249,964`** | `8.05 MB` | `512` | **`774.0 tok/s`** (`70.0m`) | **`14.73 tok/s`** | `4,207.5s` | **`27.02 GiB`** (`27,671 MiB`) | **`0.51 GiB`** (`525 MiB`; **`266 MiB`** live PF) | **`99.34 GiB`** *(>2× L40S!)* | **PASS** (`FIRMWARE-3.25M-D35-6A89`) |
+| *3.285M* | `35%` | *~3,285,000* | `8.14 MB` | `128` | *hit 7200s HTTP client timeout* | — | `7,200.0s` | *peak `45,275 / 45,461 MiB` (`99.59%`)* | *`186 MiB` live during PF* | *`100.41 GiB`* | *Timed out (`chunk=128` 4× MoE sweep penalty)* |
 | **3.33M-OOM** | `35%` | *~3,330,000* | `8.25 MB` | `128` | — | — | `14.1s` | *`kv_full` OK; failed on `666.2 MiB` idx* | **`0 MiB` (OOM)** | *`101.79 GiB`* | **OOM CLIFF (`CUDA_ERROR_OUT_OF_MEMORY`)** |
 
-> Every single completed rung from **`64K` through `3,019,894` tokens (`8/8`)** returned the exact target firmware identifier verbatim with zero hallucination or extra text!
+> Every single completed rung from **`64K` through `3,249,964` tokens (`9/9`)** returned the exact target firmware identifier verbatim with zero hallucination or extra text!
 
 ---
 
 ## 4. Key Empirical Findings & Scaling Analysis
 
-### A. Exact Linear VRAM Scaling Up to 3+ Million Tokens (`99.4–99.6%` Hardware Saturation)
-- Across all 8 consecutive invocations growing from `61,338` to `3,019,894` tokens on the same persistent server (`max_ctx = 3,276,800`):
-  $$\frac{25,761.1 - 1,203.0\text{ MiB}}{3,019,894 - 61,338\text{ tok}} = 8.5000\text{ KiB/tok} \quad (\text{exact } WHT\text{-}KV4\text{ theoretical } 8.50\text{ KiB/tok})$$
-- **Conservation invariant holds to `±1 MiB` over 3M tokens:** `kv_vram_mib + free_vram_mib = 28,196.4 ± 0.8 MiB` (`27.54 GiB`) across every single rung (`64K` through `3M`), confirming **zero CUDA memory leaks, zero fragmentation, and zero `2×` reallocation spike** from `Engine::reserve_fresh()`.
-- **Pinpointing the exact L40S hardware VRAM ceiling (`3.285M` fits / `3.33M` OOMs):**
-  - At **`3.25M`** (`INK_CHUNK = 512`, `max_ctx = 3,276,800`), live mid-prefill `nvidia-smi` confirmed **`45,195 MiB` used / `266 MiB` free** (`99.41%` of CUDA-usable VRAM, `243.3 W`, `100%` GPU util) with all KV, batch scratch, and lazy `650.0 MiB` `KvPageWht2` index buffers resident.
-  - At **`3.285M`** (`INK_CHUNK = 128`, `max_ctx = 3,309,568`), live mid-prefill `nvidia-smi` confirmed **`45,275 MiB` used / `186 MiB` free** (`99.59%` of CUDA-usable VRAM!).
+### A. Exact Linear VRAM Scaling Up to 3.25 Million Tokens (`99.41%` Hardware Saturation)
+- Across all 9 passing invocations growing from `61,338` to `3,249,964` tokens (`max_ctx = 3,276,800`, `INK_CHUNK = 512`):
+  $$\frac{27,671.0 - 1,203.0\text{ MiB}}{3,249,964 - 61,338\text{ tok}} = 8.5000\text{ KiB/tok} \quad (\text{exact } WHT\text{-}KV4\text{ theoretical } 8.50\text{ KiB/tok})$$
+- **Conservation invariant holds to `±0.8 MiB` across all 9 rungs (`64K → 3.25M`):** `kv_vram_mib + free_vram_mib = 28,196.3 ± 0.8 MiB` (`27.54 GiB`), confirming **zero CUDA memory leaks, zero fragmentation, and zero `2×` reallocation spike** from `Engine::reserve_fresh()`.
+- **Pinpointing the exact L40S hardware VRAM ceiling (`3.25M` PASS / `3.285M` allocates / `3.33M` OOMs):**
+  - At **`3.25M`** (`3,249,964` tok, `INK_CHUNK = 512`, `max_ctx = 3,276,800`), live mid-prefill `nvidia-smi` recorded **`45,195 MiB` used / `266 MiB` free** (`99.41%` of `45,461 MiB` CUDA-usable VRAM, `243.3 W`, `100%` GPU util) with all weights, `kv_full`, `ensure_batch(512)` (`~259 MiB` delta between `525 MiB` post-PF and `266 MiB` live-PF!), and lazy `650.0 MiB` `KvPageWht2` index resident — completing in `70.0 min` with exact needle recall (`FIRMWARE-3.25M-D35-6A89`).
+  - At **`3.285M`** (`INK_CHUNK = 128`, `max_ctx = 3,309,568`), live mid-prefill `nvidia-smi` recorded **`45,275 MiB` used / `186 MiB` free** (`99.59%` of CUDA-usable VRAM).
   - At **`3.33M`** (`INK_CHUNK = 128`, `max_ctx = 3,358,720`), `kv_full` (`~27.0 GiB`) and batch scratch (`~70 MiB`) allocated, then at token `9,216` lazy `KvPageWht2` index allocation (`666.2 MiB`) tripped:
     ```text
     CUDA error in cuMemAlloc(698613760): CUDA_ERROR_OUT_OF_MEMORY
     ```
-    locking the true physical single-L40S ceiling strictly between **`3.285M` and `3.33M` tokens** (`~3.30M` hard wall)!
+    locking the true physical single-L40S ceiling strictly between **`3.25M–3.285M` and `3.33M` tokens** (`~3.30M` hard wall)!
 
 ### B. Critical Tuning Discovery: `INK_CHUNK=512` vs `INK_CHUNK=128` on Looped 128-Expert MoE
-- Shrinking `INK_CHUNK` from `512` to `128` reclaimed `~228 MiB` of prefill scratch + `sparse_aux` VRAM (allowing `3.285M` vs `3.25M`, i.e. `+35K` extra tokens = `+1.1%` capacity).
-- However, because `Inkling 2 Mini` routes top-8 across **128 MoE experts (`16.28 GiB` weights)**, dropping chunk size from `512` (`~32` tokens/expert/chunk) to `128` (`~8` tokens/expert/chunk) forces the engine to sweep the full `16.28 GiB` weight table **4× as often** (dropping GPU power from `243.3 W` → `176.1 W` and stretching prefill from `~70 min` past `120 min`).
-- **Recommendation:** Keep **`INK_CHUNK = 512`** on 48 GiB GPUs — it achieves **`99.41%` VRAM saturation (`3.25M` tokens)** at full Tensor-Core/MoE efficiency, giving up only `~1%` max context length for a **`~1.8×` faster prefill**.
+- Shrinking `INK_CHUNK` from `512` to `128` reclaimed `~228 MiB` of prefill scratch + `sparse_aux` VRAM (`+35K` extra tokens = `+1.1%` capacity).
+- However, because `Inkling 2 Mini` routes top-8 across **128 MoE experts (`16.28 GiB` weights)**, dropping chunk size from `512` (`~32` tokens/expert/chunk) to `128` (`~8` tokens/expert/chunk) forces the engine to sweep the full `16.28 GiB` weight table **4× as often** (dropping GPU power from `243.3 W` → `176.1 W` and stretching prefill from **`70.0 min` (`774.0 tok/s`)** past `120 min`).
+- **Recommendation:** Keep **`INK_CHUNK = 512`** on 48 GiB GPUs — it achieves **`99.41%` VRAM saturation (`3,249,964` verified tokens)** at full Tensor-Core/MoE efficiency, trading `<1%` max context length for a **`~1.8×` faster prefill**.
 
-### C. Prefill & Decode Scaling All the Way to 3.0M Tokens (+ Spot vs Lambda Clock Delta)
+### C. Prefill & Decode Scaling All the Way to 3.25M Tokens (+ Spot vs Lambda Clock Delta)
 - **Prefill latency (`ms/tok` at `INK_CHUNK = 512`):**
   - `64K`: `0.548 ms/tok` (`1,823.5 tok/s`)
   - `512K`: `0.667 ms/tok` (`1,499.3 tok/s`)
   - `1M`: `0.782 ms/tok` (`1,278.3 tok/s`)
-  - `1.5M`: `0.897 ms/tok` (`1,114.5 tok/s`, `+0.115 ms/tok` per `+503K`)
-  - `2M`: `1.012 ms/tok` (`988.3 tok/s`, `+0.115 ms/tok` per `+503K`)
-  - `2.5M`: `1.126 ms/tok` (`888.1 tok/s`, `+0.114 ms/tok` per `+503K`)
-  - `3M`: `1.241 ms/tok` (`806.1 tok/s`, `+0.115 ms/tok` per `+503K`)
-  - Notice the remarkably clean **`+0.228 ms/tok` per million tokens** slope from `O(N/P)` page-card scoring & Pass 3 background centroids across `1M → 3M`!
-- **Decode speed at 3 million tokens:**
-  - `88.93 tok/s` (`64K`) → `35.81 tok/s` (`1M`) → `21.84 tok/s` (`2M`) → `18.25 tok/s` (`2.5M`) → **`15.67 tok/s` (`3.0M`)** — still faster than human reading speed (~4–5 tok/s) over **3 million tokens** on a single GPU!
+  - `1.5M`: `0.897 ms/tok` (`1,114.5 tok/s`)
+  - `2M`: `1.012 ms/tok` (`988.3 tok/s`)
+  - `2.5M`: `1.126 ms/tok` (`888.1 tok/s`)
+  - `3M`: `1.241 ms/tok` (`806.1 tok/s`)
+  - **`3.25M`:** **`1.292 ms/tok`** (`774.0 tok/s`, predicted `4,194s` vs measured **`4,198.8s` = `0.11%` error!**)
+  - Across `1M → 3.25M`, the `O(N/P)` page-card scoring + Pass 3 background-centroid scan adds an exact **`+0.228 ms/tok` per million tokens**.
+- **Decode speed at 3.25 million tokens:**
+  - `88.93 tok/s` (`64K`) → `35.81 tok/s` (`1M`) → `21.84 tok/s` (`2M`) → `18.25 tok/s` (`2.5M`) → `15.67 tok/s` (`3.0M`) → **`14.73 tok/s` (`3.25M`)** — still ~3× human reading speed over **3.25 million tokens** (`25,380` far pages scanned per step = `676 MiB/tok` of 416-byte page cards vs `99.3 GiB/tok` for dense FP16!).
 - **Why this Spot EC2 L40S ran ~13–15% slower per token than our Lambda L40S:**
   - Live `nvidia-smi` showed this Spot EC2 L40S ran at `2,040 MHz` sustained graphics clock (with CUDA `13.2` `nvcc`) vs the Lambda `g6e.xlarge` L40S running near `2,520 MHz` boost (with CUDA `12.6.2` `nvcc`, matching the `~10–13%` decode ratio also observed in Phase 5/6: `129.8` vs `119.6 tok/s`).
 
 ---
 
-## 5. Reproducibility
+## 5. Reproducibility & Cloud Cleanup Verification
 
 ```bash
 # 1. Launch Spot g6e.xlarge in a dedicated VPC (auto-mounts 232.8 GiB local NVMe SSD at ~/work)
@@ -132,6 +134,9 @@ python3 -u tools/niah_ladder.py --target http --url http://127.0.0.1:8080 \
 ./deploy/ec2/terminate.sh --wait --destroy-vpc
 ```
 
----
+### Cloud Cleanup Verification
+- Spot `g6e.xlarge` `i-00851f3e1b1d3116b` and dedicated VPC `vpc-07c2d5cbcecbcfb8d` (`inky-lambda-vpc`) in `us-west-2` were terminated and destroyed cleanly via `./deploy/ec2/terminate.sh --wait --destroy-vpc`.
+- Multi-region AWS audit verified **0 active EC2 instances, 0 open/active Spot requests, 0 project Lambda functions, 0 Capacity Providers, and 0 non-default VPCs** across `us-east-1`, `us-west-2`, `us-east-2`, and `eu-north-1`.
+- Preserved S3 artifacts in `s3://inky-lambda-models-977033859625-us-east-1/` (`Inkling-2-Mini-Q4_K_M.gguf` `16.3 GiB`, `codebase_25k_prefix.ikv` `255.7 MiB`) and the `40.6 MB` ECR image remain intact for instant redeployment.
 
-*Status note: The `3.25M` (`INK_CHUNK=512`) VRAM-saturation capstone is currently completing on `i-00851f3e1b1d3116b` (`45,195 / 45,461 MiB` live VRAM verified). This document will be updated with its final recall/timing row and full multi-region teardown audit as soon as it finishes.*
+For a deep technical analysis of how this NIAH harness interacts with `WHT-KV4` + `KvPageWht2` sparse attention and how NIAH performance translates to real-world long-context tasks, see **[NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md)**.
