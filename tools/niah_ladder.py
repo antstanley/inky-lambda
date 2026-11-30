@@ -34,7 +34,8 @@ import urllib.error
 import urllib.request
 
 
-LAMBDA_SYNC_SAFE_BYTES = 5_200_000  # stay safely below AWS Lambda's 6,291,456 B sync payload cap
+LAMBDA_SYNC_SAFE_BYTES = 5_200_000   # stay safely below AWS Lambda's 6,291,456 B sync payload cap
+LAMBDA_ASYNC_SAFE_BYTES = 200_000    # stay safely below AWS Lambda's 256 KB async Event payload cap
 
 
 def parse_size(s: str) -> int:
@@ -139,6 +140,113 @@ def lambda_invoke(
         except Exception:
             body = {"raw": txt}
         return meta, body, dt
+    finally:
+        for fp in (pin_path, pout_path):
+            try:
+                os.unlink(fp)
+            except OSError:
+                pass
+
+
+def lambda_invoke_async_sqs(
+    payload_obj: dict,
+    fn: str,
+    qualifier: str,
+    region: str,
+    profile: str,
+    sqs_queue_url: str,
+    match_key: str,
+    timeout_s: int = 5520,
+) -> tuple[dict, dict, float]:
+    """Invoke Lambda asynchronously (InvocationType=Event) and wait for its SQS Destination result."""
+    raw = json.dumps(payload_obj).encode("utf-8")
+    with tempfile.NamedTemporaryFile(delete=False) as pin, tempfile.NamedTemporaryFile(delete=False) as pout:
+        pin.write(raw)
+        pin_path, pout_path = pin.name, pout.name
+    try:
+        cmd = aws_cmd(
+            [
+                "lambda",
+                "invoke",
+                "--function-name",
+                fn,
+                "--qualifier",
+                qualifier,
+                "--invocation-type",
+                "Event",
+                "--cli-binary-format",
+                "raw-in-base64-out",
+                "--payload",
+                f"fileb://{pin_path}",
+                pout_path,
+            ],
+            region,
+            profile,
+        )
+        t0 = time.time()
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if p.returncode != 0:
+            return {"_cli_error": p.stderr.strip()}, {"errorMessage": p.stderr.strip()}, time.time() - t0
+        inv_meta = json.loads(p.stdout)
+        if inv_meta.get("StatusCode") != 202:
+            return {"_cli_error": f"expected HTTP 202, got {inv_meta}"}, inv_meta, time.time() - t0
+
+        deadline = t0 + timeout_s
+        while time.time() < deadline:
+            rcmd = aws_cmd(
+                [
+                    "sqs",
+                    "receive-message",
+                    "--queue-url",
+                    sqs_queue_url,
+                    "--max-number-of-messages",
+                    "10",
+                    "--wait-time-seconds",
+                    "20",
+                    "--visibility-timeout",
+                    "30",
+                ],
+                region,
+                profile,
+            )
+            try:
+                rp = subprocess.run(rcmd, capture_output=True, text=True, timeout=60)
+            except subprocess.TimeoutExpired:
+                time.sleep(2)
+                continue
+            if rp.returncode != 0 or not rp.stdout.strip():
+                time.sleep(2)
+                continue
+            msgs = json.loads(rp.stdout).get("Messages", [])
+            for m in msgs:
+                try:
+                    env = json.loads(m["Body"])
+                except Exception:
+                    continue
+                req_p = env.get("requestPayload", {})
+                if req_p.get("prompt_s3") != match_key and match_key not in json.dumps(req_p):
+                    continue
+                # Delete matched message from queue
+                dcmd = aws_cmd(
+                    [
+                        "sqs",
+                        "delete-message",
+                        "--queue-url",
+                        sqs_queue_url,
+                        "--receipt-handle",
+                        m["ReceiptHandle"],
+                    ],
+                    region,
+                    profile,
+                )
+                subprocess.run(dcmd, capture_output=True, text=True, timeout=30)
+                dt = time.time() - t0
+                rc = env.get("requestContext", {})
+                resp = env.get("responsePayload", {})
+                if rc.get("condition") != "Success":
+                    return {"FunctionError": rc.get("condition", "AsyncFailure")}, resp if isinstance(resp, dict) else {"errorMessage": str(resp)}, dt
+                return {"StatusCode": 200, "AsyncCondition": "Success"}, resp if isinstance(resp, dict) else {"raw": str(resp)}, dt
+        return {"_cli_error": f"timed out waiting {timeout_s}s for SQS destination"}, {"errorMessage": f"SQS poll timeout after {timeout_s}s"}, time.time() - t0
     finally:
         for fp in (pin_path, pout_path):
             try:
@@ -325,7 +433,10 @@ def main():
     ap.add_argument("--profile", default="")
     ap.add_argument("--function", default="inky-lambda-gpu")
     ap.add_argument("--qualifier", default="$LATEST.PUBLISHED")
-    ap.add_argument("--s3-bucket", default="", help="S3 bucket for automatic prompt_s3 staging above 5.2 MB")
+    ap.add_argument("--s3-bucket", default="", help="S3 bucket for automatic prompt_s3 staging above payload cap")
+    ap.add_argument("--invocation-type", choices=["sync", "async"], default="sync", help="Lambda invocation mode: sync (up to 30m) or async Event via SQS destination (up to 90m on LMI)")
+    ap.add_argument("--sqs-queue-url", default="", help="SQS queue URL configured as Lambda OnSuccess/OnFailure Destination for --invocation-type async")
+    ap.add_argument("--lambda-read-timeout-s", type=int, default=2100, help="AWS CLI read timeout (sync) or SQS poll timeout (async) in seconds")
     # HTTP options
     ap.add_argument("--url", default="http://127.0.0.1:8080")
     # CLI options
@@ -385,10 +496,11 @@ def main():
                 "use_prefix": False,
             }
 
-            if args.target == "lambda" and payload_bytes > LAMBDA_SYNC_SAFE_BYTES:
+            payload_cap = LAMBDA_ASYNC_SAFE_BYTES if args.invocation_type == "async" else LAMBDA_SYNC_SAFE_BYTES
+            if args.target == "lambda" and (args.invocation_type == "async" or payload_bytes > payload_cap):
                 if not args.s3_bucket:
                     print(
-                        f"[stop] Rung {tier} payload is {payload_mb:.2f} MB (> 5.2 MB Lambda sync limit) "
+                        f"[stop] Rung {tier} payload is {payload_mb:.2f} MB (requires prompt_s3 for {args.invocation_type}) "
                         "and --s3-bucket was not supplied."
                     )
                     stop_all = True
@@ -401,16 +513,35 @@ def main():
                 req_payload["prompt"] = prompt
 
             print(
-                f"-> Running {tier} @ depth={int(depth*100)}% ({n_lines:,} lines, {payload_mb:.2f} MB via {transport}, needle={needle})...",
+                f"-> Running {tier} @ depth={int(depth*100)}% ({n_lines:,} lines, {payload_mb:.2f} MB via {transport}/{args.invocation_type}, needle={needle})...",
                 flush=True,
             )
 
             err_msg = ""
             try:
                 if args.target == "lambda":
-                    meta, body, wall_s = lambda_invoke(
-                        req_payload, args.function, args.qualifier, args.region, args.profile
-                    )
+                    if args.invocation_type == "async":
+                        if not args.sqs_queue_url:
+                            raise RuntimeError("--sqs-queue-url is required with --invocation-type async")
+                        meta, body, wall_s = lambda_invoke_async_sqs(
+                            req_payload,
+                            args.function,
+                            args.qualifier,
+                            args.region,
+                            args.profile,
+                            args.sqs_queue_url,
+                            s3_uri or needle,
+                            timeout_s=args.lambda_read_timeout_s,
+                        )
+                    else:
+                        meta, body, wall_s = lambda_invoke(
+                            req_payload,
+                            args.function,
+                            args.qualifier,
+                            args.region,
+                            args.profile,
+                            timeout_s=args.lambda_read_timeout_s,
+                        )
                     if meta.get("FunctionError") or meta.get("_cli_error"):
                         err_msg = str(body.get("errorMessage") or body.get("error") or meta.get("FunctionError"))
                 elif args.target == "http":

@@ -21,7 +21,7 @@ On AWS Lambda, `inky-lambda` passed `1,150,045` tokens (`1.15M`) in `821.7s` wit
 | **Empirical Physical VRAM OOM Cliff** | *(unreachable due to 900s timeout)* | **`3.33M` tokens (`max_ctx=3,358,720`)** | Tripped `cuMemAlloc(698613760): CUDA_ERROR_OUT_OF_MEMORY` on `666.2 MiB` sparse index |
 | **Cold Model Load (`16.28 GiB` → VRAM)** | `72.6s` (`66.95s` S3 + `5.66s` VRAM) | **`45.44s`** (`drop_caches=3`, `0.36 GiB/s` local NVMe SSD) | **`-27.2s` (`1.60×`) faster** than Lambda S3; `45.47s` with `INKY_DROP_PAGE_CACHE=1` |
 | **Warm Restart Model Load (Page Cache → VRAM)** | *(warm container stays loaded)* | **`1.71s` (`11.6 GiB/s` PCIe Gen4 H2D)** | **`42.5×` faster** than Lambda cold start across process restarts |
-| **Hardware Bottleneck** | **AWS Lambda `900s` timeout** (`~1.225M` ceiling) | **44.39 GiB L40S VRAM** (`3.25M` PASS / `3.33M` OOM) | Spot removes timeout & 6 MB payload limits; Lambda `.ikv` bridges gap for static corpora |
+| **Hardware Bottleneck** | **AWS Lambda `900s` timeout** (`15m` baseline; **updated to `1.92M` @ `30m` sync & `3.25M` @ `90m` async** — see [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)) | **44.39 GiB L40S VRAM** (`3.25M` PASS / `3.33M` OOM) | Lambda now matches Spot's `3.25M` VRAM ceiling via 90m async (`61.8m` vs `70.0m`); Spot retains `1.6×–42.5×` faster local NVMe load |
 
 ---
 

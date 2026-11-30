@@ -2,7 +2,7 @@
 
 A zero-dependency (only `libc = "0.2"`) hand-fused **Rust + CUDA** inference engine for Thinking Machines' **Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active looped MoE), ported from [Eriskii/erisinky](https://github.com/Eriskii/erisinky) (Rust + Metal 4) to NVIDIA GPUs with **multi-arch spot EC2 optionality**, **Inkling IKV `WHT-KV4` 3.76× KV compression**, **Sparse Paged `KvPageWht2` 256K–512K+ context**, **position-free `.ikv` context cartridges**, **zero-copy multi-lane SharedPrefix cascade attention**, and **AWS Lambda Managed Instances (GPU)** as the deployment target.
 
-> **Full Before & After Benchmarks (Phases 2b -> 5 -> 6, Spot EC2 L40S + Live AWS Lambda Managed Instances GPU):** See **[BENCHMARKS.md](BENCHMARKS.md)**, **[Phase 6 Outcome](PHASE6_OUTCOME.md)**, **[1.15M AWS Lambda Max-Context Report](LAMBDA_MAX_CONTEXT.md)**, **[3.25M Spot EC2 NVMe Max-Context Report](SPOT_MAX_CONTEXT.md)**, and **[NIAH Methodology & Real-World Mapping](NIAH_METHODOLOGY.md)**.
+> **Full Before & After Benchmarks (Phases 2b -> 5 -> 6, Spot EC2 L40S + Live AWS Lambda Managed Instances GPU):** See **[BENCHMARKS.md](BENCHMARKS.md)**, **[Phase 6 Outcome](PHASE6_OUTCOME.md)**, **[3.25M AWS Lambda Max-Context Report (15m / 30m Sync / 90m Async)](LAMBDA_MAX_CONTEXT.md)**, **[3.25M Spot EC2 NVMe Max-Context Report](SPOT_MAX_CONTEXT.md)**, and **[NIAH Methodology & Real-World Mapping](NIAH_METHODOLOGY.md)**.
 
 ## Headline Numbers (NVIDIA L40S `g6e.xlarge`)
 
@@ -13,7 +13,7 @@ A zero-dependency (only `libc = "0.2"`) hand-fused **Rust + CUDA** inference eng
 | **Long Prefill 2.4K (AWS Lambda GPU)** | — | `1,676.9 tok/s` (`1,446 ms`) | **`3,466.9 tok/s`** (`699 ms`) | **2.07× faster** (`-52%` TTFT) |
 | **256K Sparse `KvPageWht2` (Spot EC2)** | — | *(n/a)* | **`1,847 tok/s`** pf / **`71.25 tok/s`** dec (`2.16 GiB` VRAM) | **NIAH PASS** @ 240K tokens! |
 | **512K Sparse `KvPageWht2` (Spot EC2)** | — | *(n/a)* | **`1,689 tok/s`** pf / **`55.04 tok/s`** dec (`4.25 GiB` VRAM) | **NIAH PASS** @ 476K tokens on 1 GPU! |
-| **1.15M Sparse `KvPageWht2` (AWS Lambda GPU)** | — | *(n/a)* | **`1,408 tok/s`** pf / **`38.23 tok/s`** dec (`9.77 GiB`, `17.8 GiB` free) | **8/8 NIAH PASS** (`64K→1.15M`), `prompt_s3`! |
+| **1.92M Sync / 3.25M Async (AWS Lambda GPU)** | — | *(n/a)* | **`879 tok/s`** pf / **`17.37 tok/s`** dec (`61.8m` 90m async); **`1,140` / `26.57`** (`1.92M` 30m sync) | **13/13 NIAH PASS** (`99.4%` VRAM, `99.3 GiB` FP16 equiv.)! |
 | **3.25M Sparse `KvPageWht2` (Spot EC2 L40S)** | — | *(n/a)* | **`774 tok/s`** pf / **`14.73 tok/s`** dec (`27.02 GiB`, **`99.4%` VRAM**) | **9/9 NIAH PASS** (`99.3 GiB` FP16 equiv., `3.33M` OOM cliff)! |
 | **25K Codebase TTFT (`.ikv` Cartridge)** | — | `~10.7s` raw prefill | **`162.8 ms`** EC2 / **`123.4 ms` AWS Lambda** (`8 GiB`) | **65.5×–86.4× faster TTFT**, byte-exact |
 | **8-Way Concurrent over 25K `.ikv` (Lambda)** | — | *(n/a)* | **`207.51 tok/s`** srv, **`102–827 ms` TTFT**, **8/8 PASS** | **`202K` eff. tok**, **8× less prefix KV VRAM** |
@@ -165,7 +165,7 @@ deploy/lambda/           Dedicated-VPC LMI-GPU deploy.sh & destroy.sh (Scale-to-
 deploy/ec2/              Dedicated-VPC Spot GPU launch.sh, terminate.sh, vpc.sh, user-data.sh (8h auto-terminate)
 BENCHMARKS.md            Complete BEFORE & AFTER (Phases 2b, 5, 6) Spot EC2 and AWS Lambda LMI-GPU benchmark report
 PHASE6_OUTCOME.md        Phase 6 engineering write-up: 512K KvPageWht2, .ikv cartridges & live Lambda SharedPrefix
-LAMBDA_MAX_CONTEXT.md    1.15M-token AWS Lambda LMI-GPU incremental NIAH ladder, scaling laws & 2.8M VRAM ceiling
+LAMBDA_MAX_CONTEXT.md    1.92M (30m sync) & 3.25M (90m async, 99.4% VRAM) AWS Lambda LMI-GPU NIAH ladder & scaling laws
 SPOT_MAX_CONTEXT.md      3.25M Spot EC2 L40S + local NVMe SSD NIAH ladder, 99.41% VRAM saturation & 3.33M OOM cliff
 NIAH_METHODOLOGY.md      Technical guide to tools/niah_ladder.py, sparse KvPageWht2 mechanics & real-world task mapping
 tools/niah_ladder.py     Incremental NIAH context-scaling harness (--target lambda|http|cli, auto prompt_s3 staging)

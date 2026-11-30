@@ -68,6 +68,7 @@ while [[ $# -gt 0 ]]; do
     --max-concurrency) MAX_CONCURRENCY="$2"; shift 2 ;;
     --max-envs)        MAX_ENVS="$2"; shift 2 ;;
     --min-envs)        MIN_ENVS="$2"; shift 2 ;;
+    --timeout)         TIMEOUT_S="$2"; shift 2 ;;
     --kv8)             KV8=1; shift ;;
     --kv4)             KV4=1; shift ;;
     --sparse)          SPARSE=1; KV4=1; shift ;;

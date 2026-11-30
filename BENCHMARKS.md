@@ -16,7 +16,7 @@ All **BEFORE** (Phase 2b, commits `5e43f72` / `f903698`), **AFTER — Phase 5** 
 | **128K Context Prefill / Decode (`119K tok`)** | Spot EC2 L40S | *(OOM / unsupported)* | `1,276.8` / `77.90 tok/s` (dense KV4) | **`1,956.8` / `83.63 tok/s`** (sparse `KvPageWht2`) | **1.53× prefill, +7.4% decode**, `1.10 GiB` VRAM, **NIAH PASS** |
 | **256K Context Prefill / Decode (`240K tok`)** | Spot EC2 L40S | *(OOM / unsupported)* | *(quadratic prefill)* | **`1,847.0` / `71.25 tok/s`** (sparse `KvPageWht2`) | **`2.16 GiB` VRAM** (`56.4 MiB` idx), **NIAH PASS** |
 | **512K Context Prefill / Decode (`476K tok`)** | Spot EC2 L40S | *(OOM / unsupported)* | *(quadratic prefill)* | **`1,689.0` / `55.04 tok/s`** (sparse `KvPageWht2`) | **`4.25 GiB` VRAM** (`112.5 MiB` idx), **NIAH PASS** |
-| **1.0M–1.15M Context (`1,150,045 tok`, `prompt_s3`)** | **AWS Lambda LMI-GPU** | *(OOM / unsupported)* | *(OOM / unsupported)* | **`1,408.1` / `38.23 tok/s`** (`1,466.6` / `41.57` @ 1M) | **`9.77 GiB` VRAM (`17.78 GiB` free!)**, **8/8 NIAH PASS** ([LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)) |
+| **1.92M Sync / 3.25M Async (`3,249,964 tok`, `prompt_s3`)** | **AWS Lambda LMI-GPU** | *(OOM / unsupported)* | *(OOM / unsupported)* | **`878.6` / `17.37 tok/s`** (`3.25M` 90m async); **`1,140` / `26.57`** (`1.92M` 30m sync) | **`27.02 GiB` (`99.4%` VRAM), `99.34 GiB` FP16 equiv.**, **13/13 NIAH PASS** ([LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)) |
 | **3.25M Context (`3,249,964 tok`, Local NVMe Spot)** | Spot EC2 L40S (`g6e.xlarge`) | *(OOM / unsupported)* | *(OOM / unsupported)* | **`774.0` / `14.73 tok/s`** (`27.02 GiB` KV+idx, **`99.41%` VRAM**) | **`99.34 GiB` FP16 equiv. (>2× L40S!)**, **9/9 NIAH PASS** ([SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)) |
 | **25K Codebase TTFT (Raw vs `.ikv` Mount)** | Spot EC2 L40S | *(~18s est.)* | `10,662.8 ms` (`25,291 tok` raw) | **`162.8 ms`** (`25.2 ms` mount + `137.6 ms` q) | **65.5× faster TTFT**, byte-exact output match |
 | **25K Codebase TTFT (Zero-Copy SharedPrefix)** | **AWS Lambda LMI-GPU** | *(~15–18s est.)* | *(~10.5s raw prefill)* | **`123.4 ms`** (`104.1 tok/s` dec, **8 GiB RAM**) | **86.4× faster TTFT** on live AWS Lambda! |
@@ -165,22 +165,26 @@ Mounted `s3://inky-lambda-models-977033859625-us-east-1/codebase_25k_prefix.ikv`
 | **8-Way Concurrent 25K `.ikv`** *(peak=8 lanes, 1,024 gen tok)* | **`201,872` eff. tok** | **`102.4 – 827.4 ms`** | **`4.93s` (`207.51 tok/s` srv agg)** | `6.50s` (`157.54 tok/s`) | Zero prefix KV duplication (**8×** KV VRAM saved!) |
 | **8-Way Concurrent 25K `.ikv` Recall Suite** *(max_tokens=360)* | **`201,872` eff. tok** | **`101.8 – 813.7 ms`** | `3.87 – 6.86s` (`peak=8`) | `8.54s` wall | **8 / 8 PASS** (all 3 codebase facts across all 8 lanes!) |
 
-### 2.4 Live AWS Lambda Incremental NIAH Context Ladder (`64K -> 1.15M`, `max_ctx=2,097,152`, `g6e.xlarge` L40S)
+### 2.4 Live AWS Lambda Incremental NIAH Context Ladder (`64K -> 1.15M [15m] -> 1.92M [30m Sync] -> 3.25M [90m Async]`, `g6e.xlarge` L40S)
 
-Following the 64-bit KV offset promotion, zero-2×-peak `Engine::reserve_fresh()`, and S3-backed `prompt_s3` upgrades (`2e2eb6c`), `inky-lambda-gpu:$LATEST.PUBLISHED` (`24 GiB` RAM, `chunk=512`, `max_ctx=2,097,152`, `max_concurrency=1`, `wht_kv4` + `sparse=True`) was swept via `tools/niah_ladder.py` at **35% depth** (`temperature=0.0`, `effort=none`, `max_tokens=128`). Full scaling analysis in **[LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)**:
+Following the 64-bit KV offset promotion, zero-2×-peak `Engine::reserve_fresh()`, and S3-backed `prompt_s3` upgrades (`2e2eb6c`) plus AWS's **30-minute synchronous (`1,800s`)** and **90-minute asynchronous LMI (`5,400s`, `Event` + SQS Destination)** timeouts, `inky-lambda-gpu:$LATEST.PUBLISHED` (`24 GiB` RAM, `chunk=512`, `max_concurrency=1`, `wht_kv4` + `sparse=True`) was swept via `tools/niah_ladder.py` at **35% depth** (`temperature=0.0`, `effort=none`, `max_tokens=128`). Full scaling analysis in **[LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)**:
 
-| Rung | Prompt Tokens | Payload / Transport | Prefill | Decode | Wall Time | KV + Idx VRAM | Free VRAM | FP16 Equiv. | Recall @ 35% |
-| :--- | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| **64K** | `61,338` | `0.15 MB` (`direct`) | `2,138.9 tok/s` (`28.7s`) | `98.96 tok/s` | `32.0s` | `0.95 GiB` | `26.60 GiB` | `2.03 GiB` | **PASS** |
-| **128K** | `125,838` | `0.31 MB` (`direct`) | `2,009.7 tok/s` (`62.6s`) | `90.66 tok/s` | `66.2s` | `1.47 GiB` | `26.08 GiB` | `4.00 GiB` | **PASS** |
-| **256K** | `251,652` | `0.62 MB` (`direct`) | `1,864.4 tok/s` (`135.0s`) | `77.64 tok/s` | `139.3s` | `2.49 GiB` | `25.06 GiB` | `7.84 GiB` | **PASS** |
-| **384K** | `377,484` | `0.94 MB` (`direct`) | `1,773.5 tok/s` (`212.8s`) | `67.84 tok/s` | `217.8s` | `3.51 GiB` | `24.04 GiB` | `11.68 GiB` | **PASS** |
-| **512K** | `503,304` | `1.25 MB` (`direct`) | `1,706.3 tok/s` (`295.0s`) | `60.24 tok/s` | `299.9s` | `4.53 GiB` | `23.02 GiB` | `15.52 GiB` | **PASS** |
-| **768K** | `754,974` | `1.87 MB` (`direct`) | `1,582.1 tok/s` (`477.2s`) | `49.18 tok/s` | `483.1s` | `6.57 GiB` | `20.98 GiB` | `23.20 GiB` | **PASS** |
-| **1M** | **`1,006,625`** | `2.49 MB` (`direct`) | **`1,466.6 tok/s`** (`686.4s`) | **`41.57 tok/s`** | **`693.3s`** | **`8.61 GiB`** | **`18.94 GiB`** | `30.88 GiB` | **PASS** |
-| **1.15M** | **`1,150,045`** | `2.85 MB` (**`prompt_s3`**) | **`1,408.1 tok/s`** (`816.8s`) | **`38.23 tok/s`** | **`821.7s`** | **`9.77 GiB`** | **`17.78 GiB`** | `35.25 GiB` | **PASS** |
+| Rung | Mode (`max_ctx`) | Prompt Tokens | Payload / Transport | Prefill | Decode | CloudWatch / Wall | KV + Idx VRAM | Free VRAM | FP16 Equiv. | Recall @ 35% |
+| :--- | :---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| **64K** | 15m Sync (`2M`) | `61,338` | `0.15 MB` (`direct`) | `2,138.9 tok/s` (`28.7s`) | `98.96 tok/s` | `32.0s` | `0.95 GiB` | `26.60 GiB` | `2.03 GiB` | **PASS** |
+| **128K** | 15m Sync (`2M`) | `125,838` | `0.31 MB` (`direct`) | `2,009.7 tok/s` (`62.6s`) | `90.66 tok/s` | `66.2s` | `1.47 GiB` | `26.08 GiB` | `4.00 GiB` | **PASS** |
+| **256K** | 15m Sync (`2M`) | `251,652` | `0.62 MB` (`direct`) | `1,864.4 tok/s` (`135.0s`) | `77.64 tok/s` | `139.3s` | `2.49 GiB` | `25.06 GiB` | `7.84 GiB` | **PASS** |
+| **384K** | 15m Sync (`2M`) | `377,484` | `0.94 MB` (`direct`) | `1,773.5 tok/s` (`212.8s`) | `67.84 tok/s` | `217.8s` | `3.51 GiB` | `24.04 GiB` | `11.68 GiB` | **PASS** |
+| **512K** | 15m Sync (`2M`) | `503,304` | `1.25 MB` (`direct`) | `1,706.3 tok/s` (`295.0s`) | `60.24 tok/s` | `299.9s` | `4.53 GiB` | `23.02 GiB` | `15.52 GiB` | **PASS** |
+| **768K** | 15m Sync (`2M`) | `754,974` | `1.87 MB` (`direct`) | `1,582.1 tok/s` (`477.2s`) | `49.18 tok/s` | `483.1s` | `6.57 GiB` | `20.98 GiB` | `23.20 GiB` | **PASS** |
+| **1M** | 15m Sync (`2M`) | `1,006,625` | `2.49 MB` (`direct`) | `1,466.6 tok/s` (`686.4s`) | `41.57 tok/s` | `693.3s` | `8.61 GiB` | `18.94 GiB` | `30.88 GiB` | **PASS** |
+| **1.15M** | 15m Sync (`2M`) | `1,150,045` | `2.85 MB` (`prompt_s3`) | `1,408.1 tok/s` (`816.8s`) | `38.23 tok/s` | `821.7s` | `9.77 GiB` | `17.78 GiB` | `35.25 GiB` | **PASS** |
+| **1.50M** | **30m Sync** (`3.25M`) | `1,510,657` | `3.74 MB` (`direct`) | `1,246.0 tok/s` (`20m 12s`) | `31.73 tok/s` | **`1,216.0s`** (`20m 16s`) | `12.92 GiB` | `14.61 GiB` | `46.27 GiB` | **PASS** |
+| **1.92M** | **30m Sync** (`3.25M`) | **`1,919,995`** | `4.76 MB` (`direct`) | **`1,140.0 tok/s`** (`28m 04s`) | **`26.57 tok/s`** | **`1,688.4s`** (`28m 08s`) | `16.24 GiB` | `11.29 GiB` | `58.75 GiB` | **PASS** |
+| **2.50M** | **90m Async** (`3.25M`) | **`2,499,637`** | `6.19 MB` (`prompt_s3`) | **`1,007.7 tok/s`** (`41m 21s`) | **`21.60 tok/s`** | **`2,486.7s`** (`41m 27s`) | `20.94 GiB` | `6.59 GiB` | `76.44 GiB` | **PASS** |
+| **3.25M** | **90m Async** (`3.25M`) | **`3,249,964`** | `8.05 MB` (**`prompt_s3`**) | **`878.6 tok/s`** (`61m 39s`) | **`17.37 tok/s`** | **`3,705.7s`** (`61m 46s`) | **`27.02 GiB`** | **`0.51 GiB`** | **`99.34 GiB`** | **PASS** |
 
-*Takeaway:* Exact `8.500 KiB/tok` linear KV growth (`kv + free = 27.55 GiB` invariant across all 8 rungs) leaves **`17.78 GiB` VRAM unused at `1.15M` tokens** (`~2.8M–3.0M` physical VRAM capacity). Single-call raw prefill hits AWS Lambda's hard `900s` timeout at **`~1.225M` tokens**, which pre-compiled `.ikv` cartridges (`INKY_IKV_S3`) bypass completely.
+*Takeaway:* Exact `8.500 KiB/tok` linear KV growth (`kv + free = 27.53 GiB` invariant across all rungs) lets **30-minute synchronous Lambda** reach **`1.92M` tokens (`1,688.4s`)** and **90-minute asynchronous LMI-GPU** reach the full **`3.25M`-token (`3,249,964` tok) physical L40S VRAM ceiling (`99.4%` VRAM)** in **`61m 46s`** — matching bare-metal Spot EC2 token-for-token and running **`8.3m` faster**!
 
 ---
 
