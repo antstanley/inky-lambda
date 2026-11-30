@@ -184,7 +184,7 @@ Following the 64-bit KV offset promotion, zero-2×-peak `Engine::reserve_fresh()
 | **2.50M** | **90m Async** (`3.25M`) | **`2,499,637`** | `6.19 MB` (`prompt_s3`) | **`1,007.7 tok/s`** (`41m 21s`) | **`21.60 tok/s`** | **`2,486.7s`** (`41m 27s`) | `20.94 GiB` | `6.59 GiB` | `76.44 GiB` | **PASS** |
 | **3.25M** | **90m Async** (`3.25M`) | **`3,249,964`** | `8.05 MB` (**`prompt_s3`**) | **`878.6 tok/s`** (`61m 39s`) | **`17.37 tok/s`** | **`3,705.7s`** (`61m 46s`) | **`27.02 GiB`** | **`0.51 GiB`** | **`99.34 GiB`** | **PASS** |
 
-*Takeaway:* Exact `8.500 KiB/tok` linear KV growth (`kv + free = 27.53 GiB` invariant across all rungs) lets **30-minute synchronous Lambda** reach **`1.92M` tokens (`1,688.4s`)** and **90-minute asynchronous LMI-GPU** reach the full **`3.25M`-token (`3,249,964` tok) physical L40S VRAM ceiling (`99.4%` VRAM)** in **`61m 46s`** — matching bare-metal Spot EC2 token-for-token and running **`8.3m` faster**!
+*Takeaway:* Exact `8.500 KiB/tok` linear KV growth (`kv + free = 27.53 GiB` invariant across all rungs) lets **30-minute synchronous Lambda** reach **`1.92M` tokens (`1,688.4s`)** and **90-minute asynchronous LMI-GPU** reach the full **`3.25M`-token (`3,249,964` tok) physical L40S VRAM ceiling (`99.4%` VRAM)** in **`61m 46s`** — matching bare-metal Spot EC2 token-for-token and running **`8.3m` faster**! For full per-query, S3, SQS, networking, and monthly TCO cost comparisons across all tiers, see **[COST_ANALYSIS.md](COST_ANALYSIS.md)**.
 
 ---
 

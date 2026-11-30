@@ -146,4 +146,4 @@ python3 tools/niah_ladder.py --target lambda --invocation-type async \
 - Multi-region AWS audit verified **0 active EC2 instances, 0 open/active Spot requests, 0 project Lambda functions, 0 Capacity Providers, 0 non-default VPCs, and 0 temporary SQS queues** across `us-east-1`, `us-west-2`, `us-east-2`, and `eu-north-1`.
 - Preserved S3 objects (`s3://inky-lambda-models-977033859625-us-east-1/{Inkling-2-Mini-Q4_K_M.gguf,codebase_25k_prefix.ikv}`) and the `40.6 MB` ECR image remain intact.
 
-For our bare-metal Spot EC2 NVMe comparison and `3.33M` OOM cliff study, see **[SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)**. For how NIAH maps to real-world long-context tasks, see **[NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md)**.
+For our bare-metal Spot EC2 NVMe comparison and `3.33M` OOM cliff study, see **[SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)**. For how NIAH maps to real-world long-context tasks, see **[NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md)**. For complete per-query, S3, SQS, networking, and monthly TCO cost modeling across all context tiers, see **[COST_ANALYSIS.md](COST_ANALYSIS.md)**.
