@@ -1,0 +1,13 @@
+metric,category,platform,baseline_label,baseline_value,after_label,after_value,multiplier,direction,source_doc
+Single-Stream Decode (B=1),Throughput,Spot EC2 L40S,llama.cpp CUDA (82.46 tok/s),82.46,inky-lambda P6 FP16 (119.57 tok/s),119.57,1.45,higher_better,BENCHMARKS.md
+8-Way Concurrent Short (Server),Throughput,AWS Lambda GPU,Phase 2b Serial (119 tok/s),119.0,Phase 6 Batched KV4 (253.82 tok/s),253.82,2.13,higher_better,BENCHMARKS.md
+Long Prefill 2.4K,Throughput,AWS Lambda GPU,Phase 2b Scalar (1676.9 tok/s),1676.9,Phase 5/6 WMMA (3466.9 tok/s),3466.9,2.07,higher_better,BENCHMARKS.md
+Long Prefill 3.6K,Throughput,Spot EC2 L40S,Phase 2b Scalar (1397.4 tok/s),1397.4,Phase 5/6 WMMA (3153.6 tok/s),3153.6,2.26,higher_better,BENCHMARKS.md
+KV Cache Compression (WHT-KV4),Memory,L40S (All),FP16 KV (32 KiB/tok),32.0,WHT-KV4 KV (8.5 KiB/tok),8.5,3.76,lower_better,BENCHMARKS.md
+SharedPrefix KV VRAM (8 Lanes),Memory,AWS Lambda GPU,8x Duplicated Prefix (2045 MiB),2044.8,1x SharedPrefix (255.6 MiB),255.6,8.00,lower_better,BENCHMARKS.md
+25K Codebase Cost/Req (8-Way .ikv),Economics,AWS Lambda GPU,Raw 25K Prefill ($0.00709),0.00709,8-Way .ikv ($0.00035),0.00035,20.26,lower_better,COST_ANALYSIS.md
+Warm NVMe Page-Cache Load vs Lambda S3,Startup,Spot EC2 L40S,Lambda S3 Cold (72.6s),72.6,Spot Page-Cache (1.71s),1.71,42.46,lower_better,SPOT_MAX_CONTEXT.md
+25K Codebase TTFT (.ikv Mount),Latency,Spot EC2 L40S,Raw 25K Prefill (10662.8 ms),10662.8,.ikv Zero-Prefill (162.8 ms),162.8,65.50,lower_better,BENCHMARKS.md
+25K Codebase TTFT (SharedPrefix),Latency,AWS Lambda GPU,Raw 25K Prefill (~10660 ms),10660.0,Lambda 8 GiB .ikv (123.4 ms),123.4,86.39,lower_better,BENCHMARKS.md
+Slim Multi-Arch OCI Image Size,Packaging,ECR us-east-1,PyTorch/vLLM (~12000 MB),12000.0,inky-lambda (40.6 MB),40.6,295.57,lower_better,COST_ANALYSIS.md
+S3 Gateway Endpoint vs NAT GW Transfer,Economics,AWS VPC,NAT GW Cold Pull ($0.79/pull),0.79,S3 GW Endpoint ($0.00021/pull),0.00021,3761.90,lower_better,COST_ANALYSIS.md

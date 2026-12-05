@@ -1,0 +1,7 @@
+scenario,util_min_pct,util_max_pct,session_min_s,session_max_s,recommended_target,key_metric
+Bursty / Business-Hours Sync (<=1.92M),0,77,1,1800,AWS Lambda LMI (30m Sync),67%-99.4% cheaper than 24/7 Spot; $0.41/mo idle
+Ultra-Long Batch (1.92M-3.25M),0,77,1800,5400,AWS Lambda LMI (90m Async + SQS),Matches 3.25M Spot ceiling; 8.3m faster; 0 interruptions
+Repeated Static Corpus (25K-2M),0,95,0.1,30,AWS Lambda LMI + .ikv (INKY_IKV_S3),$0.00035/req (8-way); 123 ms TTFT; 20x-130x cheaper
+24/7 Saturated No-Commitment (>78%),78,100,60,14400,Spot EC2 (us-east-1d/2) + Local NVMe,Saves $200-$332/mo vs OD LMI; >90m sessions; 1.7s warm restart
+24/7 Production SLA w/ 1-Yr CSP,78,100,1,5400,AWS Lambda LMI + 1-Yr CSP,$1069/mo beats best Spot ($1139/mo); 0 reclamation risk
+Offline .ikv Packing & Profiling,0,15,60,7200,Ephemeral Spot EC2 (launch.sh),Interactive SSH + NVMe; ~$0.01/25K pack or ~$0.35/1M pack

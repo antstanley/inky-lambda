@@ -1,0 +1,6 @@
+profile,active_hours_mo,utilization_pct,lambda_od_usd_mo,lambda_csp_usd_mo,spot_e1_247_usd_mo,spot_w2_247_usd_mo,ec2_od_247_usd_mo,savings_od_vs_spot_e1_pct
+1. Sporadic Batch (10x 1M/mo),2.9,0.4,6.44,4.79,1138.98,1351.81,1351.81,99.4
+2. Nightly 3.25M (30/mo),34.0,4.7,69.82,50.85,1138.98,1351.81,1351.81,93.9
+3. Business Hours (6h/day),183.1,25.4,374.39,272.17,1138.98,1351.81,1351.81,67.1
+4. Heavy Traffic (18h/day),543.1,75.4,1109.68,806.47,1138.98,1351.81,1351.81,2.6
+5. 24/7 Saturated (720h/mo),720.0,100.0,1471.01,1069.04,1138.98,1351.81,1351.81,-29.2

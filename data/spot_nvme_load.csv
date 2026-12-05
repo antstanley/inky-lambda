@@ -1,0 +1,7 @@
+scenario,storage_backing,size_gib,measured_s,throughput_mbs,throughput_gibs,speedup_vs_lambda,notes
+AWS Lambda Cold Init (24 GiB),S3 VPC GW -> /tmp -> VRAM,16.28,72.60,240.0,0.224,1.00,66.95s S3 + 5.66s VRAM/init
+Cold Local NVMe #1 (drop_caches=3),Local NVMe SSD (4-thr pread),16.28,45.75,380.0,0.356,1.59,85% of raw NVMe BW w/ H2D overlap
+Cold Local NVMe #2 (drop_caches=3),Local NVMe SSD (4-thr pread),16.28,45.44,383.0,0.358,1.60,Repeatable within 0.7% (-27.2s)
+Cold NVMe (INKY_DROP_PAGE_CACHE=1),Local NVMe + FADV_DONTNEED,16.28,45.47,383.0,0.358,1.60,Zero throughput penalty; 32 GiB RAM free
+Raw NVMe Direct Read (4 GiB dd),nvme1n1 O_DIRECT ceiling,4.00,9.56,449.0,0.418,,AWS Nitro 1/12-host .xlarge slice ceiling
+Warm Linux Page Cache -> VRAM,Host 32 GiB RAM -> PCIe Gen4,16.28,1.71,12455.0,11.600,42.46,42.5x faster than Lambda S3 cold start

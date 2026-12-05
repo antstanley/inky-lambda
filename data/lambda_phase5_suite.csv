@@ -1,0 +1,7 @@
+test_id,test_name,before_24g_fp16_ttft_ms,after_24g_fp16_ttft_ms,after_8g_kv4_ttft_ms,before_24g_fp16_srv_toks,after_24g_fp16_srv_toks,after_8g_kv4_srv_toks,after_p6_24g_kv4_srv_toks,before_client_toks,after_24g_client_toks,after_8g_client_toks,after_p6_client_toks,prefill_before_toks,prefill_after_24g_toks,prefill_after_8g_toks
+B,Warm Short (150 tok),98.3,72.7,72.8,129.43,129.77,129.31,,,,,,,
+C,Warm Long 2.4K (2423 tok),1446.7,699.5,701.6,115.56,115.04,115.19,,,,,,1676.9,3466.9,3456.5
+D1,Warm Sampled (128 tok),101.5,83.6,82.8,125.70,125.44,124.80,,,,,,,
+D2,Warm LoopCD Adaptive,100.4,72.6,72.9,102.48,102.05,101.68,,,,,,,
+E1,4-Way Concurrent (512 tok),,,,119.90,171.77,172.84,,90.39,112.07,116.59,,,,
+E2,8-Way Concurrent (1024 tok),,,,119.00,231.95,246.56,253.82,100.11,162.94,173.54,182.86,,,

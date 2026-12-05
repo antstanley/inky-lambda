@@ -1,0 +1,15 @@
+category,item,status,monthly_fixed_usd,per_event_usd,notes
+Fixed Idle,S3 Model Weights (17.48 GB),Actual,0.402,,Shared by Lambda & EC2
+Fixed Idle,S3 .ikv 25K Cartridge (0.27 GB),Actual,0.006,,Optional (1M=$0.21/mo; 2M=$0.42/mo)
+Fixed Idle,ECR Slim OCI Image (40.6 MB),Actual,0.004,,vs 12 GB PyTorch/vLLM ($1.20/mo)
+Fixed Idle,VPC + S3 Gateway Endpoint,Actual,0.000,,Zero hourly & zero GB fee
+Fixed Idle,Total Actual Idle (Scale-to-Zero),Actual,0.412,,Model + 25K .ikv + ECR + VPC
+Fixed Idle,Avoided: 12 GB PyTorch/vLLM ECR,Avoided Trap,1.200,,295x larger ECR storage
+Fixed Idle,Avoided: S3 Interface Endpoint (3 AZ),Avoided Trap,21.900,,PrivateLink $0.01/hr/AZ
+Fixed Idle,Avoided: NAT Gateway (730 hr/mo),Avoided Trap,32.850,,$0.045/hr fixed NAT fee
+Variable Transfer,SQS Async Destination (3 reqs),Actual,,0.0000012,1M reqs/mo free tier
+Variable Transfer,prompt_s3 3.25M Prompt (8.05 MB),Actual,,0.0000054,1 PUT + 1 GET + 1 DEL via S3 GW
+Variable Transfer,Same-Region S3 Model Pull (17.48 GB),Actual,,0.0002100,~522 GETs via S3 GW ($0.00/GB)
+Variable Transfer,Avoided: S3 Interface Endpoint Pull,Avoided Trap,,0.1750000,$0.01/GB PrivateLink data fee
+Variable Transfer,Avoided: Cross-Region S3 Pull,Avoided Trap,,0.3500000,$0.02/GB inter-region transfer
+Variable Transfer,Avoided: NAT Gateway Model Pull,Avoided Trap,,0.7900000,$0.045/GB NAT processing (3750x!)

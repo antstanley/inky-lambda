@@ -1,0 +1,6 @@
+engine_phase,short_fp16_toks,short_fp16_nograph_toks,short_kv8_toks,short_kv4_toks,short_loopcd_toks,decode_3700_fp16_toks,decode_3700_kv4_toks,warm_vram_load_s,warm_vram_load_gibs
+llama.cpp CUDA,82.46,,,,,,,,
+Phase 1 (No Graph),104.06,104.06,103.54,,90.10,92.80,,,
+Phase 2 (CUDA Graph),110.15,,109.72,,94.72,97.71,,,
+Phase 2b (BEFORE),118.89,112.22,118.02,,101.04,103.30,,3.57,5.0
+Phase 5/6 (AFTER),119.57,113.17,119.04,118.99,101.77,103.25,102.90,1.70,11.6

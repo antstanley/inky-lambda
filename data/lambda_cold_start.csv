@@ -1,0 +1,7 @@
+memory_mb,mem_per_vcpu,phase,commit,s3_model_s,s3_ikv_s,ikv_mount_s,vram_load_s,flush_and_init_overhead_s,total_init_s,vram_load_gibs,tmp_reclaimed,outcome
+8192,4.0,BEFORE (Phase 2b),f903698,82.84,0.00,0.00,51.71,0.00,134.55,0.31,false,CRASH (InitResourceExhausted)
+8192,4.0,Phase 5 (KV4),4ed0b3b,82.57,0.00,0.00,28.25,0.18,111.00,0.58,true,PASS (0 OOM)
+8192,4.0,Phase 6 (KV4+Sparse+.ikv),35305f4,82.66,1.32,0.16,28.95,0.21,113.30,0.56,true,PASS (25K .ikv + 8-way)
+24576,8.0,BEFORE (Phase 2b),f903698,67.90,0.00,0.00,3.95,0.00,71.85,4.12,false,PASS (16.28 GiB left in /tmp)
+24576,8.0,Phase 5 (FP16 DONTNEED),4ed0b3b,67.09,0.00,0.00,2.09,25.58,94.76,11.20,true,PASS (+25s NVMe flush stall)
+24576,8.0,Phase 6 (Unlink-Before-Evict),35305f4,66.86,0.00,0.00,2.06,3.08,72.00,11.30,true,PASS (zero NVMe writeback)

@@ -1,0 +1,6 @@
+workload,sharp_tok_min,sharp_tok_max,pages_min,pages_max,fit_category,recommendation
+1. Log Forensics & Telemetry Search,128,2048,1,16,Direct 1:1 Match,Ideal for --kv4 --sparse up to 1.92M (30m) / 3.25M (90m & Spot)
+2. Legal / Policy Clause Lookup,256,4096,2,32,Strong Match,Use --effort low for amendment cross-checks; pack static corpora to .ikv
+3. Large Codebase Q&A & Bug Tracing,512,8192,4,64,Strong Fit (Verified),Pack repo to .ikv (~123 ms TTFT); --effort low for multi-hop tracing
+4. Multi-Document Synthesis,2048,16384,16,128,Moderate (Multi-Step),Use --effort low/med for iterative top_k=64 routing; consider top_k=128
+5. Global Aggregation & Counting,50000,3000000,400,25000,Diverges (Use Tools),Pair LLM with SQL / rg / Python or MapReduce; exceeds top_k budget

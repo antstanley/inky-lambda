@@ -2,7 +2,7 @@
 
 This report documents the bare-metal **AWS Spot EC2 (`g6e.xlarge`, NVIDIA L40S 48 GiB + 232.8 GiB Local NVMe SSD)** follow-up to our [AWS Lambda Managed Instances GPU max-context study](LAMBDA_MAX_CONTEXT.md).
 
-On AWS Lambda, `inky-lambda` passed `1,150,045` tokens (`1.15M`) in `821.7s` with **`17.78 GiB` of GPU VRAM still unused** — proving that **Lambda's hard `900s` invocation timeout**, not GPU VRAM, capped single-call raw prefill at `~1.15M–1.225M` tokens. Moving the exact same `WHT-KV4` + `KvPageWht2` sparse engine onto a **Spot `g6e.xlarge` with no invocation timeout and local NVMe instance storage** allowed us to:
+On our initial 15-minute synchronous AWS Lambda study, `inky-lambda` passed `1,150,045` tokens (`1.15M`) in `821.7s` with **`17.78 GiB` of GPU VRAM still unused** — proving that **Lambda's legacy `900s` invocation timeout**, not GPU VRAM, capped single-call raw prefill at `~1.15M–1.225M` tokens. Moving the exact same `WHT-KV4` + `KvPageWht2` sparse engine onto a **Spot `g6e.xlarge` with no invocation timeout and local NVMe instance storage** allowed us to push straight to the physical 48 GiB L40S VRAM wall (and subsequently motivated the follow-up **30-min sync `1.92M`** & **90-min async `3.25M`** AWS Lambda runs documented in [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)):
 
 1. **Benchmark local NVMe SSD model loading vs Lambda S3 cold start:** loading the `16.28 GiB` `Inkling-2-Mini-Q4_K_M.gguf` directly from local NVMe (`/opt/dlami/nvme`, `449 MB/s` raw `O_DIRECT`) cuts cold start from `72.6s` (Lambda S3) to **`45.44s` (`-27.2s`, `1.60×` faster)** with zero S3 transfer, and **`1.71s` (`11.6 GiB/s`, `42.5×` faster)** from warm Linux page cache.
 2. **Pass 9/9 (100%) Needle-in-a-Haystack (NIAH) recall all the way to `3,249,964` tokens (`3.25M`)** on a **single 48 GiB L40S GPU** (`774.0 tok/s` prefill, `14.73 tok/s` decode, `27.02 GiB` KV+index VRAM, `0.51 GiB` free post-prefill) — a context length whose FP16 KV cache alone would require **`99.34 GiB`** (**more than 2× the entire physical VRAM of an L40S and >1.24× an entire 80 GiB H100/A100!**).
@@ -12,16 +12,19 @@ On AWS Lambda, `inky-lambda` passed `1,150,045` tokens (`1.15M`) in `821.7s` wit
 
 ## 1. Executive Summary (Spot EC2 `g6e.xlarge` vs AWS Lambda LMI-GPU)
 
-| Metric | AWS Lambda LMI-GPU (`g6e.xlarge`, L40S) | **Spot EC2 `g6e.xlarge` (L40S + Local NVMe SSD)** | Comparison / Takeaway |
-| :--- | :--- | :--- | :--- |
-| **Max Verified Single-Call Context (NIAH PASS)** | `1,150,045` tokens (`1.15M`, `821.7s`) | **`3,249,964` tokens (`3.25M`, `70.0m`)** | **2.83× longer context**, **9/9 (100%) exact recall** (`64K → 3.25M`), zero timeout wall |
-| **FP16 KV Equivalent at Max Verified Context** | `35.25 GiB` (`1.15M`) | **`99.34 GiB` (`3.25M`)** (`92.32 GiB` @ `3.0M`) | **>1.24× an entire 80 GiB H100/A100** for KV alone — fits on 1× 48 GiB L40S! |
-| **KV + Sparse Index VRAM (`WHT-KV4` + `KvPageWht2`)** | `9.77 GiB` (`17.78 GiB` free @ `1.15M`) | **`27.02 GiB`** (`0.51 GiB` free post-PF; **`45,195 / 45,461 MiB` [`99.41%`]** peak live) | **3.68× smaller than FP16**; exact `8.500 KiB/tok` linear slope, zero 2× spike |
-| **Decode Throughput at Max Context** | `38.23 tok/s` (`1.15M`) | **`14.73 tok/s` (`3.25M`)** / `15.67 tok/s` (`3.0M`) | Still ~3× human reading speed over **3.25 million tokens** on one GPU |
-| **Empirical Physical VRAM OOM Cliff** | *(unreachable due to 900s timeout)* | **`3.33M` tokens (`max_ctx=3,358,720`)** | Tripped `cuMemAlloc(698613760): CUDA_ERROR_OUT_OF_MEMORY` on `666.2 MiB` sparse index |
-| **Cold Model Load (`16.28 GiB` → VRAM)** | `72.6s` (`66.95s` S3 + `5.66s` VRAM) | **`45.44s`** (`drop_caches=3`, `0.36 GiB/s` local NVMe SSD) | **`-27.2s` (`1.60×`) faster** than Lambda S3; `45.47s` with `INKY_DROP_PAGE_CACHE=1` |
-| **Warm Restart Model Load (Page Cache → VRAM)** | *(warm container stays loaded)* | **`1.71s` (`11.6 GiB/s` PCIe Gen4 H2D)** | **`42.5×` faster** than Lambda cold start across process restarts |
-| **Hardware Bottleneck** | **AWS Lambda `900s` timeout** (`15m` baseline; **updated to `1.92M` @ `30m` sync & `3.25M` @ `90m` async** — see [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)) | **44.39 GiB L40S VRAM** (`3.25M` PASS / `3.33M` OOM) | Lambda now matches Spot's `3.25M` VRAM ceiling via 90m async (`61.8m` vs `70.0m`); Spot retains `1.6×–42.5×` faster local NVMe load |
+| Metric | AWS Lambda LMI-GPU (15m Sync Baseline) | AWS Lambda LMI-GPU (**90m Async Follow-Up**) | **Spot EC2 `g6e.xlarge` (L40S + Local NVMe SSD)** | Comparison / Takeaway |
+| :--- | :--- | :--- | :--- | :--- |
+| **Max Verified Single-Call Context (NIAH PASS)** | `1,150,045` (`1.15M`, `821.7s`) | **`3,249,964` (`3.25M`, `61.8m`)** *(30m sync: `1.92M`)* | **`3,249,964` (`3.25M`, `70.0m`)** | Both hit the exact **`3.25M`** physical VRAM limit (`9/9` Spot, `14/14` Lambda PASS); Lambda finishes **`8.3m` faster** |
+| **FP16 KV Equivalent at Max Context** | `35.25 GiB` (`1.15M`) | **`99.34 GiB` (`3.25M`)** | **`99.34 GiB` (`3.25M`)** (`92.32 GiB` @ `3.0M`) | **>1.24× an entire 80 GiB H100/A100** for KV alone — fits on 1× 48 GiB L40S! |
+| **KV + Sparse Index VRAM (`WHT-KV4` + `KvPageWht2`)** | `9.77 GiB` (`17.78 GiB` free) | **`27.02 GiB`** (`0.51 GiB` free; **`99.4%`** peak) | **`27.02 GiB`** (`0.51 GiB` free; **`45,195 / 45,461 MiB` [`99.41%`]**) | **3.68× smaller than FP16**; identical `8.500 KiB/tok` linear slope, zero 2× spike |
+| **Decode Throughput at Max Context** | `38.23 tok/s` (`1.15M`) | **`17.37 tok/s` (`3.25M`)** | **`14.73 tok/s` (`3.25M`)** / `15.67 tok/s` (`3.0M`) | Still ~3× human reading speed over **3.25 million tokens** on one GPU |
+| **Empirical Physical VRAM OOM Cliff** | *(unreachable in 900s)* | *(same 44.39 GiB L40S ceiling)* | **`3.33M` tokens (`max_ctx=3,358,720`)** | Tripped `cuMemAlloc(698613760): CUDA_ERROR_OUT_OF_MEMORY` on `666.2 MiB` sparse index |
+| **Cold Model Load (`16.28 GiB` → VRAM)** | `72.6s` (`66.95s` S3 + `5.66s` VRAM) | `72.4s` (`67.22s` S3 + `5.23s` VRAM) | **`45.44s`** (`drop_caches=3`, `0.36 GiB/s` local NVMe SSD) | **`-27.2s` (`1.60×`) faster** than Lambda S3; `45.47s` with `INKY_DROP_PAGE_CACHE=1` |
+| **Warm Restart Model Load (Page Cache → VRAM)** | *(warm container stays loaded)* | *(warm container stays loaded)* | **`1.71s` (`11.6 GiB/s` PCIe Gen4 H2D)** | **`42.5×` faster** than Lambda cold start across process restarts |
+| **Hardware Bottleneck** | Legacy AWS Lambda `900s` timeout | **44.39 GiB L40S VRAM** (`68.6%` of `5,400s` timeout) | **44.39 GiB L40S VRAM** (`3.25M` PASS / `3.33M` OOM) | Lambda now matches Spot's `3.25M` ceiling via 90m async ([LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)); Spot retains `1.6×–42.5×` faster local NVMe load |
+
+![Spot EC2 vs AWS Lambda Clock & Cost Overlay](charts/xref_01_lambda_vs_spot_clock_paradox.png)
+*Raw data: [data/spot_niah_ladder.csv](data/spot_niah_ladder.csv), [data/lambda_niah_ladder.csv](data/lambda_niah_ladder.csv), [data/cost_spot_vs_lambda.csv](data/cost_spot_vs_lambda.csv).*
 
 ---
 
@@ -42,6 +45,9 @@ On AWS Lambda, `inky-lambda` passed `1,150,045` tokens (`1.15M`) in `821.7s` wit
 | **Cold Local NVMe → VRAM (`INKY_DROP_PAGE_CACHE=1`)** | Local NVMe SSD + streaming `POSIX_FADV_DONTNEED` | **`45.47s`** | **`~383 MB/s`** (`0.36 GiB/s`) | **Zero throughput penalty** while keeping all 32 GiB host RAM free |
 | **Warm Linux Page-Cache → VRAM** | Host RAM (`32 GiB`) → PCIe Gen4 H2D | **`1.71–1.73s`** | **`11.6 GiB/s`** | **`42.5×` faster** than Lambda S3 cold start across engine restarts |
 | *Reference: AWS Lambda LMI-GPU Cold Init (`24 GiB`)* | *S3 VPC Gateway (`s5cmd`) → `/tmp` → VRAM* | *`72.6s`* | *`0.24 GiB/s` S3 + `2.9 GiB/s` load* | *`66.95s` S3 download + `5.66s` VRAM/buffer init (unlink-before-evict)* |
+
+![Local NVMe SSD vs AWS Lambda S3 Model Load](charts/14_spot_nvme_load.png)
+*Raw data: [data/spot_nvme_load.csv](data/spot_nvme_load.csv).*
 
 *Storage takeaway:* Because `g6e.xlarge` is a 4-vCPU (`1/12`) slice of a `g6e.48xlarge` host, AWS Nitro shapes its local NVMe instance store to `~450 MB/s` (still **3.6× faster** than baseline `125 MB/s` `gp3` EBS and **1.6× faster** than S3 cold downloads on Lambda). Once loaded into the 32 GiB host page cache, restarts hit full **`11.6 GiB/s` PCIe Gen4 (`1.71s`)**.
 
@@ -64,6 +70,9 @@ All rungs tested at **`depth = 35%`** (deep inside the sparse-retrieved far zone
 | **3.25M** | `35%` | **`3,249,964`** | `8.05 MB` | `512` | **`774.0 tok/s`** (`70.0m`) | **`14.73 tok/s`** | `4,207.5s` | **`27.02 GiB`** (`27,671 MiB`) | **`0.51 GiB`** (`525 MiB`; **`266 MiB`** live PF) | **`99.34 GiB`** *(>2× L40S!)* | **PASS** (`FIRMWARE-3.25M-D35-6A89`) |
 | *3.285M* | `35%` | *~3,285,000* | `8.14 MB` | `128` | *hit 7200s HTTP client timeout* | — | `7,200.0s` | *peak `45,275 / 45,461 MiB` (`99.59%`)* | *`186 MiB` live during PF* | *`100.41 GiB`* | *Timed out (`chunk=128` 4× MoE sweep penalty)* |
 | **3.33M-OOM** | `35%` | *~3,330,000* | `8.25 MB` | `128` | — | — | `14.1s` | *`kv_full` OK; failed on `666.2 MiB` idx* | **`0 MiB` (OOM)** | *`101.79 GiB`* | **OOM CLIFF (`CUDA_ERROR_OUT_OF_MEMORY`)** |
+
+![Spot EC2 NIAH Ladder & 3.33M OOM Cliff](charts/15_spot_niah_ladder.png)
+*Raw data: [data/spot_niah_ladder.csv](data/spot_niah_ladder.csv).*
 
 > Every single completed rung from **`64K` through `3,249,964` tokens (`9/9`)** returned the exact target firmware identifier verbatim with zero hallucination or extra text!
 

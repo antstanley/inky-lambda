@@ -1,0 +1,7 @@
+mode,lanes,mount_ms,query_prefill_ms,total_ttft_ms,speedup_vs_raw,agg_decode_toks,per_lane_decode_toks,prefix_vram_mib,naive_dup_vram_mib,recall
+Raw 25K Prefill,1,0.0,10662.8,10662.8,1.0,94.78,94.78,255.6,255.6,PASS
+.ikv Zero-Prefill Mount,1,25.2,137.6,162.8,65.5,94.50,94.50,255.6,255.6,PASS
+Mid-File Hybrid Slice (0:7000),1,18.3,481.6,499.9,21.3,95.00,95.00,255.6,255.6,PASS
+SharedPrefix Cascade (1L),1,0.0,108.8,108.8,98.0,87.03,87.03,255.6,255.6,PASS
+SharedPrefix Cascade (4L),4,0.0,276.9,276.9,38.5,135.11,33.78,255.6,1022.4,PASS
+SharedPrefix Cascade (8L),8,0.0,492.3,492.3,21.7,179.91,22.49,255.6,2044.8,PASS

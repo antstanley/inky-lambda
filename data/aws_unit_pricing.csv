@@ -1,0 +1,7 @@
+tier,base_compute_usd_hr,lmi_mgmt_fee_usd_hr,ebs_gp3_usd_hr,public_ipv4_usd_hr,effective_usd_hr,effective_usd_min,discount_vs_od_pct,notes
+Lambda LMI (1-Yr CSP ~30%),1.3027,0.1814,0.0000,0.0000,1.4841,0.0247,20.3,30% CSP on base EC2 + 9.75% OD mgmt fee
+Spot EC2 us-east-1d (Low),1.5654,0.0000,0.0110,0.0050,1.5814,0.0264,15.9,Best observed Spot + 100G gp3 + IPv4
+Spot EC2 us-east-2 (Mid),1.6749,0.0000,0.0110,0.0050,1.6909,0.0282,10.0,Mid observed Spot + 100G gp3 + IPv4
+EC2 On-Demand (Base),1.8610,0.0000,0.0110,0.0050,1.8770,0.0313,0.0,On-Demand + 100G gp3 + IPv4
+Spot EC2 us-west-2a (Obs),1.8610,0.0000,0.0110,0.0050,1.8770,0.0313,0.0,Peak L40S demand Spot (0% discount)
+Lambda LMI On-Demand,1.8610,0.1814,0.0000,0.0000,2.0424,0.0340,-9.75,No GB-sec/EBS/IPv4 fees; Scale-to-Zero

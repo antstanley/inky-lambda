@@ -1,0 +1,9 @@
+mode,phase,kv_compression_x,argmax_matches,argmax_total,argmax_pct,worst_kl_div,niah_result,notes
+FP16 (BEFORE),Phase 2b,1.00,41,41,100.0,0.006383,,Scalar prefill baseline
+KV8 (BEFORE),Phase 2b,2.00,41,41,100.0,0.005862,,Bit-packed int8 KV
+FP16 (AFTER),Phase 5/6,1.00,41,41,100.0,0.006110,,WMMA FlashAttention + GM_BN=64
+KV8 (AFTER),Phase 5/6,2.00,41,41,100.0,0.005595,,2.0x KV + WMMA FlashAttention
+WHT-KV4 (AFTER),Phase 5/6,3.76,41,41,100.0,0.061138,,Orthogonal WHT-128 + Rademacher 4-bit
+Sparse KvPageWht2 (32K-512K),Phase 6,3.68,,,,,8/8 PASS,Up to 476K tokens in 4.25 GiB VRAM
+Sparse KvPageWht2 (64K-3.25M),2e2eb6c,3.68,,,,,23/23 PASS,14/14 Lambda + 9/9 Spot (99.4% VRAM)
+.ikv + SharedPrefix (25K),Phase 6,3.76,,,,,8/8 PASS,Byte-exact 1L; 8/8 concurrent Lambda

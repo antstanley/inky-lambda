@@ -6,7 +6,7 @@ This report documents the architecture upgrades, incremental **Needle-in-a-Hayst
 2. **New 30-Minute Synchronous (`1,800s`, [AWS announcement](https://aws.amazon.com/blogs/compute/announcing-30-minute-timeout-for-on-demand-aws-lambda-event-functions/)):** Passed **`1.50M` (`1,510,657` tok)** in `1,216.0s` (`20m 16s`) and **`1.92M` (`1,919,995` tok)** in **`1,688.4s` (`28m 08s`, `93.8%` of 30m)** — a **+67% jump** in single-call synchronous context (`~1.99M–2.00M` theoretical 30m ceiling), still leaving `11.29 GiB` VRAM free.
 3. **90-Minute Asynchronous on Lambda Managed Instances (`5,400s`, `InvocationType=Event` + `prompt_s3` + SQS Destination):** Passed **`2.50M` (`2,499,637` tok)** in `2,486.7s` (`41m 27s`) and **`3.25M` (`3,249,964` tok)** in **`3,705.7s` (`61m 46s`, `68.6%` of 90m)** — **matching our bare-metal Spot EC2 `3.25M` ceiling token-for-token at `99.41%` of all usable 48 GiB L40S VRAM (`99.34 GiB` FP16 KV equivalent, >1.24× an 80 GiB H100/A100!)** while running **`8.3 minutes` (`13.5%`) faster** than Spot EC2 (`878.6` vs `774.0 tok/s` prefill; `17.37` vs `14.73 tok/s` decode)!
 
-Across all **13 live AWS Lambda invocations** spanning `64K → 3.25M`, `inky-lambda` achieved **13/13 (100%) verbatim exact needle recall** at `35%` depth with zero OOMs, zero VRAM leaks, and zero container rebuilds between the 15-min, 30-min, and 90-min phases.
+Across all **14 live AWS Lambda invocations** spanning **12 unique context tiers** (`64K → 3.25M`, with `64K` verified across all three modes: 15m sync, 30m sync, and 90m async), `inky-lambda` achieved **14/14 (100%) verbatim exact needle recall** at `35%` depth with zero OOMs, zero VRAM leaks, and zero container rebuilds between the 15-min, 30-min, and 90-min phases.
 
 ---
 
@@ -18,6 +18,9 @@ Across all **13 live AWS Lambda invocations** spanning `64K → 3.25M`, `inky-la
 | **AWS Lambda — 30m Sync (`1,800s`, NEW)** | **`1,919,995` (`1.92M`)** | **`1,140.0 tok/s`** (`28m 04s`) | **`26.57 tok/s`** | **`1,688.4s` (`28m 08s`, `93.8%`)** | `16.24 GiB` | `11.29 GiB` | `58.75 GiB` | `1,800s` sync cap (`~1.99M` wall) |
 | **AWS Lambda — 90m Async (`5,400s`, `Event` + SQS)** | **`3,249,964` (`3.25M`)** | **`878.6 tok/s`** (`61m 39s`) | **`17.37 tok/s`** | **`3,705.7s` (`61m 46s`, `68.6%`)** | **`27.02 GiB`** | **`0.51 GiB`** | **`99.34 GiB`** | **44.39 GiB L40S VRAM (`99.4%` peak!)** |
 | *Reference: Spot EC2 `g6e.xlarge` ([SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md))* | *`3,249,964` (`3.25M`)* | *`774.0 tok/s` (`70m 00s`)* | *`14.73 tok/s`* | *`4,207.5s` wall (local HTTP)* | *`27.02 GiB`* | *`0.51 GiB`* | *`99.34 GiB`* | *44.39 GiB L40S VRAM (`3.33M` OOM)* |
+
+![AWS Lambda Timeout Tiers Bottleneck Flip](charts/12_lambda_timeout_tiers.png)
+*Raw data: [data/lambda_timeout_tiers.csv](data/lambda_timeout_tiers.csv).*
 
 > **Key Takeaway:** With Lambda Managed Instances' **30-minute synchronous** and **90-minute asynchronous** timeouts paired with `prompt_s3` + SQS Destinations, **serverless AWS Lambda GPU no longer sacrifices context length relative to bare-metal EC2** — it reaches the exact same `3,249,964`-token physical L40S VRAM ceiling (`3.33M` OOM cliff) with Scale-to-Zero (`MinExecutionEnvironments=0`), zero container changes (`40.6 MB` ECR image), and even higher sustained GPU boost clocks (`2,520 MHz` vs `2,040 MHz` on our Spot host).
 
@@ -50,7 +53,7 @@ Across all **13 live AWS Lambda invocations** spanning `64K → 3.25M`, `inky-la
 
 ---
 
-## 4. Complete Live AWS Lambda Results (`64K → 3.25M`, 13/13 PASS)
+## 4. Complete Live AWS Lambda Results (`64K → 3.25M`, 14/14 PASS Across 12 Unique Tiers)
 
 ### A. Phase 1 — Legacy 15-Minute Synchronous Ladder (`Timeout = 900s`, `max_ctx = 2,097,152`, 8/8 PASS)
 
@@ -65,7 +68,7 @@ Across all **13 live AWS Lambda invocations** spanning `64K → 3.25M`, `inky-la
 | **1M** | `1,006,625` | `2.49 MB` | `direct/sync` | `1,466.6 tok/s` (`686.4s`) | `41.57 tok/s` | `693.3s` | `8.61 GiB` (`8,816 MiB`) | `18.94 GiB` | `30.88 GiB` *(OOM)* | **PASS** (`FIRMWARE-1M-D35-54B6`) |
 | **1.15M** | `1,150,045` | `2.85 MB` | `prompt_s3/sync` | `1,408.1 tok/s` (`816.8s`) | `38.23 tok/s` | `821.7s` | `9.77 GiB` (`10,006 MiB`) | `17.78 GiB` | `35.25 GiB` *(OOM)* | **PASS** (`FIRMWARE-1.15M-D35-EBE4`) |
 
-### B. Phase 2 — New 30-Minute Sync & 90-Minute Async Ladder (`Timeout = 5400s`, `max_ctx = 3,276,800`, 5/5 PASS)
+### B. Phase 2 — New 30-Minute Sync & 90-Minute Async Ladder (`Timeout = 5400s`, `max_ctx = 3,276,800`, 6/6 PASS)
 
 | Rung | Mode | Prompt Tokens | Payload | Transport | Prefill Speed (Time) | Decode Speed | CloudWatch `platform.report` | KV + Idx VRAM | Free VRAM (Post-PF) | FP16 KV Equiv. | Exact Needle Recall |
 | :--- | :---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
@@ -76,7 +79,14 @@ Across all **13 live AWS Lambda invocations** spanning `64K → 3.25M`, `inky-la
 | **2.50M** | **90m Async** | **`2,499,637`** | `6.19 MB` | `prompt_s3/async` | **`1,007.7 tok/s`** (`41m 21s`) | **`21.60 tok/s`** | **`2,486.69s` (`41m 27s`)** | `20.94 GiB` (`21,443 MiB`) | `6.59 GiB` (`6,751 MiB`) | `76.44 GiB` *(~H100)* | **PASS** (`FIRMWARE-2.40M-D35-D23D`) |
 | **3.25M** | **90m Async** | **`3,249,964`** | `8.05 MB` | **`prompt_s3/async`** | **`878.6 tok/s`** (`61m 39s`) | **`17.37 tok/s`** | **`3,705.65s` (`61m 46s`)** | **`27.02 GiB`** (`27,671 MiB`) | **`0.51 GiB`** (`523 MiB`) | **`99.34 GiB`** *(>2× L40S!)* | **PASS** (`FIRMWARE-3.25M-D35-6A89`) |
 
-> Every single rung (`13/13` across Phases 1 & 2) returned the exact target firmware identifier verbatim with zero hallucination or extra text.
+![Live AWS Lambda Incremental NIAH Context Ladder](charts/13_lambda_niah_ladder.png)
+*Raw data: [data/lambda_niah_ladder.csv](data/lambda_niah_ladder.csv). For the direct Lambda vs. Spot EC2 overlay, see [EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md).*
+
+> Every single rung (**14/14** across Phases 1 & 2, covering **12 unique context tiers** `64K → 3.25M`) returned the exact target firmware identifier verbatim with zero hallucination or extra text.
+>
+> *Data notes:*
+> - **Retained VRAM on `64K` Async (`16.24 GiB`):** That async smoke test ran on the warm container immediately after the `1.92M` sync run; `Engine::reserve_fresh()` retained the already-allocated `1.92M` KV buffer rather than shrinking on a smaller prompt (zero churn/fragmentation). Fresh-allocation VRAM slope calculations below use the fresh-boot `64K` sync row (`1,203 MiB`).
+> - **`2.50M` needle label (`FIRMWARE-2.40M-D35-D23D`):** Passed `--rungs 2460k` at `--fill-ratio 0.9918`; the harness labels binary MiB (`2460/1024 = 2.40M`) in the tag while actual tokenized context landed at `2,499,637` tokens (`2.50M` decimal).
 
 ---
 
@@ -85,6 +95,7 @@ Across all **13 live AWS Lambda invocations** spanning `64K → 3.25M`, `inky-la
 ### A. VRAM Scaling — Exact `8.500 KiB/tok` Linear Growth Across All 3.25M Tokens
 - Across all runs at `max_ctx = 3,276,800` (`61,338 → 3,249,964` tokens):
   $$\frac{27,671.0 - 1,203.0\text{ MiB}}{3,249,964 - 61,338\text{ tok}} = 8.5000\text{ KiB/tok} \quad (\text{exact } WHT\text{-}KV4\text{ theoretical } 8.50\text{ KiB/tok})$$
+- **Exact `max_ctx` sparse-index offset between Phase 1 and Phase 2:** At identical `64K` (`61,338` tok), Phase 1 (`max_ctx = 2,097,152`) used `969 MiB` (`0.95 GiB`) whereas Phase 2 (`max_ctx = 3,276,800`) used `1,203 MiB` (`1.17 GiB`) — an exact **`+234 MiB`** fixed delta because `KvPageWht2`'s page-index buffer (`sum_buf`) allocates proportionally to `max_ctx` (`~416 MiB` @ 2M vs `~650 MiB` @ 3.25M), while `kv_full` grows lazily at exactly `8.500 KiB/tok`.
 - **Exact conservation invariant:** `kv_vram_mib + free_vram_mib = 28,194.4 ± 0.7 MiB` (`27.53 GiB`) across every single rung from `64K` to `3.25M` — proving **zero CUDA memory leaks, zero fragmentation, and zero `2×` reallocation spike** in `Engine::reserve_fresh()`.
 - At **`3.25M`** (`3,249,964` tok), `kv_vram_mib = 27,671.0 MiB` (`27.02 GiB`) and `free_vram_mib = 523.4 MiB` (`0.51 GiB` post-prefill; `~265 MiB` free during `INK_CHUNK=512` prefill = **`99.41%` of usable L40S VRAM**), right below the empirical **`3.33M` `CUDA_ERROR_OUT_OF_MEMORY` cliff** measured on identical L40S hardware in [SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md).
 

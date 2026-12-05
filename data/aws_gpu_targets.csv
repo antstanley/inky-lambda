@@ -1,0 +1,5 @@
+instance_family,gpu,arch,vram_gb,mem_bw_gbs,model_weights_gb,free_vram_est_gb,est_max_sparse_ctx_k,role_note
+g6e,NVIDIA L40S,sm_89 (Ada),48,864,16.28,27.53,3250,Flagship: 3.25M verified (99.4% VRAM)
+g5,NVIDIA A10G,sm_86 (Ampere),24,600,16.28,6.50,650,Spot value: 128K-512K+ sparse & 16+ lanes
+g6 / gr6,NVIDIA L4,sm_89 (Ada),24,300,16.28,6.50,650,Low-cost Ada: 128K-512K+ sparse
+g4dn,NVIDIA T4,sm_75 (Turing),16,320,16.28,0.00,0,Spot fallback: needs smaller quant + --kv4

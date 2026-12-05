@@ -1,0 +1,6 @@
+lanes,total_gen_tokens,before_fp16_toks,after_fp16_toks,after_kv4_toks,throughput_gain,ttft_before_ms,ttft_after_ms,p100_before_ms,p100_after_ms,before_is_est
+1,128,108.64,111.52,110.65,1.03,105.0,79.2,1178,1148,false
+2,256,108.28,141.44,141.51,1.31,164.5,124.6,2364,1809,false
+4,512,107.92,151.03,151.29,1.40,278.9,211.1,4744,3384,false
+8,1024,107.86,206.56,212.07,1.97,501.3,379.2,9494,4829,false
+16,2048,108.00,270.58,262.87,2.51,,709.4,18988,7569,true

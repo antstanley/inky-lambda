@@ -1,0 +1,20 @@
+section,platform,engine,hardware,memory_gb,workload,metric_toks,baseline_llama_toks,speedup_vs_llama,kv_mode,kv_ram_ratio,notes
+Throughput,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,Decode Short,63.0,33.1,1.90,FP16,1.00,vs LM Studio llama.cpp 2.80.1
+Throughput,Spot EC2 (CUDA),inky-lambda,NVIDIA L40S (2040 MHz),48,Decode Short,119.57,82.46,1.45,FP16,1.00,vs llama.cpp CUDA
+Throughput,AWS Lambda (CUDA),inky-lambda,NVIDIA L40S (2520 MHz),48,Decode Short,129.77,82.46,1.57,FP16,1.00,2520 MHz boost
+Throughput,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,Decode @ 2.4K,58.2,31.7,1.84,FP16,1.00,2.4K context
+Throughput,Spot EC2 (CUDA),inky-lambda,NVIDIA L40S (2040 MHz),48,Decode @ 2.4K,105.48,,,FP16,1.00,2416 tok context
+Throughput,AWS Lambda (CUDA),inky-lambda,NVIDIA L40S (2520 MHz),48,Decode @ 2.4K,115.56,,,FP16,1.00,2423 tok context
+Throughput,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,Prefill @ 2.4K,2200.0,381.0,5.77,FP16,1.00,M5 neural accelerators (2394 tok)
+Throughput,Spot EC2 (CUDA),inky-lambda,NVIDIA L40S (2040 MHz),48,Prefill @ 2.4K,3088.4,3851.1,0.80,FP16,1.00,WMMA FlashAttention (2416 tok)
+Throughput,AWS Lambda (CUDA),inky-lambda,NVIDIA L40S (2520 MHz),48,Prefill @ 2.4K,3466.9,3851.1,0.90,FP16,1.00,WMMA FlashAttention (2423 tok)
+KV Tradeoff,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,KV @ 2.5K (FP16),58.7,,,FP16 (246 MiB),1.00,Baseline exact
+KV Tradeoff,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,KV @ 5.5K (FP16),57.4,,,FP16 (336 MiB),1.00,Baseline exact
+KV Tradeoff,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,KV @ 15K (FP16),53.2,,,FP16 (642 MiB),1.00,Baseline exact
+KV Tradeoff,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,KV @ 2.5K (--kv-disk),36.3,,,kv-disk (118 MiB),0.48,-38% decode speed (SSD stream)
+KV Tradeoff,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,KV @ 5.5K (--kv-disk),30.8,,,kv-disk (164 MiB),0.49,-46% decode speed (SSD stream)
+KV Tradeoff,Apple Silicon (Metal 4),erisinky (inkling),Apple M5 Pro,48,KV @ 15K (--kv-disk),17.8,,,kv-disk (314 MiB),0.49,-67% decode speed (SSD stream)
+KV Tradeoff,Spot EC2 (CUDA),inky-lambda,NVIDIA L40S,48,KV @ 3.6K (FP16),103.25,,,FP16 (282 MiB),1.00,Baseline exact
+KV Tradeoff,Spot EC2 (CUDA),inky-lambda,NVIDIA L40S,48,KV @ 3.6K (WHT-KV4),102.90,,,WHT-KV4 (75 MiB),0.266,-0.3% speed for 3.76x less VRAM
+KV Tradeoff,Spot EC2 (CUDA),inky-lambda,NVIDIA L40S,48,KV @ 8K (FP16),97.57,,,FP16 (432 MiB),1.00,Baseline exact
+KV Tradeoff,Spot EC2 (CUDA),inky-lambda,NVIDIA L40S,48,KV @ 8K (WHT-KV4),97.49,,,WHT-KV4 (115 MiB),0.266,-0.1% speed for 3.76x less VRAM

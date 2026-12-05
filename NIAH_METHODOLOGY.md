@@ -29,7 +29,7 @@ Four deliberate design choices prevent degenerate shortcuts:
 ### 1.2 Transport, VRAM Conservation & Ceiling Guards
 - **Payload transport (`direct` vs `prompt_s3`):** AWS Lambda enforces a hard `6,291,456`-byte (`6 MB`) synchronous invoke payload cap. Whenever UTF-8 prompt bytes exceed `5.2 MB` under `--target lambda`, the harness stages the prompt in S3 (`niah-tmp/...`), sends `{"prompt_s3": "s3://..."}` (downloaded inside Lambda via `s5cmd` over the S3 VPC Gateway Endpoint and immediately unlinked from `/tmp`), and removes the S3 object in a `finally:` block.
 - **Exact hardware VRAM telemetry:** Every response returns `inky_stats.kv_vram_mib` (KV buffers + `KvPageWht2` index + shared prefix) and `inky_stats.free_vram_mib` (`cuMemGetInfo_v2`). Checking `kv_vram_mib + free_vram_mib == const` across escalating rungs (`28,196.3 ± 0.8 MiB` from `64K` to `3.25M`) verifies zero CUDA leaks, zero fragmentation, and zero `2×` reallocation spikes in `Engine::reserve_fresh()`.
-- **Fail-safe pacing:** `--max-wall-s` projects the next rung's wall time from the previous rung's `prefill_tok_s` and stops safely before Lambda's `900s` timeout (`0` disables the wall cap for Spot EC2). Results flush atomically (`.tmp` + `os.replace`) after every rung so multi-hour Spot runs never lose completed data.
+- **Fail-safe pacing:** `--max-wall-s` projects the next rung's wall time from the previous rung's `prefill_tok_s` and stops safely before Lambda's configured timeout (`900s` legacy 15m sync, `1,800s` 30m sync, or `5,400s` 90m async; `0` disables the wall cap for Spot EC2). Results flush atomically (`.tmp` + `os.replace`) after every rung so multi-hour runs never lose completed data.
 
 ---
 
@@ -67,7 +67,7 @@ When the question arrives at token `3,249,964`, retrieving the needle embedded a
 2. **Exact physical resource scaling laws (100% identical to real-world workloads!):**
    - **VRAM:** `8.500 KiB/tok` `WHT-KV4` + `0.203 KiB/tok` `KvPageWht2` index = `~8.71 KiB/tok` (`3.68×` smaller than FP16) holds regardless of whether tokens are telemetry logs, source code, legal filings, or books.
    - **Prefill latency & throughput:** `774–2,139 tok/s` (`+0.20–0.23 ms/tok` per million tokens) depends only on token count, `INK_CHUNK`, and GPU clock — not text domain.
-   - **Decode latency:** `99 tok/s` (`64K`) → `41.6 tok/s` (`1M` Lambda) → `14.7 tok/s` (`3.25M` Spot) is purely a function of token count (`nfar` pages scanned per token).
+   - **Decode latency:** `99 tok/s` (`64K`) → `41.6 tok/s` (`1M` Lambda) → `17.4 tok/s` (`3.25M` Lambda) / `14.7 tok/s` (`3.25M` Spot) is purely a function of token count (`nfar` pages scanned per token) and GPU clock.
 3. **Sharp sparse retrieval & 4-bit readout fidelity:** The 2-bit Lloyd-Max sketch can discriminate a single high-salience 16-token span out of `203,040` spans (`0.25%` selectivity), and 4-bit `WHT-KV4` preserves arbitrary high-entropy identifiers verbatim.
 
 ### Where Single-Needle NIAH Is *Easier* Than Real-World Tasks
@@ -84,11 +84,14 @@ The practical dividing line for `KvPageWht2` (`top_k = 64` sharp pages = **`8,19
 
 | Real-World Workload | Sharp Far Tokens Needed / Step | Mapping to NIAH & `KvPageWht2` (`top_k=64`) | Practical Recommendation on `inky-lambda` |
 | :--- | :--- | :--- | :--- |
-| **1. Log Forensics, Incident Triage & Telemetry Search** *(find exact error/request ID in millions of log lines)* | `128 – 2,048 tok` (`1–16` pages) | **Direct 1:1 match with NIAH.** Sparse signal buried in noisy structured logs; high query-key match. | Ideal workload for `--kv4 --sparse` up to `1.15M` (Lambda) or `3.25M` (Spot). |
+| **1. Log Forensics, Incident Triage & Telemetry Search** *(find exact error/request ID in millions of log lines)* | `128 – 2,048 tok` (`1–16` pages) | **Direct 1:1 match with NIAH.** Sparse signal buried in noisy structured logs; high query-key match. | Ideal workload for `--kv4 --sparse` up to `1.92M` (30m Sync Lambda) or `3.25M` (90m Async Lambda & Spot EC2). |
 | **2. Legal / Compliance / Policy Clause Lookup** *(locate specific covenant, SLA threshold, or exception across thousands of pages)* | `256 – 4,096 tok` (`2–32` pages) | **Strong match.** Specific named entities/clauses score sharply in 2-bit WHT sketches; watch for superseded amendments (temporal distractors). | Use `--effort low` so the model cross-checks amendment dates across multiple retrieved pages; pack static corpora into `.ikv` cartridges (`INKY_IKV_S3`). |
 | **3. Large Codebase Q&A & Bug Localization** *(navigate 25K–1M+ token monorepo, trace API contracts, inspect configs)* | `512 – 8,192 tok` (`4–64` pages) | **Strong fit (verified on our 25K Rust codebase 3-fact `.ikv` benchmark, 8/8 PASS).** Different KV heads (`8 heads × 8 full layers`) retrieve distinct files simultaneously. | Compile repos offline into `.ikv` cartridges (`inky-lambda pack --kv4 --wrap-prefix`) for `~123 ms` TTFT on Lambda; enable `--effort low` for multi-hop symbol tracing (`A -> B -> C`). |
 | **4. Multi-Document Synthesis & Cross-Referencing** *(compare 5–20 sections or track changing state across a long transcript)* | `2,048 – 16,384 tok` (`16–128` pages) | **Moderate-to-harder than single-NIAH.** Fits well when spread across decode steps (each output token dynamically re-runs `k_score_pages_wht2` and can attend to a *different* set of 64 pages!), but near-miss distractors compete for the top-64 slots. | Keep `--effort low` or `medium` so chain-of-thought acts as iterative multi-step retrieval; validate with multi-needle + distractor evals; raise `top_k` up to `128` (`16,384` sharp tok/step) if needed. |
 | **5. Global Aggregation, Counting & Exhaustive Summarization** *(e.g. "count every record with voltage > 3.80V", "list all 500 warnings", "uniformly summarize 3M tokens")* | `50,000 – 3,000,000 tok` (`400–25,000` pages) | **Diverges from NIAH (hardest case for any Top-K sparse attention).** Attending sharply to thousands of pages at once exceeds `top_k = 64`; Pass 3 centroids preserve coarse distributional averages, *not* exact per-record counts or exhaustive lists. | Do **not** rely on raw sparse attention for exact counting/aggregation over millions of tokens. Pair the LLM with deterministic tools (SQL, `rg`, Python) or MapReduce chunked extraction. |
+
+![Real-World Workload Sharp-Token Demand vs KvPageWht2 Budget](charts/23_niah_workload_mapping.png)
+*Raw data: [data/niah_workload_mapping.csv](data/niah_workload_mapping.csv).*
 
 ### Why Multi-Step Decoding + Thinking Helps Bridge Multi-Hop Real Tasks
 One subtle architectural advantage of `inky-lambda`: **`k_score_pages_wht2` re-scores all pages fresh on every single generated token**, independently across all `8` global slots × `8` KV heads!
@@ -101,6 +104,9 @@ One practical systems detail exposed by our tests:
 - Natural English prose and typical source code average **`4.0–5.5 bytes/tok`**:
   - At **`1.15M` tokens**: `~4.6–6.3 MB` — crosses AWS Lambda's `6 MB` synchronous invoke cap, making **`prompt_s3`** mandatory in production!
   - At **`3.25M` tokens**: `~13.0–17.9 MB` — approaches or slightly exceeds `inky-lambda serve`'s default `16 MiB` `MAX_HTTP_BODY_BYTES` guard (`src/lambda.rs`), so serving raw >3M-token English prose over HTTP should either use `prompt_s3` / CLI `-f` or bump `MAX_HTTP_BODY_BYTES`.
+
+![Tokenization Payload Density vs AWS Lambda & HTTP Caps](charts/xref_06_payload_density_transport_walls.png)
+*Raw data: [data/payload_density_limits.csv](data/payload_density_limits.csv).*
 
 ---
 

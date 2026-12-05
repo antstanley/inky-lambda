@@ -1,0 +1,5 @@
+prompt_tier,prompt_tokens_after,llama_cpp_toks,before_fp16_toks,after_fp16_toks,after_kv4_toks,prefill_speedup,kv_vram_fp16_mib,kv_vram_kv4_mib,decode_fp16_toks,decode_kv4_toks
+512 / 736,736,4150.5,1517.9,3064.0,,2.02,180,,109.22,
+2048 / 2416,2416,3851.1,1423.4,3088.4,,2.17,242,,105.48,
+3616,3616,,1397.4,3153.6,3037.4,2.26,282,75,103.25,102.90
+8176 (8K),8176,,,3128.2,2967.5,,432,115,97.57,97.49

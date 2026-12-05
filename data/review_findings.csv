@@ -1,0 +1,15 @@
+id,severity,original_status,area_group,area_detail,resolution_commit,summary
+R2-01,High,Traced,Sparse & CUDA Core,sparse + lanes,ba6b101,Per-lane SparseState isolation (sum_buf + watermark)
+R2-02,High,Reproduced,HTTP & JSON Security,JSON parser,ba6b101,Enforce JSON recursion depth limit (prevent stack overflow)
+R2-03,Medium,Traced,HTTP & JSON Security,serve HTTP,ba6b101,Cap Content-Length/chunked body size & handler threads
+R2-04,Medium,Traced,.ikv & Cartridge Loader,.ikv mount,ba6b101,Clamp SWA window lower bound after tail-less mount
+R2-05,Medium,Traced,Deploy & Ops Scripts,deploy.sh,ba6b101+d67bac9,Update function config & republish $LATEST.PUBLISHED on redeploy
+R2-06,Medium,Plausible,Deploy & Ops Scripts,destroy.sh,ba6b101,Fail non-zero on wait timeout instead of deleting IAM role
+R2-07,Low,Traced,Sparse & CUDA Core,lanes prefix,ba6b101,Report effort_applied & flag/reject LoopCD on shared-prefix
+R2-08,Low,Traced,Deploy & Ops Scripts,deploy.sh IAM,ba6b101,Include both model and .ikv buckets in S3 IAM policy
+R2-09,Low,Plausible,Sparse & CUDA Core,sparse Top-K,ba6b101,Deterministic tie-breaking when >256 pages tie at threshold
+R2-10,Low,Traced,.ikv & Cartridge Loader,downloads,ba6b101,Atomic temp-file download + rename for model/.ikv
+R2-11,Low,Traced,.ikv & Cartridge Loader,.ikv header,ba6b101,Checked math & engine slot-count validation on .ikv load
+R2-12,Low,Traced (latent),Sparse & CUDA Core,decode graph,ba6b101,Include sparse buffers & config in decode GraphKey
+R2-13,Low,Traced,Deploy & Ops Scripts,EC2 scripts,ba6b101,Protect running EC2 state file & support multi-instance terminate
+R2-14,Low,Traced,Deploy & Ops Scripts,Dockerfile,ba6b101,Verify SHA-256 checksum on s5cmd download

@@ -17,6 +17,9 @@ Phase 6 translated Eris's [Inkling IKV research](https://eriskii.net/research/in
 | **24 GiB Lambda Cold Init** | `94.76s` (`+25s` NVMe flush stall) | **`72.00s`** (`2.06s @ 11.3 GiB/s` VRAM load) | **`-22.76s` (`-24%`)** via unlink-before-evict |
 | **Slim Multi-Arch OCI Container** | `40.1 MB` / `163 MB` | **`40.5 MB` compressed / `164 MB` unpacked** | Full Phase 6 feature set added only **+0.4 MB** |
 
+![Headline Gains Summary](charts/01_headline_gains.png)
+*Raw data: [data/headline_gains.csv](data/headline_gains.csv). For post-Phase-6 `3.25M` context & cross-benchmark analysis, see [EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md).*
+
 ---
 
 ## 2. What Was Built (4 Engineering Pillars)
@@ -57,6 +60,9 @@ Implemented in [src/lanes.rs](src/lanes.rs):
 | **256K** | `239,652` | **Sparse `KvPageWht2`** | **`1,847.0 tok/s`** (`129.75s`) | **`71.25 tok/s`** | **`2.16 GiB`** (`56.4 MiB` idx) | `7,650 MiB` | **PASS** |
 | **512K** | `476,369` | **Sparse `KvPageWht2`** | **`1,689.0 tok/s`** (`282.04s`) | **`55.04 tok/s`** | **`4.25 GiB`** (`112.5 MiB` idx) | `15,046 MiB` | **PASS** |
 
+![Phase 6 Sparse KvPageWht2 vs Dense WHT-KV4](charts/05_ec2_sparse_32k_512k.png)
+*Raw data: [data/ec2_sparse_32k_512k.csv](data/ec2_sparse_32k_512k.csv).*
+
 *At 512K (`476,369` tokens), FP16 KV cache would consume `15.05 GiB`; `WHT-KV4 + KvPageWht2` takes just `4.25 GiB`, leaving >23 GiB free VRAM on a single L40S — enough headroom for 1M+ tokens resident on one GPU.*
 
 ### B. `.ikv` Context Cartridges & SharedPrefix on Spot EC2 (`25,234`-Token Rust Codebase)
@@ -81,6 +87,9 @@ Tested live on `inky-lambda-gpu:$LATEST.PUBLISHED` (`MaxConcurrency=8`, `MinExec
 | **Run B Warm 1-Way 25K `.ikv`** | `104.09 tok/s` | **`104.09 tok/s`** | **`123.4 ms` TTFT** (**86.4×** faster) | Exact recall PASS (`COBALT-914; PORT-48271; 90-DAYS-IMMUTABLE`) |
 | **Run B 4-Way 25K `.ikv`** (`100,936` eff. tok) | **`154.63 tok/s`** (`110.8` client) | **`~38.7 tok/s`** | `104.1–415.3 ms` TTFT, `3.31s` srv | `1×` shared `255.6 MiB` prefix VRAM |
 | **Run B 8-Way 25K `.ikv`** (`201,872` eff. tok) | **`207.51 tok/s`** (`157.5` client) | **`~25.9 tok/s`** | `102.4–827.4 ms` TTFT, `4.93s` srv | **8× less prefix KV VRAM**, **`8/8` recall PASS** (`8.54s` wall) |
+
+![Live AWS Lambda Run A vs Run B & 25K .ikv SharedPrefix](charts/10_lambda_ikv_shared_prefix.png)
+*Raw data: [data/lambda_phase6_runs.csv](data/lambda_phase6_runs.csv).*
 
 ---
 

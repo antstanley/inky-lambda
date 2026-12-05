@@ -25,6 +25,9 @@ All compute rates below come directly from the official AWS Pricing API (`aws pr
 | **Amazon ECR Storage (`40.6 MB` slim OCI image)** | `$0.10 / GB-month` | **`$0.004 / mo`** | Same-region pull `$0.00/GB`; **295× cheaper** than a `12 GB` PyTorch/vLLM image (`$1.20/mo`) |
 | **CloudWatch Logs (`us-east-1`)** | `$0.50 / GB` ingest *(first `5 GB/mo` free)* | **`$0.00`** *(typical)* | `~2 KB` structured `platform.report` per invocation (`~$0.001 / 1,000` reqs past free tier) |
 
+![AWS g6e.xlarge Effective Hourly Rate Breakdown](charts/16_aws_unit_pricing.png)
+*Raw data: [data/aws_unit_pricing.csv](data/aws_unit_pricing.csv).*
+
 ---
 
 ## 2. Per-Query Cost Across Context Sizes (`64K → 3.25M`)
@@ -50,6 +53,9 @@ All compute rates below come directly from the official AWS Pricing API (`aws pr
 | **2.50M** | **90m Async** | `2,499,637` | `6.19 MB` (`prompt_s3`) | `2,486.7s` | **`$1.4108`** | `$0.000007` | **`$0.564`** | `$1.6223` |
 | **3.25M** | **90m Async** | **`3,249,964`** | `8.05 MB` (`prompt_s3`) | **`3,705.7s`** | **`$2.1024`** | `$0.000007` | **`$0.647`** | **`$2.3139`** |
 
+![AWS Lambda LMI-GPU Per-Query Economics](charts/17_cost_lambda_per_query.png)
+*Raw data: [data/cost_lambda_per_query.csv](data/cost_lambda_per_query.csv).*
+
 > **Per-million-token takeaway:** Even at **3.25 million tokens (`99.4%` L40S VRAM)**, warm marginal inference cost on AWS Lambda Managed Instances GPU is **`$0.647 / 1M` input tokens** (`$0.28–$0.39 / 1M` from `64K–1M`) — roughly **3×–15× lower** than commercial frontier API long-context pricing (`$2–$10+ / 1M` tokens).
 
 ### 2.2 Spot EC2 `g6e.xlarge` (Warm Compute Marginal Cost Across Observed Spot Pricing)
@@ -68,11 +74,14 @@ Because Spot EC2 `g6e.xlarge` prices vary by region/AZ (`$1.5654/hr` in `us-east
 | **3M** | `3,019,894` | `3,752.9s` | `$1.6485` (`$0.546/M`) | `$1.7627` | `$1.9567` (`$0.648/M`) | — | — |
 | **3.25M** | **`3,249,964`** | **`4,207.5s`** | **`$1.8482`** (`$0.569/M`) | `$1.9762` | **`$2.1937`** (`$0.675/M`) | **`$2.1024`** (`$0.647/M`) | **`-12.1%`** (**`+4.3%`** on `us-west-2a`!) |
 
+![Spot EC2 vs AWS Lambda Marginal Cost](charts/18_cost_spot_vs_lambda.png)
+*Raw data: [data/cost_spot_vs_lambda.csv](data/cost_spot_vs_lambda.csv).*
+
 > **Surprising Real-World Finding:** Because `g6e.xlarge` Spot discounts are currently modest (`0%–15.9%` off `$1.861/hr`), EC2 incurs `+$0.016/hr` for EBS + Public IPv4, and our Lambda LMI-GPU L40S sustained **`2,520 MHz`** boost (`13.5%` faster than our `2,040 MHz` Spot L40S), **Lambda LMI-GPU was actually `4.2%` *cheaper* per `3.25M` query than our `us-west-2a` Spot box (`$2.10` vs `$2.19`)**, and only `12.1%` more expensive than the cheapest observed `us-east-1d` Spot AZ (`$1.85`) — or `22.6%` (`$1.63` vs `$2.10`) if a Spot host also sustains `2,520 MHz` boost.
 
 ### 2.3 Short Decode & Zero-Prefill `.ikv` SharedPrefix Cost (`Phase 6` Batched Workloads)
 
-When prefill is eliminated via pre-compiled `.ikv` cartridges (`INKY_IKV_S3`) and requests are continuous-batched across 8 concurrent lanes (`MaxConcurrency=8`):
+When prefill is eliminated via pre-compiled `.ikv` cartridges (`INKY_IKV_S3`) and requests are continuous-batched across 8 concurrent lanes (`MaxConcurrency=8`), marginal compute costs drop dramatically *(Spot `us-east-1d` column below evaluates the same `2,520 MHz` server times at `$1.5814/hr`; a `2,040 MHz` Spot GPU adds `~10–13%`)*:
 
 | Workload (`g6e.xlarge` L40S, `WHT-KV4`) | Server Time | Effective Context / Gen Tokens | Lambda LMI Cost (Total / Per Req) | Lambda `$/1M` Output Tok | Spot `us-east-1d` Cost (Total / Per Req) | Spot `$/1M` Output Tok |
 | :--- | ---: | :--- | ---: | ---: | ---: | ---: |
@@ -81,6 +90,9 @@ When prefill is eliminated via pre-compiled `.ikv` cartridges (`INKY_IKV_S3`) an
 | **25K `.ikv` 1-Way (`123 ms` TTFT)** | `1.86s` | `25,294` in / `182` out | `$0.00106` / `$0.00106` | `$5.80` | `$0.00082` / `$0.00082` | `$4.49` |
 | **25K `.ikv` 8-Way Batched (`207.5 tok/s`)** | `4.93s` | **`201,872` eff. in / `1,024` out** | `$0.00280` / **`$0.00035`** | **`$2.73`** | `$0.00217` / **`$0.00027`** | **`$2.11`** |
 | *Compare: Raw 25K Prefill (no `.ikv`, 1-way)* | *`~12.5s`* | *`25,294` in / `182` out* | *`$0.00709` / `$0.00709`* | *`$38.96`* | *`$0.00549` / `$0.00549`* | *`$30.16`* |
+
+![Economic Impact of Zero-Prefill .ikv & 8-Way Batching](charts/19_cost_ikv_batched.png)
+*Raw data: [data/cost_ikv_batched.csv](data/cost_ikv_batched.csv).*
 
 > **`.ikv` SharedPrefix economic impact:** Mounting a `25K` codebase `.ikv` once (`$0.006/mo` in S3, `1.32s` cold fetch, `$0.00` S3 transfer) cuts per-query cost by **`6.7×` (single-lane)** and **`20.3×` (8-way batched: `$0.00035` vs `$0.00709`)**! Even scaling up to a **`1M`-token `.ikv` cartridge** (`$0.21/mo` in S3) converts a `$0.39` raw-prefill query into a **`~$0.003`** query after mounting — a **~130× per-query cost reduction** for repeated queries over static corpora.
 
@@ -110,6 +122,9 @@ When prefill is eliminated via pre-compiled `.ikv` cartridges (`INKY_IKV_S3`) an
 | **AVOIDED TRAP #2: Cross-Region S3 Model Pull** *(e.g. `us-east-1` S3 → `us-west-2` Spot)* | `17.48 GB` | `$0.02 / GB` | ~~`$0.350 / pull`~~ | Co-locate S3 in compute region, or download from HuggingFace (`$0.00/GB` IN) |
 | **AVOIDED TRAP #3: S3 Interface Endpoint (PrivateLink)** | `730h/mo` × `3` AZs + `$0.01/GB` | `$0.01/hr/AZ` + `$0.01/GB` | ~~`$21.90/mo + $0.175/pull`~~ | S3 Gateway Endpoint is `$0.00/mo + $0.00/GB` |
 
+![S3, SQS, ECR & Networking Overhead vs Avoided Cost Traps](charts/20_cost_infra_and_traps.png)
+*Raw data: [data/cost_infra_and_traps.csv](data/cost_infra_and_traps.csv).*
+
 > **Network & Storage Bottom Line:** With our zero-NAT same-region S3 VPC Gateway Endpoint architecture, **S3 + SQS + ECR + Network represent `< 0.01%` of variable cost** (`$0.000007` vs `$2.10` compute on a `3.25M` job) and **`$0.41 / month` fixed at idle**.
 
 ---
@@ -127,6 +142,9 @@ How does **Scale-to-Zero AWS Lambda Managed Instances GPU** compare against **24
 | **3. Business Hours (25% Util)** *(`6h/day`, `5K` reqs/mo)* | `183.1h` | **`$374.39 / mo`** | **`$272.17 / mo`** | `$1,138.98 / mo` | `$1,351.81 / mo` | `$1,351.81 / mo` | **Lambda (`-67.1%` vs 24/7 Spot!)** |
 | **4. Heavy Traffic (75% Util)** *(`18h/day`, `50K` reqs/mo)* | `543.1h` | **`$1,109.68 / mo`** | **`$806.47 / mo`** | `$1,138.98 / mo` | `$1,351.81 / mo` | `$1,351.81 / mo` | **Lambda (ties/beats Spot, 0 interruptions!)** |
 | **5. 24/7 Saturated (100% Util)** *(`720h/mo`, `200K` reqs/mo)* | `720.0h` | `$1,471.01 / mo` | **`$1,069.04 / mo`** | **`$1,138.98 / mo`** | `$1,351.81 / mo` | `$1,351.81 / mo` | **Spot E1 beats OD LMI (`-$332/mo`); 1-Yr CSP LMI beats Spot!** |
+
+![Monthly TCO Comparison & Utilization Break-Even](charts/21_cost_monthly_tco.png)
+*Raw data: [data/cost_monthly_tco.csv](data/cost_monthly_tco.csv).*
 
 ### Exact Break-Even Utilization Thresholds
 - **On-Demand Lambda LMI (`$2.0424/hr`) vs. 24/7 Best-Case Spot (`$1.5814/hr`):**
@@ -152,3 +170,6 @@ If you script ephemeral Spot EC2 (`./deploy/ec2/launch.sh` → run batch → `./
 | **24/7 continuous queue saturation (`>78%` util) without Savings Plans** | **Spot EC2 (`us-east-1d` / `us-east-2`)** with local NVMe SSD | Saves **`~$200–$330/mo`** vs On-Demand LMI, keeps model warm on local NVMe (`45.4s` cold / `1.71s` warm restart), and supports multi-hour interactive sessions (`>90m`). |
 | **24/7 production SLA (`>78%` util) with 1-Yr/3-Yr Commitment** | **AWS Lambda LMI-GPU + Compute Savings Plan** | Beats even best-case Spot (`~$1,069/mo` vs `$1,139/mo`) with zero interruption risk and managed scaling. |
 | **Offline `.ikv` cartridge packing & engine benchmarking** | **Ephemeral Spot EC2** (`deploy/ec2/launch.sh`) | Interactive SSH + `nvidia-smi` profiling + fast local NVMe workspace (`~45s` cold / `1.7s` warm) for one-off `inky-lambda pack` jobs (`~$0.01` to pack `25K` `.ikv`, `~$0.35` to pack `1M` `.ikv`). |
+
+![Production Deployment Decision Map](charts/22_cost_decision_matrix.png)
+*Raw data: [data/cost_decision_matrix.csv](data/cost_decision_matrix.csv).*

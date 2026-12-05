@@ -1,0 +1,7 @@
+run_group,memory_mb,workload,lanes,eff_context_tok,gen_tokens,ttft_min_ms,ttft_max_ms,server_wall_s,client_wall_s,server_agg_toks,per_user_toks,client_agg_toks,prefix_vram_mib,recall
+Run A,24576,Warm 1-Way Short,1,20,150,73.3,73.3,1.22,,128.11,128.11,,0.0,PASS
+Run A,24576,Warm 8-Way Short,8,160,1024,,,4.03,5.60,253.82,31.73,182.86,0.0,PASS
+Run B,8192,Warm 1-Way 25K .ikv,1,25294,182,123.4,123.4,1.86,3.02,104.09,104.09,60.26,255.6,PASS
+Run B,8192,4-Way Concurrent 25K .ikv,4,100936,512,104.1,415.3,3.31,4.62,154.63,38.66,110.79,255.6,PASS
+Run B,8192,8-Way Concurrent 25K .ikv,8,201872,1024,102.4,827.4,4.93,6.50,207.51,25.94,157.54,255.6,PASS
+Run B,8192,8-Way 25K .ikv Recall Suite,8,201872,2880,101.8,813.7,6.86,8.54,,,,255.6,8/8 PASS

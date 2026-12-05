@@ -16,7 +16,7 @@ All **BEFORE** (Phase 2b, commits `5e43f72` / `f903698`), **AFTER — Phase 5** 
 | **128K Context Prefill / Decode (`119K tok`)** | Spot EC2 L40S | *(OOM / unsupported)* | `1,276.8` / `77.90 tok/s` (dense KV4) | **`1,956.8` / `83.63 tok/s`** (sparse `KvPageWht2`) | **1.53× prefill, +7.4% decode**, `1.10 GiB` VRAM, **NIAH PASS** |
 | **256K Context Prefill / Decode (`240K tok`)** | Spot EC2 L40S | *(OOM / unsupported)* | *(quadratic prefill)* | **`1,847.0` / `71.25 tok/s`** (sparse `KvPageWht2`) | **`2.16 GiB` VRAM** (`56.4 MiB` idx), **NIAH PASS** |
 | **512K Context Prefill / Decode (`476K tok`)** | Spot EC2 L40S | *(OOM / unsupported)* | *(quadratic prefill)* | **`1,689.0` / `55.04 tok/s`** (sparse `KvPageWht2`) | **`4.25 GiB` VRAM** (`112.5 MiB` idx), **NIAH PASS** |
-| **1.92M Sync / 3.25M Async (`3,249,964 tok`, `prompt_s3`)** | **AWS Lambda LMI-GPU** | *(OOM / unsupported)* | *(OOM / unsupported)* | **`878.6` / `17.37 tok/s`** (`3.25M` 90m async); **`1,140` / `26.57`** (`1.92M` 30m sync) | **`27.02 GiB` (`99.4%` VRAM), `99.34 GiB` FP16 equiv.**, **13/13 NIAH PASS** ([LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)) |
+| **1.92M Sync / 3.25M Async (`3,249,964 tok`, `prompt_s3`)** | **AWS Lambda LMI-GPU** | *(OOM / unsupported)* | *(OOM / unsupported)* | **`878.6` / `17.37 tok/s`** (`3.25M` 90m async); **`1,140` / `26.57`** (`1.92M` 30m sync) | **`27.02 GiB` (`99.4%` VRAM), `99.34 GiB` FP16 equiv.**, **14/14 NIAH PASS (12 unique rungs)** ([LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)) |
 | **3.25M Context (`3,249,964 tok`, Local NVMe Spot)** | Spot EC2 L40S (`g6e.xlarge`) | *(OOM / unsupported)* | *(OOM / unsupported)* | **`774.0` / `14.73 tok/s`** (`27.02 GiB` KV+idx, **`99.41%` VRAM**) | **`99.34 GiB` FP16 equiv. (>2× L40S!)**, **9/9 NIAH PASS** ([SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)) |
 | **25K Codebase TTFT (Raw vs `.ikv` Mount)** | Spot EC2 L40S | *(~18s est.)* | `10,662.8 ms` (`25,291 tok` raw) | **`162.8 ms`** (`25.2 ms` mount + `137.6 ms` q) | **65.5× faster TTFT**, byte-exact output match |
 | **25K Codebase TTFT (Zero-Copy SharedPrefix)** | **AWS Lambda LMI-GPU** | *(~15–18s est.)* | *(~10.5s raw prefill)* | **`123.4 ms`** (`104.1 tok/s` dec, **8 GiB RAM**) | **86.4× faster TTFT** on live AWS Lambda! |
@@ -24,7 +24,10 @@ All **BEFORE** (Phase 2b, commits `5e43f72` / `f903698`), **AFTER — Phase 5** 
 | **8-Way Concurrent over 25K `.ikv` (`202K eff. tok`)** | **AWS Lambda LMI-GPU** | *(n/a)* | *(n/a)* | **`207.51 tok/s`** srv, **`102–827 ms` TTFT**, **8/8 PASS** | **8× less prefix KV VRAM**, ~100× agg TTFT win (8 GiB RAM!) |
 | **24 GiB Lambda Cold Init (`16.28 GiB` S3 -> VRAM)** | **AWS Lambda LMI-GPU** | `71.85s` *(no `/tmp` reclaim)* | `94.76s` *(incl. 25s `DONTNEED` flush)* | **`72.00s`** (`2.06s @ 11.3 GiB/s` VRAM + `/tmp` unlinked) | **`-22.76s` faster cold start** (unlink-before-evict!) |
 | **8 GiB Lambda Cold Init (`16.28 GiB` + 25K `.ikv`)** | **AWS Lambda LMI-GPU** | **CRASH (`InitResourceExhausted`)** | **PASS (`28.25s` VRAM, 0 OOM)** | **PASS (`113.3s` total incl. `1.32s` S3 `.ikv` + `160 ms` mount)** | **3× smaller RAM tier** serving 25K shared context! |
-| **Slim Multi-Arch OCI Image** | ECR (`us-east-1`) | `38.6 MB` / `156 MB` | `40.1 MB` / `163 MB` | **`40.5 MB` compressed / `164 MB` unpacked** | **~250–375× smaller** than 10–15 GB PyTorch/vLLM |
+| **Slim Multi-Arch OCI Image** | ECR (`us-east-1`) | `38.6 MB` / `156 MB` | `40.1 MB` / `163 MB` | **`40.5 MB`** (P6) → **`40.6 MB`** (`2e2eb6c` 3.25M) / **`164 MB` unpacked** | **~250–375× smaller** than 10–15 GB PyTorch/vLLM |
+
+![Executive Summary Headline Gains](charts/01_headline_gains.png)
+*Raw data: [data/headline_gains.csv](data/headline_gains.csv). For cross-benchmark synthesis and narrative analysis, see [EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md).*
 
 ---
 
@@ -36,7 +39,7 @@ All **BEFORE** (Phase 2b, commits `5e43f72` / `f903698`), **AFTER — Phase 5** 
   - Dedicated VPC `inky-lambda-lmi-vpc` (`10.78.0.0/16`) with multi-AZ subnets, S3 VPC Gateway Endpoint, and zero-inbound LMI security group.
   - Capacity Provider `inky-lambda-gpu-cp` (`g6e.xlarge,g5.xlarge,g6.xlarge`, `MaxVCpuCount=16`), Function `inky-lambda-gpu:$LATEST.PUBLISHED` (`AcceleratorMemorySize=48 GiB`, `EphemeralStorage=32768 MB`, `PerExecutionEnvironmentMaxConcurrency=8`, **Scale-to-Zero `MinExecutionEnvironments=0, MaxExecutionEnvironments=1`**).
   - Model + pre-baked 25K cartridge hosted in `s3://inky-lambda-models-977033859625-us-east-1/{Inkling-2-Mini-Q4_K_M.gguf,codebase_25k_prefix.ikv}`, fetched at cold start via static `s5cmd` over the S3 VPC Gateway Endpoint.
-- **OCI Container (`deploy/Dockerfile.lambda`):** Multi-stage `ubuntu:22.04` runtime containing only `/usr/local/bin/inky-lambda` (embedded multi-arch `sm_75, sm_86, sm_89 + compute_89 PTX` across all 3 KV modes FP16/KV8/WHT-KV4 + sparse `KvPageWht2` + `.ikv` + shared-prefix cascade) + `/usr/local/bin/s5cmd` + `ca-certificates`. Built from scratch in `56s` (`--platform linux/amd64 --provenance=false --sbom=false`), **`40.5 MB` compressed / `164 MB` unpacked**.
+- **OCI Container (`deploy/Dockerfile.lambda`):** Multi-stage `ubuntu:22.04` runtime containing only `/usr/local/bin/inky-lambda` (embedded multi-arch `sm_75, sm_86, sm_89 + compute_89 PTX` across all 3 KV modes FP16/KV8/WHT-KV4 + sparse `KvPageWht2` + `.ikv` + shared-prefix cascade) + `/usr/local/bin/s5cmd` + `ca-certificates`. Built from scratch in `56s` (`--platform linux/amd64 --provenance=false --sbom=false`), **`40.5 MB`** compressed at Phase 6 (`35305f4`) → **`40.6 MB`** with 64-bit KV + `prompt_s3` + R2 hardening (`2e2eb6c`) / **`164 MB` unpacked**.
 
 ---
 
@@ -77,6 +80,9 @@ Informed by [Eriskii/erisinky](https://github.com/Eriskii/erisinky) (`HEAD 4be5b
 | **`inky-lambda` AFTER (`Phase 5/6`, `35305f4`)** | **`119.57 tok/s`** (`113.17` NoGraph) | **`119.04 tok/s`** | **`118.99 tok/s`** | **`101.77 tok/s`** | **`103.25 tok/s`** (FP16) / **`102.90 tok/s`** (KV4) | **`1.70s` (`11.6 GiB/s`)** |
 | **Speedup vs `llama.cpp` CUDA** | **1.45×** | **1.44×** | **1.44×** | **1.23×** *(vs non-LoopCD!)* | — | **2.10× vs BEFORE** |
 
+![Spot EC2 Single-Stream Decode Progression](charts/03_ec2_single_decode.png)
+*Raw data: [data/ec2_single_decode.csv](data/ec2_single_decode.csv).*
+
 ### 1.2 Prefill Throughput & Short/Medium Context KV VRAM (FP16 vs WHT-KV4)
 
 | Prompt Length | `llama.cpp` CUDA | BEFORE FP16 (`Phase 2b`) | AFTER FP16 (`Phase 5`) | AFTER WHT-KV4 (`Phase 5`) | Prefill Speedup (AFTER / BEFORE) | KV VRAM (FP16 -> WHT-KV4) | Decode @ Context (FP16 / WHT-KV4) |
@@ -85,6 +91,9 @@ Informed by [Eriskii/erisinky](https://github.com/Eriskii/erisinky) (`HEAD 4be5b
 | `2,048` / `2,416 tok` | `3,851.1 tok/s` (pp2048) | `1,423.4 tok/s` (2976 tok) | **`3,088.4 tok/s`** (`782.3 ms`, 2416 tok) | — | **2.17×** | `242 MiB` (2543 tok) | `105.48 tok/s` |
 | **`3,616 tok`** | — | `1,397.4 tok/s` (`2,587.7 ms`) | **`3,153.6 tok/s`** (`1,146.6 ms`) | **`3,037.4 tok/s`** (`1,190.5 ms`) | **2.26×** | **`282 MiB` -> `75 MiB` (`3.76×`)** | `103.25` / **`102.90 tok/s`** |
 | **`8,176 tok` (8K)** | — | — | **`3,128.2 tok/s`** (`2,613.7 ms`) | **`2,967.5 tok/s`** (`2,755.2 ms`) | — | **`432 MiB` -> `115 MiB` (`3.76×`)** | `97.57` / **`97.49 tok/s`** |
+
+![Prefill Speedup & Short/Medium KV VRAM](charts/04_ec2_prefill_kv_short.png)
+*Raw data: [data/ec2_prefill_kv_short.csv](data/ec2_prefill_kv_short.csv).*
 
 ### 1.3 Phase 6: Long-Context Sparse Paged `KvPageWht2` (32K -> 512K Needle-in-a-Haystack!)
 
@@ -101,7 +110,10 @@ Needle embedded at **35% depth** (far outside both the 1,024-tok local window an
 | **256K** | `239,652` | **Sparse `KvPageWht2`** | **`129.75s` (`1,847.0 tok/s`)** | **`71.25 tok/s`** | **`2,213 MiB` (`2.16 GiB`, `56.4 MiB` idx)** | `7,650 MiB` | **PASS** (`FIRMWARE-2567-SIGMA`) |
 | **512K** | `476,369` | **Sparse `KvPageWht2`** | **`282.04s` (`1,689.0 tok/s`)** | **`55.04 tok/s`** | **`4,357 MiB` (`4.25 GiB`, `112.5 MiB` idx)** | `15,046 MiB` | **PASS** (`FIRMWARE-512K-OMEGA`) |
 
-*Takeaway:* On a single 48 GiB L40S, `inky-lambda --kv4 --sparse` sustains **linear-time prefill (`1,689–2,056 tok/s`)** and **`55–96 tok/s` decode** all the way to **half a million tokens (`476,369 tok`)** in just **`4.25 GiB` of KV+index VRAM** — and with the 64-bit KV + `reserve_fresh()` upgrades (`2e2eb6c`), scales all the way to **`3,249,964` tokens (`3.25M`, `9/9` NIAH PASS)** on the same single L40S (`27.02 GiB` KV+idx vs `99.34 GiB` FP16 equiv., **`99.41%` live usable VRAM**, exact OOM cliff at `3.33M`; cold local NVMe load **`45.44s`** / warm **`1.71s @ 11.6 GiB/s`**). See **[SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)** for the full `64K → 3.25M → 3.33M` ladder & NVMe study, and **[NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md)** for how the NIAH harness maps to real-world workloads.
+![Phase 6 Sparse KvPageWht2 vs Dense WHT-KV4 32K-512K](charts/05_ec2_sparse_32k_512k.png)
+*Raw data: [data/ec2_sparse_32k_512k.csv](data/ec2_sparse_32k_512k.csv).*
+
+*Takeaway:* On a single 48 GiB L40S, `inky-lambda --kv4 --sparse` sustains **linear-time prefill (`1,689–2,056 tok/s`)** and **`55–96 tok/s` decode** all the way to **half a million tokens (`476,369 tok`)** in just **`4.25 GiB` of KV+index VRAM** (sized tightly to each rung's `-c`) — and with the 64-bit KV + `reserve_fresh()` upgrades (`2e2eb6c`, `max_ctx=3,276,800`), scales all the way to **`3,249,964` tokens (`3.25M`, `9/9` NIAH PASS)** on the same single L40S (`27.02 GiB` KV+idx vs `99.34 GiB` FP16 equiv., **`99.41%` live usable VRAM**, exact OOM cliff at `3.33M`; cold local NVMe load **`45.44s`** / warm **`1.71s @ 11.6 GiB/s`**). *(Note: the `512K` rung in [SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md) uses `503,304` tokens and `4.76 GiB` because `max_ctx=3,276,800` pre-sizes the sparse index to `650 MiB` vs `112.5 MiB` here.)* See **[SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)** for the full `64K → 3.25M → 3.33M` ladder & NVMe study, and **[NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md)** for how the NIAH harness maps to real-world workloads.
 
 ### 1.4 Phase 6: `.ikv` Context Cartridges & Zero-Copy Shared-Prefix Cascade (`25,234`-Token Rust Codebase)
 
@@ -116,6 +128,9 @@ Compiled `inky-lambda`'s own Rust codebase (`25,234 tokens`, 3 distinct embedded
 | **SharedPrefix Cascade — `4 lanes` (`bench-lanes --ikv`)** | `161.9 ms` *(1-time)* | `71 tok` (`4×`) | **`276.9 ms` avg** | **38.5× faster** | **`135.11 tok/s` agg** | **4/4 concurrent `serve` recall PASS** (`3.09s` wall) |
 | **SharedPrefix Cascade — `8 lanes` (`bench-lanes --ikv`)** | `164.2 ms` *(1-time)* | `142 tok` (`8×`) | **`492.3 ms` avg** | **21.7× faster** | **`179.91 tok/s` agg** | **8× less prefix KV VRAM** (`255.6 MiB` total shared!) |
 
+![.ikv Context Cartridges & Zero-Copy SharedPrefix on Spot EC2](charts/06_ec2_ikv_shared_prefix.png)
+*Raw data: [data/ec2_multilane_ikv_prefix.csv](data/ec2_multilane_ikv_prefix.csv).*
+
 ### 1.5 Multi-Lane Concurrent Scaling (`bench-lanes`, short prompts, 128 gen tok/lane, `--effort low`)
 
 | Concurrent Lanes | Total Gen Tok | BEFORE FP16 (Serial `B=1`) | AFTER FP16 (Batched Graph) | AFTER WHT-KV4 (Batched Graph) | Throughput Gain | Avg TTFT (BEFORE -> AFTER) | p100 Latency (BEFORE -> AFTER) |
@@ -125,6 +140,9 @@ Compiled `inky-lambda`'s own Rust codebase (`25,234 tokens`, 3 distinct embedded
 | **4 lanes** | 512 | `107.92 tok/s` | `151.03 tok/s` | **`151.29 tok/s`** | **1.40×** | `278.9 ms` -> **`211.1 ms`** | `4,744 ms` -> **`3,384 ms`** (`-29%`) |
 | **8 lanes** | 1,024 | `107.86 tok/s` | `206.56 tok/s` | **`212.07 tok/s`** | **1.97×** | `501.3 ms` -> **`379.2 ms`** | `9,494 ms` -> **`4,829 ms`** (`-49%`) |
 | **16 lanes** | 2,048 | *(~108 tok/s est.)* | **`270.58 tok/s`** | `262.87 tok/s` | **2.51×** | **`709.4 ms`** | **`7,569 ms`** (`-60%` vs serial) |
+
+![Continuous-Batched Multi-Lane Scaling 1-16L](charts/07_ec2_multilane_scaling.png)
+*Raw data: [data/ec2_multilane_scaling.csv](data/ec2_multilane_scaling.csv).*
 
 ---
 
@@ -143,6 +161,9 @@ All tests below were invoked live against `inky-lambda-gpu:$LATEST.PUBLISHED` in
 | **`24576 MB`** (`8.0 GiB/vCPU`) | **Phase 5** (`4ed0b3b`, FP16) | `67.09s` (`0.24 GiB/s`) | — | **`2.09s`** (`11.2 GiB/s`) | **Yes** | `94.76s` *(+25s `DONTNEED` flush)* | PASS |
 | **`24576 MB`** (`8.0 GiB/vCPU`) | **Phase 6** (`35305f4`, **Unlink-Before-Evict**) | `66.86s` (`0.24 GiB/s`) | — | **`2.06s` (`11.3 GiB/s`)** | **Yes** | **`72.00s` (`-22.76s`!)** | **PASS — zero NVMe writeback!** |
 
+![AWS Lambda Cold Start Progression](charts/08_lambda_cold_start.png)
+*Raw data: [data/lambda_cold_start.csv](data/lambda_cold_start.csv).*
+
 ### 2.2 Phase 5 Apples-to-Apples Inference Suite (BEFORE vs AFTER — 24 GiB FP16 & 8 GiB WHT-KV4)
 
 | Benchmark Test | BEFORE (`24 GiB` FP16, `f903698`) | AFTER (`24 GiB` FP16, `4ed0b3b`) | AFTER (`8 GiB` WHT-KV4, `4ed0b3b`) | Improvement (AFTER vs BEFORE) |
@@ -154,6 +175,9 @@ All tests below were invoked live against `inky-lambda-gpu:$LATEST.PUBLISHED` in
 | **Test E1: 4-Way Concurrent** *(peak=4 lanes, 512 gen tok)* | Client `5.66s` (`90.39 tok/s`), Server `~4.27s` (`~119.9 tok/s`) | Client **`4.57s` (`112.07 tok/s`)**, Server **`2.98s` (`171.77 tok/s`)** | Client **`4.39s` (`116.59 tok/s`)**, Server **`2.96s` (`172.84 tok/s`)** | **1.44× server agg**, **1.29× client wall** |
 | **Test E2: 8-Way Concurrent** *(peak=8 lanes, 1,024 gen tok)* | Client `10.23s` (`100.11 tok/s`), Server `~8.6s` (`~119 tok/s`) | Client **`6.28s` (`162.94 tok/s`)**, Server **`4.41s` (`231.95 tok/s`)** | Client **`5.90s` (`173.54 tok/s`)**, Server **`4.15s` (`246.56 tok/s`)** *(Phase 6 24 GiB KV4: **`253.82 tok/s`** srv / `5.60s` client!)* | **2.13× server agg**, **1.83× client wall** |
 
+![AWS Lambda Phase 5 Apples-to-Apples Suite](charts/09_lambda_phase5_suite.png)
+*Raw data: [data/lambda_phase5_suite.csv](data/lambda_phase5_suite.csv).*
+
 ### 2.3 Phase 6 Live AWS Lambda: S3 `25,234`-Token `.ikv` Zero-Copy Shared-Prefix Cascade (`8 GiB` RAM, WHT-KV4 + Sparse)
 
 Mounted `s3://inky-lambda-models-977033859625-us-east-1/codebase_25k_prefix.ikv` (`25,234` tokens, `255.7 MiB`) ONCE at cold start (`1,315.3 ms` S3 download + `159.9 ms` VRAM mount = **`255.6 MiB` shared VRAM**) inside an **`8192 MB` RAM** Lambda container:
@@ -164,6 +188,9 @@ Mounted `s3://inky-lambda-models-977033859625-us-east-1/codebase_25k_prefix.ikv`
 | **4-Way Concurrent 25K `.ikv`** *(peak=4 lanes, 512 gen tok)* | **`100,936` eff. tok** | **`104.1 – 415.3 ms`** | **`3.31s` (`154.63 tok/s` srv agg)** | `4.62s` (`110.79 tok/s`) | Zero prefix KV duplication (`1×` 255.6 MiB) |
 | **8-Way Concurrent 25K `.ikv`** *(peak=8 lanes, 1,024 gen tok)* | **`201,872` eff. tok** | **`102.4 – 827.4 ms`** | **`4.93s` (`207.51 tok/s` srv agg)** | `6.50s` (`157.54 tok/s`) | Zero prefix KV duplication (**8×** KV VRAM saved!) |
 | **8-Way Concurrent 25K `.ikv` Recall Suite** *(max_tokens=360)* | **`201,872` eff. tok** | **`101.8 – 813.7 ms`** | `3.87 – 6.86s` (`peak=8`) | `8.54s` wall | **8 / 8 PASS** (all 3 codebase facts across all 8 lanes!) |
+
+![Live AWS Lambda 25K .ikv SharedPrefix & 8-Way Batching](charts/10_lambda_ikv_shared_prefix.png)
+*Raw data: [data/lambda_phase6_runs.csv](data/lambda_phase6_runs.csv).*
 
 ### 2.4 Live AWS Lambda Incremental NIAH Context Ladder (`64K -> 1.15M [15m] -> 1.92M [30m Sync] -> 3.25M [90m Async]`, `g6e.xlarge` L40S)
 
@@ -184,7 +211,10 @@ Following the 64-bit KV offset promotion, zero-2×-peak `Engine::reserve_fresh()
 | **2.50M** | **90m Async** (`3.25M`) | **`2,499,637`** | `6.19 MB` (`prompt_s3`) | **`1,007.7 tok/s`** (`41m 21s`) | **`21.60 tok/s`** | **`2,486.7s`** (`41m 27s`) | `20.94 GiB` | `6.59 GiB` | `76.44 GiB` | **PASS** |
 | **3.25M** | **90m Async** (`3.25M`) | **`3,249,964`** | `8.05 MB` (**`prompt_s3`**) | **`878.6 tok/s`** (`61m 39s`) | **`17.37 tok/s`** | **`3,705.7s`** (`61m 46s`) | **`27.02 GiB`** | **`0.51 GiB`** | **`99.34 GiB`** | **PASS** |
 
-*Takeaway:* Exact `8.500 KiB/tok` linear KV growth (`kv + free = 27.53 GiB` invariant across all rungs) lets **30-minute synchronous Lambda** reach **`1.92M` tokens (`1,688.4s`)** and **90-minute asynchronous LMI-GPU** reach the full **`3.25M`-token (`3,249,964` tok) physical L40S VRAM ceiling (`99.4%` VRAM)** in **`61m 46s`** — matching bare-metal Spot EC2 token-for-token and running **`8.3m` faster**! For full per-query, S3, SQS, networking, and monthly TCO cost comparisons across all tiers, see **[COST_ANALYSIS.md](COST_ANALYSIS.md)**.
+![Live AWS Lambda Incremental NIAH Context Ladder 64K-3.25M](charts/13_lambda_niah_ladder.png)
+*Raw data: [data/lambda_niah_ladder.csv](data/lambda_niah_ladder.csv).*
+
+*Takeaway:* Exact `8.500 KiB/tok` linear KV growth (`kv + free = 27.55 GiB` at `max_ctx=2M` and `27.53 GiB` at `max_ctx=3.25M`, with the `+234 MiB` step between `1.15M` and `1.50M` coming strictly from sizing the `KvPageWht2` sparse index table to `3.25M` instead of `2M`) lets **30-minute synchronous Lambda** reach **`1.92M` tokens (`1,688.4s`)** and **90-minute asynchronous LMI-GPU** reach the full **`3.25M`-token (`3,249,964` tok) physical L40S VRAM ceiling (`99.4%` VRAM)** in **`61m 46s`** — matching bare-metal Spot EC2 token-for-token and running **`8.3m` faster** (`14/14` live invocations PASS across `12` unique rungs)! For full per-query, S3, SQS, networking, and monthly TCO cost comparisons across all tiers, see **[COST_ANALYSIS.md](COST_ANALYSIS.md)**.
 
 ---
 
@@ -199,8 +229,12 @@ Verified position-by-position against `llama.cpp` FP32 reference logits (`tools/
 | **FP16 (AFTER)** | `Phase 5/6` (`k_attn_wmma` + `GM_BN=64` + `k_mix_b`) | **`41/41` (100%)** | **`0.006110`** | Improved KL alongside 2.26× faster prefill |
 | **KV8 (AFTER)** | `Phase 5/6` (`--kv8` + `k_attn_wmma`) | **`41/41` (100%)** | **`0.005595`** | 2.0× KV compression + WMMA FlashAttention |
 | **WHT-KV4 (AFTER)** | `Phase 5/6` (`--kv4` orthogonal WHT-128 + Rademacher 4-bit) | **`41/41` (100%)** | **`0.061138`** | **3.76× KV compression**, 100% greedy agreement |
-| **Sparse `KvPageWht2`** | `Phase 6` (`--kv4 --sparse`, 32K/64K/128K/256K/512K) | **5/5 NIAH exact recall** | — | Up to `476,369` tokens in `4.25 GiB` VRAM |
+| **Sparse `KvPageWht2` (Phase 6)** | `Phase 6` (`--kv4 --sparse`, 32K/64K/128K/256K/512K) | **5/5 NIAH exact recall** | — | Up to `476,369` tokens in `4.25 GiB` VRAM (`8/8` incl. dense) |
+| **Sparse `KvPageWht2` (Max-Context)** | `2e2eb6c` (`--kv4 --sparse`, `64K → 3.25M` Lambda & Spot) | **23/23 NIAH exact recall** (`14/14` Lambda + `9/9` Spot) | — | Up to `3,249,964` tokens (`99.4%` L40S VRAM, 64-bit KV) |
 | **`.ikv` Zero-Prefill + SharedPrefix** | `Phase 6` (`25,234 tok`, `1L` & `8L` Lambda) | **Byte-exact (`1L`), `8/8` (`8L` Lambda)** | — | Zero double quantization (`WHT-KV4` end-to-end) |
+
+![Numerical Parity & Verbatim Recall Verification](charts/11_numerical_parity.png)
+*Raw data: [data/numerical_parity.csv](data/numerical_parity.csv).*
 
 ---
 
