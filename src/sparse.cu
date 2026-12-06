@@ -16,25 +16,33 @@ static constexpr float    SPARSE_NEG_INF  = -1e30f;
 static constexpr float    SPARSE_NEG_THR  = -1e29f;
 
 // Optimal N(0,1) 2-bit Lloyd-Max centroids (Max 1960): thresholds {-0.9815988, 0.0, +0.9815988}
-__device__ __constant__ float LM2_VAL[4] = {
-    -1.5104176f, -0.45278004f, 0.45278004f, 1.5104176f
-};
+// Branchless register-only dequantizer bit-for-bit identical to {-1.5104176f, -0.45278004f,
+// +0.45278004f, +1.5104176f} with zero __constant__ memory warp-divergence replay!
+__device__ __forceinline__ float lm2_deq(uint32_t q) {
+    // 1.5104176f == 0x3fc1555du, 0.45278004f == 0x3ee7d2c9u
+    const uint32_t mag_bits = ((q ^ (q >> 1)) & 1u) ? 0x3ee7d2c9u : 0x3fc1555du;
+    return __uint_as_float(mag_bits | ((~q & 2u) << 30));
+}
 
-// Order-preserving IEEE-754 float -> uint32 bijection for exact 2-pass radix Top-K selection.
+// Order-preserving IEEE-754 float -> uint32 bijection for exact 4-pass radix Top-K selection.
 __device__ __forceinline__ uint32_t float_to_ord(float f) {
     const uint32_t u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
 }
 
-// Compact 416-byte page index card (16-byte aligned):
-//   - 8 sub-blocks (16-tok resolution @ page_toks=128) x 32 B WHT-2bit Lloyd-Max key sketches
-//   - Page (k_mean4, v_mean4) WHT-4bit background centroids (64 B + 64 B + 4 B FP16 scales)
-// At 256K context (2,048 pages x 8 full layers x 8 KV heads): only 52.0 MiB total!
-struct __align__(16) KvPageWht2 {
+// Zero-extra-VRAM head-major Split-SoA page index (272 + 144 = 416 B/page, 16-byte aligned):
+//   - PageSkWht2   (272 B): 8 sub-blocks x 32 B WHT-2bit Lloyd-Max key sketches + 8 FP16 scales
+//   - PageMeanWht4 (144 B): (k_mean4, v_mean4) WHT-4bit background centroids + scales + count
+// Indexed head-major as ((slot * NKV + g) * max_pages + lp) so consecutive pages for a KV head
+// stream contiguously with 12x-23x smaller stride and stay L2-resident on L40S (48 MiB L2).
+struct __align__(16) PageSkWht2 {
     uint32_t k_sk[WHT2_NSUB][8]; // 256 B
+    uint16_t sc_sk[WHT2_NSUB];   //  16 B (FP16 RMS scales)
+};
+
+struct __align__(16) PageMeanWht4 {
     uint32_t k_mean4[16];        //  64 B
     uint32_t v_mean4[16];        //  64 B
-    uint16_t sc_sk[WHT2_NSUB];   //  16 B (FP16 RMS scales)
     uint16_t sc_kmean;           //   2 B (FP16 max/7 scale)
     uint16_t sc_vmean;           //   2 B (FP16 max/7 scale)
     uint32_t count;              //   4 B (active tokens in page <= page_toks)
@@ -101,7 +109,8 @@ __device__ __forceinline__ float4 kv4_load_v4(const uint32_t* vrow, int lane) {
 // Grid: (n_pages, NKV, n_slots), block: 128 threads (1 head dim per thread).
 
 struct PageSumWht2Args {
-    uint64_t sum_ptr;
+    uint64_t sk_ptr;
+    uint64_t mean_ptr;
     uint32_t cap;
     uint32_t page_toks;
     uint32_t page0;
@@ -114,8 +123,9 @@ struct PageSumWht2Args {
 
 extern "C" __global__ void k_page_summarize_wht2(DevPtrs D, PageSumWht2Args a) {
     __shared__ float red4[4];
-    const uint32_t* KV = (const uint32_t*)D.kv;
-    KvPageWht2* SUM2   = (KvPageWht2*)a.sum_ptr;
+    const uint32_t* KV     = (const uint32_t*)D.kv;
+    PageSkWht2*     SK     = (PageSkWht2*)a.sk_ptr;
+    PageMeanWht4*   MEAN   = (PageMeanWht4*)a.mean_ptr;
 
     const uint32_t lp = a.page0 + blockIdx.x;
     const uint32_t g  = blockIdx.y;
@@ -132,7 +142,9 @@ extern "C" __global__ void k_page_summarize_wht2(DevPtrs D, PageSumWht2Args a) {
 
     const uint64_t k_base = kv4_full_off(s, 0u, g, a.cap, pos0);
     const uint64_t v_base = kv4_full_off(s, 1u, g, a.cap, pos0);
-    KvPageWht2* dst = SUM2 + ((uint64_t)s * a.max_pages + lp) * NKV + g;
+    const uint64_t pg_idx = ((uint64_t)s * NKV + g) * a.max_pages + lp;
+    PageSkWht2*   dst_sk   = SK + pg_idx;
+    PageMeanWht4* dst_mean = MEAN + pg_idx;
 
     const uint32_t sb_len = max(a.page_toks / WHT2_NSUB, 1u);
     float ksum = 0.0f;
@@ -163,11 +175,11 @@ extern "C" __global__ void k_page_summarize_wht2(DevPtrs D, PageSumWht2Args a) {
             w |= __shfl_xor_sync(FULL_MASK, w, 2);
             w |= __shfl_xor_sync(FULL_MASK, w, 4);
             w |= __shfl_xor_sync(FULL_MASK, w, 8);
-            if ((tid & 15) == 0) dst->k_sk[sb][tid >> 4] = w;
-            if (tid == 0) dst->sc_sk[sb] = __half_as_ushort(__float2half(rms));
+            if ((tid & 15) == 0) dst_sk->k_sk[sb][tid >> 4] = w;
+            if (tid == 0) dst_sk->sc_sk[sb] = __half_as_ushort(__float2half(rms));
         } else {
-            if ((tid & 15) == 0) dst->k_sk[sb][tid >> 4] = 0u;
-            if (tid == 0) dst->sc_sk[sb] = 0u;
+            if ((tid & 15) == 0) dst_sk->k_sk[sb][tid >> 4] = 0u;
+            if (tid == 0) dst_sk->sc_sk[sb] = 0u;
         }
     }
 
@@ -191,8 +203,8 @@ extern "C" __global__ void k_page_summarize_wht2(DevPtrs D, PageSumWht2Args a) {
         wkm |= __shfl_xor_sync(FULL_MASK, wkm, 1);
         wkm |= __shfl_xor_sync(FULL_MASK, wkm, 2);
         wkm |= __shfl_xor_sync(FULL_MASK, wkm, 4);
-        if ((tid & 7) == 0) dst->k_mean4[tid >> 3] = wkm;
-        if (tid == 0) dst->sc_kmean = __half_as_ushort(__float2half(sc_km));
+        if ((tid & 7) == 0) dst_mean->k_mean4[tid >> 3] = wkm;
+        if (tid == 0) dst_mean->sc_kmean = __half_as_ushort(__float2half(sc_km));
         __syncthreads();
     }
     {
@@ -206,12 +218,12 @@ extern "C" __global__ void k_page_summarize_wht2(DevPtrs D, PageSumWht2Args a) {
         wvm |= __shfl_xor_sync(FULL_MASK, wvm, 1);
         wvm |= __shfl_xor_sync(FULL_MASK, wvm, 2);
         wvm |= __shfl_xor_sync(FULL_MASK, wvm, 4);
-        if ((tid & 7) == 0) dst->v_mean4[tid >> 3] = wvm;
+        if ((tid & 7) == 0) dst_mean->v_mean4[tid >> 3] = wvm;
         if (tid == 0) {
-            dst->sc_vmean = __half_as_ushort(__float2half(sc_vm));
-            dst->count    = eff_cnt;
-            dst->page_id  = lp;
-            dst->pad0     = 0u;
+            dst_mean->sc_vmean = __half_as_ushort(__float2half(sc_vm));
+            dst_mean->count    = eff_cnt;
+            dst_mean->page_id  = lp;
+            dst_mean->pad0     = 0u;
         }
     }
 }
@@ -330,25 +342,32 @@ extern "C" __global__ void k_kvprep_wht4_dec(DevPtrs D, KvPrepDecWht4Args a) {
 }
 
 // -----------------------------------------------------------------------------
-// 3. k_score_pages_wht2:
-// Exact WHT-2bit-sketch far-page scorer for decode (1 block per KV head, 256 threads).
-// Aux buffer layout (uint32 words, allocated once per Engine when --sparse is active):
-//   [scores_off]   : float    [NKV * max_pages]  (or [nsub * NKV * max_pages] for chunked prefill)
-//   [topk_off]     : uint32_t [NKV * 128]
-//   [topk_cnt_off] : uint32_t [NKV]
-//   [ret_mask_off] : uint32_t [NKV * mask_words]
+// 3. Split-SM Exact Parallel WHT-2bit Page Scorer + 2-Stage Lossless Radix Top-K:
+//    - k_score_pages_wht2_split: Grid (nsplits, NKV, 1) -> saturates 128/142 L40S SMs!
+//      Each block scores its contiguous page stripe into SMEM (<=2048 pages, zero global sc_buf!)
+//      and extracts its exact sorted local Top-K (val DESC, page_id ASC).
+//    - k_topk_merge_wht2: Grid (NKV, 1, 1) -> merges <= nsplits*K_ret (<=2048) sorted candidates
+//      entirely in SMEM with bit-for-bit identical tie-breaking to single-block radix_topk_256!
+
+static constexpr uint32_t SCORE_SMEM_MAX = 2048u;
 
 struct ScoreWht2Args {
-    uint64_t sum_ptr;
+    uint64_t sk_ptr;
     uint64_t aux_ptr;
     uint32_t slot_idx, max_pages, nfar, top_k;
     uint32_t pin_pages, mask_words, q_off, sink_off;
     uint32_t scores_off, topk_off, topk_cnt_off, ret_mask_off;
+    uint32_t nsplits, cand_val_off, cand_idx_off, cand_cnt_off;
 };
 
-__device__ __forceinline__ void radix_topk_256(
-    const float* sc_buf, uint32_t nfar, uint32_t K_ret,
-    uint32_t* topk_out, uint32_t* rmask, uint32_t* topk_cnt_out,
+// Exact 4-pass 8-bit radix Top-K + 256-entry bitonic sort over `n_items` pairs.
+// If `opt_ids == nullptr`, item `i` has logical page id `base_id + i`.
+// If `opt_ids != nullptr`, item `i` has logical page id `opt_ids[i]` (must be ascending for equal scores).
+// Writes sorted Top-K into `topk_idx_out` (and optionally `topk_val_out`, `rmask`).
+__device__ __forceinline__ void radix_topk_256_ex(
+    const float* sc_buf, const uint32_t* opt_ids, uint32_t n_items, uint32_t base_id,
+    uint32_t K_ret,
+    float* topk_val_out, uint32_t* topk_idx_out, uint32_t* rmask, uint32_t* topk_cnt_out,
     int tid
 ) {
     __shared__ uint32_t hist[256];
@@ -356,13 +375,42 @@ __device__ __forceinline__ void radix_topk_256(
     __shared__ uint32_t ci[256];
     __shared__ uint32_t cut_bin, cut_rem, ncand;
 
-    // 4-pass 8-bit radix selection -> exact 32-bit float score threshold `thresh32` (R2-09).
-    // Guarantees all strictly better pages (< K_ret <= 128) fit without overflow and breaks
-    // exact float ties deterministically by lowest page index `p`.
+    if (n_items <= K_ret) {
+        if ((uint32_t)tid < n_items) {
+            cv[tid] = sc_buf[tid];
+            ci[tid] = opt_ids ? opt_ids[tid] : (base_id + (uint32_t)tid);
+        } else {
+            cv[tid] = SPARSE_NEG_INF;
+            ci[tid] = 0x7fffffffu;
+        }
+        __syncthreads();
+        for (uint32_t k = 2u; k <= 256u; k <<= 1) {
+            for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+                const uint32_t ixj = (uint32_t)tid ^ j;
+                if (ixj > (uint32_t)tid) {
+                    const bool asc = ((tid & k) == 0u);
+                    const float va = cv[tid], vb = cv[ixj];
+                    const uint32_t ia = ci[tid], ib = ci[ixj];
+                    const bool a_better = (va > vb) || (va == vb && ia < ib);
+                    if (asc ? !a_better : a_better) { cv[tid] = vb; ci[tid] = ib; cv[ixj] = va; ci[ixj] = ia; }
+                }
+                __syncthreads();
+            }
+        }
+        if ((uint32_t)tid < n_items) {
+            const uint32_t p = ci[tid];
+            if (topk_val_out) topk_val_out[tid] = cv[tid];
+            topk_idx_out[tid] = p;
+            if (rmask) atomicOr(rmask + (p >> 5), 1u << (p & 31u));
+        }
+        if (tid == 0) *topk_cnt_out = n_items;
+        return;
+    }
+
     hist[tid] = 0u;
     __syncthreads();
-    for (uint32_t p = tid; p < nfar; p += 256u) {
-        const uint32_t bin = float_to_ord(sc_buf[p]) >> 24;
+    for (uint32_t i = tid; i < n_items; i += 256u) {
+        const uint32_t bin = float_to_ord(sc_buf[i]) >> 24;
         atomicAdd(&hist[bin], 1u);
     }
     __syncthreads();
@@ -381,8 +429,8 @@ __device__ __forceinline__ void radix_topk_256(
 
     hist[tid] = 0u;
     __syncthreads();
-    for (uint32_t p = tid; p < nfar; p += 256u) {
-        const uint32_t u = float_to_ord(sc_buf[p]);
+    for (uint32_t i = tid; i < n_items; i += 256u) {
+        const uint32_t u = float_to_ord(sc_buf[i]);
         if ((u >> 24) == cb1) atomicAdd(&hist[(u >> 16) & 255u], 1u);
     }
     __syncthreads();
@@ -401,8 +449,8 @@ __device__ __forceinline__ void radix_topk_256(
 
     hist[tid] = 0u;
     __syncthreads();
-    for (uint32_t p = tid; p < nfar; p += 256u) {
-        const uint32_t u = float_to_ord(sc_buf[p]);
+    for (uint32_t i = tid; i < n_items; i += 256u) {
+        const uint32_t u = float_to_ord(sc_buf[i]);
         if ((u >> 16) == p16) atomicAdd(&hist[(u >> 8) & 255u], 1u);
     }
     __syncthreads();
@@ -421,8 +469,8 @@ __device__ __forceinline__ void radix_topk_256(
 
     hist[tid] = 0u;
     __syncthreads();
-    for (uint32_t p = tid; p < nfar; p += 256u) {
-        const uint32_t u = float_to_ord(sc_buf[p]);
+    for (uint32_t i = tid; i < n_items; i += 256u) {
+        const uint32_t u = float_to_ord(sc_buf[i]);
         if ((u >> 8) == p24) atomicAdd(&hist[u & 255u], 1u);
     }
     __syncthreads();
@@ -439,24 +487,25 @@ __device__ __forceinline__ void radix_topk_256(
     __syncthreads();
     const uint32_t thresh32 = cut_bin;
 
-    // 1. Collect all pages strictly above thresh32 (guaranteed < K_ret <= 128 -> always fits)
-    for (uint32_t p = tid; p < nfar; p += 256u) {
-        const float v = sc_buf[p];
+    for (uint32_t i = tid; i < n_items; i += 256u) {
+        const float v = sc_buf[i];
         if (float_to_ord(v) > thresh32) {
             const uint32_t pos_c = atomicAdd(&ncand, 1u);
-            if (pos_c < 256u) { cv[pos_c] = v; ci[pos_c] = p; }
+            if (pos_c < 256u) {
+                cv[pos_c] = v;
+                ci[pos_c] = opt_ids ? opt_ids[i] : (base_id + i);
+            }
         }
     }
     __syncthreads();
 
-    // 2. Deterministically fill remaining slots up to K_ret with lowest-index pages at thresh32
     const int sg = tid >> 5;
     const int lane = tid & 31;
-    for (uint32_t base = 0u; base < nfar; base += 256u) {
+    for (uint32_t base = 0u; base < n_items; base += 256u) {
         const uint32_t cur_n = ncand;
         if (cur_n >= K_ret) break;
-        const uint32_t p = base + (uint32_t)tid;
-        const bool is_tie = (p < nfar) && (float_to_ord(sc_buf[p]) == thresh32);
+        const uint32_t i = base + (uint32_t)tid;
+        const bool is_tie = (i < n_items) && (float_to_ord(sc_buf[i]) == thresh32);
         const uint32_t wmask = __ballot_sync(FULL_MASK, is_tie);
         const uint32_t wrank = (uint32_t)__popc(wmask & ((1u << lane) - 1u));
         if (lane == 0) hist[sg] = (uint32_t)__popc(wmask);
@@ -474,8 +523,8 @@ __device__ __forceinline__ void radix_topk_256(
         if (is_tie) {
             const uint32_t pos_c = cur_n + hist[sg] + wrank;
             if (pos_c < K_ret) {
-                cv[pos_c] = sc_buf[p];
-                ci[pos_c] = p;
+                cv[pos_c] = sc_buf[i];
+                ci[pos_c] = opt_ids ? opt_ids[i] : (base_id + i);
             }
         }
         __syncthreads();
@@ -506,20 +555,34 @@ __device__ __forceinline__ void radix_topk_256(
     const uint32_t picked = min(K_ret, n);
     if ((uint32_t)tid < picked) {
         const uint32_t p = ci[tid];
-        topk_out[tid] = p;
-        atomicOr(rmask + (p >> 5), 1u << (p & 31u));
+        if (topk_val_out) topk_val_out[tid] = cv[tid];
+        topk_idx_out[tid] = p;
+        if (rmask) atomicOr(rmask + (p >> 5), 1u << (p & 31u));
     }
     if (tid == 0) *topk_cnt_out = picked;
 }
 
-// Grid: (NKV, 1, 1), block: 256 threads (8 warps)
+__device__ __forceinline__ void radix_topk_256(
+    const float* sc_buf, uint32_t nfar, uint32_t K_ret,
+    uint32_t* topk_out, uint32_t* rmask, uint32_t* topk_cnt_out,
+    int tid
+) {
+    radix_topk_256_ex(sc_buf, nullptr, nfar, 0u, K_ret, nullptr, topk_out, rmask, topk_cnt_out, tid);
+}
+
+// Stage 1: Grid (nsplits, NKV, 1), block 256 threads (8 warps).
+// When nsplits == 1, writes directly to topk_out/rmask (single-launch fast path).
+// When nsplits > 1, writes each stripe's exact sorted Top-K into cand_val/cand_idx/cand_cnt.
 extern "C" __global__ void k_score_pages_wht2(DevPtrs D, ScoreWht2Args a) {
     __shared__ float4 qs4[3][HD / 4];
-    const float* A         = (const float*)D.act;
-    const KvPageWht2* SUM2 = (const KvPageWht2*)a.sum_ptr;
-    uint32_t* AUX          = (uint32_t*)a.aux_ptr;
+    __shared__ float  s_sc[SCORE_SMEM_MAX];
+    const float* A       = (const float*)D.act;
+    const PageSkWht2* SK = (const PageSkWht2*)a.sk_ptr;
+    uint32_t* AUX        = (uint32_t*)a.aux_ptr;
 
-    const uint32_t g = blockIdx.x;
+    const uint32_t nsplits = max(a.nsplits, 1u);
+    const uint32_t sp = (nsplits > 1u) ? blockIdx.x : 0u;
+    const uint32_t g  = (nsplits > 1u) ? blockIdx.y : blockIdx.x;
     const int tid  = threadIdx.x;
     const int sg   = tid >> 5;
     const int lane = tid & 31;
@@ -527,21 +590,32 @@ extern "C" __global__ void k_score_pages_wht2(DevPtrs D, ScoreWht2Args a) {
     const uint32_t nfar  = min(a.nfar, a.max_pages);
     const uint32_t K_ret = min(a.top_k, 128u);
 
-    uint32_t* rmask = AUX + a.ret_mask_off + (uint64_t)g * a.mask_words;
-    for (uint32_t i = tid; i < a.mask_words; i += 256u) rmask[i] = 0u;
-    __syncthreads();
-
-    uint32_t* topk_out = AUX + a.topk_off + (uint64_t)g * 128u;
-    if (nfar == 0u || K_ret == 0u) {
-        if (tid == 0) AUX[a.topk_cnt_off + g] = 0u;
-        return;
-    }
-    if (nfar <= K_ret) {
-        for (uint32_t p = tid; p < nfar; p += 256u) {
-            topk_out[p] = p;
-            atomicOr(rmask + (p >> 5), 1u << (p & 31u));
+    if (nsplits == 1u) {
+        uint32_t* rmask = AUX + a.ret_mask_off + (uint64_t)g * a.mask_words;
+        for (uint32_t i = tid; i < a.mask_words; i += 256u) rmask[i] = 0u;
+        __syncthreads();
+        uint32_t* topk_out = AUX + a.topk_off + (uint64_t)g * 128u;
+        if (nfar == 0u || K_ret == 0u) {
+            if (tid == 0) AUX[a.topk_cnt_off + g] = 0u;
+            return;
         }
-        if (tid == 0) AUX[a.topk_cnt_off + g] = nfar;
+        if (nfar <= K_ret) {
+            for (uint32_t p = tid; p < nfar; p += 256u) {
+                topk_out[p] = p;
+                atomicOr(rmask + (p >> 5), 1u << (p & 31u));
+            }
+            if (tid == 0) AUX[a.topk_cnt_off + g] = nfar;
+            return;
+        }
+    }
+
+    const uint32_t chunk = (nfar + nsplits - 1u) / nsplits;
+    const uint32_t p0    = sp * chunk;
+    const uint32_t p1    = min(nfar, p0 + chunk);
+    const uint32_t cnt   = (p1 > p0) ? (p1 - p0) : 0u;
+
+    if (cnt == 0u) {
+        if (nsplits > 1u && tid == 0) AUX[a.cand_cnt_off + g * nsplits + sp] = 0u;
         return;
     }
 
@@ -556,17 +630,20 @@ extern "C" __global__ void k_score_pages_wht2(DevPtrs D, ScoreWht2Args a) {
     for (int h = 0; h < 3; ++h) sink[h] = A[a.sink_off + g * 3u + h];
     __syncthreads();
 
-    float* sc_buf = (float*)(AUX + a.scores_off) + (uint64_t)g * a.max_pages;
-    const uint64_t slot_base = (uint64_t)a.slot_idx * a.max_pages;
+    float* sc_dst = (cnt <= SCORE_SMEM_MAX)
+        ? s_sc
+        : ((float*)(AUX + a.scores_off) + (uint64_t)g * a.max_pages + p0);
+    const uint64_t head_sk_base = ((uint64_t)a.slot_idx * NKV + g) * a.max_pages;
     const int sb = lane >> 2; // 0..7 sub-block within page
     const int pp = lane & 3;  // 0..3 quarter of 128 dims
 
-    for (uint32_t p = sg; p < nfar; p += 8u) {
+    for (uint32_t loc = sg; loc < cnt; loc += 8u) {
+        const uint32_t p = p0 + loc;
         if (p < a.pin_pages) {
-            if (lane == 0) sc_buf[p] = 1e20f;
+            if (lane == 0) sc_dst[loc] = 1e20f;
             continue;
         }
-        const KvPageWht2* sm = SUM2 + (slot_base + p) * NKV + g;
+        const PageSkWht2* sm = SK + head_sk_base + p;
         const float sc = half_bits_to_f32(sm->sc_sk[sb]);
         float acc[3] = {0.0f, 0.0f, 0.0f};
         if (sc > 0.0f) {
@@ -575,10 +652,10 @@ extern "C" __global__ void k_score_pages_wht2(DevPtrs D, ScoreWht2Args a) {
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const uint32_t u = ws[i];
-                const float4 k0 = make_float4(LM2_VAL[ u        & 3u], LM2_VAL[(u >>  2) & 3u], LM2_VAL[(u >>  4) & 3u], LM2_VAL[(u >>  6) & 3u]);
-                const float4 k1 = make_float4(LM2_VAL[(u >>  8) & 3u], LM2_VAL[(u >> 10) & 3u], LM2_VAL[(u >> 12) & 3u], LM2_VAL[(u >> 14) & 3u]);
-                const float4 k2 = make_float4(LM2_VAL[(u >> 16) & 3u], LM2_VAL[(u >> 18) & 3u], LM2_VAL[(u >> 20) & 3u], LM2_VAL[(u >> 22) & 3u]);
-                const float4 k3 = make_float4(LM2_VAL[(u >> 24) & 3u], LM2_VAL[(u >> 26) & 3u], LM2_VAL[(u >> 28) & 3u], LM2_VAL[(u >> 30) & 3u]);
+                const float4 k0 = make_float4(lm2_deq( u        & 3u), lm2_deq((u >>  2) & 3u), lm2_deq((u >>  4) & 3u), lm2_deq((u >>  6) & 3u));
+                const float4 k1 = make_float4(lm2_deq((u >>  8) & 3u), lm2_deq((u >> 10) & 3u), lm2_deq((u >> 12) & 3u), lm2_deq((u >> 14) & 3u));
+                const float4 k2 = make_float4(lm2_deq((u >> 16) & 3u), lm2_deq((u >> 18) & 3u), lm2_deq((u >> 20) & 3u), lm2_deq((u >> 22) & 3u));
+                const float4 k3 = make_float4(lm2_deq((u >> 24) & 3u), lm2_deq((u >> 26) & 3u), lm2_deq((u >> 28) & 3u), lm2_deq((u >> 30) & 3u));
                 #pragma unroll
                 for (int h = 0; h < 3; ++h) {
                     acc[h] += dot4(qs4[h][pp * 8 + i * 4 + 0], k0)
@@ -597,11 +674,70 @@ extern "C" __global__ void k_score_pages_wht2(DevPtrs D, ScoreWht2Args a) {
             if (sc > 0.0f) best_s = fmaxf(best_s, s * sc - sink[h]);
         }
         const float page_s = warp_max(best_s);
-        if (lane == 0) sc_buf[p] = page_s;
+        if (lane == 0) sc_dst[loc] = page_s;
     }
     __syncthreads();
 
-    radix_topk_256(sc_buf, nfar, K_ret, topk_out, rmask, AUX + a.topk_cnt_off + g, tid);
+    if (nsplits == 1u) {
+        uint32_t* rmask    = AUX + a.ret_mask_off + (uint64_t)g * a.mask_words;
+        uint32_t* topk_out = AUX + a.topk_off + (uint64_t)g * 128u;
+        radix_topk_256_ex(sc_dst, nullptr, cnt, 0u, K_ret, nullptr, topk_out, rmask, AUX + a.topk_cnt_off + g, tid);
+    } else {
+        const uint64_t c_off = ((uint64_t)g * nsplits + sp) * 128u;
+        float*    c_val = (float*)(AUX + a.cand_val_off) + c_off;
+        uint32_t* c_idx = (AUX + a.cand_idx_off) + c_off;
+        uint32_t* c_cnt = AUX + a.cand_cnt_off + g * nsplits + sp;
+        radix_topk_256_ex(sc_dst, nullptr, cnt, p0, K_ret, c_val, c_idx, nullptr, c_cnt, tid);
+    }
+}
+
+// Stage 2: Grid (NKV, 1, 1), block 256 threads.
+// Merges <= nsplits * K_ret (<= 2048) pre-sorted stripe candidates in SMEM -> exact global Top-K.
+extern "C" __global__ void k_topk_merge_wht2(DevPtrs D, ScoreWht2Args a) {
+    __shared__ float    m_val[SCORE_SMEM_MAX];
+    __shared__ uint32_t m_idx[SCORE_SMEM_MAX];
+    uint32_t* AUX = (uint32_t*)a.aux_ptr;
+
+    const uint32_t g = blockIdx.x;
+    const int tid    = threadIdx.x;
+    const uint32_t nfar    = min(a.nfar, a.max_pages);
+    const uint32_t K_ret   = min(a.top_k, 128u);
+    const uint32_t nsplits = max(a.nsplits, 1u);
+
+    uint32_t* rmask    = AUX + a.ret_mask_off + (uint64_t)g * a.mask_words;
+    uint32_t* topk_out = AUX + a.topk_off + (uint64_t)g * 128u;
+    for (uint32_t i = tid; i < a.mask_words; i += 256u) rmask[i] = 0u;
+    __syncthreads();
+
+    if (nfar == 0u || K_ret == 0u) {
+        if (tid == 0) AUX[a.topk_cnt_off + g] = 0u;
+        return;
+    }
+    if (nfar <= K_ret) {
+        for (uint32_t p = tid; p < nfar; p += 256u) {
+            topk_out[p] = p;
+            atomicOr(rmask + (p >> 5), 1u << (p & 31u));
+        }
+        if (tid == 0) AUX[a.topk_cnt_off + g] = nfar;
+        return;
+    }
+
+    uint32_t total = 0u;
+    for (uint32_t sp = 0u; sp < nsplits; ++sp) {
+        const uint32_t c = AUX[a.cand_cnt_off + g * nsplits + sp];
+        const uint64_t c_off = ((uint64_t)g * nsplits + sp) * 128u;
+        const float*    cv_in = (const float*)(AUX + a.cand_val_off) + c_off;
+        const uint32_t* ci_in = (AUX + a.cand_idx_off) + c_off;
+        if ((uint32_t)tid < c && total + (uint32_t)tid < SCORE_SMEM_MAX) {
+            m_val[total + tid] = cv_in[tid];
+            m_idx[total + tid] = ci_in[tid];
+        }
+        total += c;
+    }
+    total = min(total, SCORE_SMEM_MAX);
+    __syncthreads();
+
+    radix_topk_256_ex(m_val, m_idx, total, 0u, K_ret, nullptr, topk_out, rmask, AUX + a.topk_cnt_off + g, tid);
 }
 
 // -----------------------------------------------------------------------------
@@ -611,7 +747,7 @@ extern "C" __global__ void k_score_pages_wht2(DevPtrs D, ScoreWht2Args a) {
 // Followed by existing `k_attn_combine` (merges partials + inverse WHT-128 + Rademacher D + gate)!
 
 struct SparseAttnWht2Args {
-    uint64_t sum_ptr;
+    uint64_t mean_ptr;
     uint64_t aux_ptr;
     uint32_t pos, cap, slot_idx, page_toks;
     uint32_t nfar, max_pages, mask_words, nsplit;
@@ -626,11 +762,11 @@ extern "C" __global__ void k_attn_sparse_wht2(DevPtrs D, SparseAttnWht2Args a) {
     __shared__ float  ms_[4][3], ls_[4][3];
     __shared__ float4 os_[4][3][32];
 
-    const uint8_t* PB      = (const uint8_t*)D.pb;
-    float* A               = (float*)D.act;
-    const uint32_t* KV     = (const uint32_t*)D.kv;
-    const KvPageWht2* SUM2 = (const KvPageWht2*)a.sum_ptr;
-    const uint32_t* AUX    = (const uint32_t*)a.aux_ptr;
+    const uint8_t* PB        = (const uint8_t*)D.pb;
+    float* A                 = (float*)D.act;
+    const uint32_t* KV       = (const uint32_t*)D.kv;
+    const PageMeanWht4* MEAN = (const PageMeanWht4*)a.mean_ptr;
+    const uint32_t* AUX      = (const uint32_t*)a.aux_ptr;
 
     const uint32_t sp = blockIdx.x, g = blockIdx.y;
     const int tid  = threadIdx.x;
@@ -657,7 +793,7 @@ extern "C" __global__ void k_attn_sparse_wht2(DevPtrs D, SparseAttnWht2Args a) {
     const uint32_t topk_cnt = AUX[a.topk_cnt_off + g];
     const uint32_t* topk_idx = AUX + a.topk_off + (uint64_t)g * 128u;
     const uint32_t* ret_mask = AUX + a.ret_mask_off + (uint64_t)g * a.mask_words;
-    const uint64_t slot_sum_base = (uint64_t)a.slot_idx * a.max_pages;
+    const uint64_t head_mean_base = ((uint64_t)a.slot_idx * NKV + g) * a.max_pages;
 
     const int kk = lane / 4, pp = lane % 4;
     float m[3] = {SPARSE_NEG_INF, SPARSE_NEG_INF, SPARSE_NEG_INF};
@@ -780,7 +916,7 @@ extern "C" __global__ void k_attn_sparse_wht2(DevPtrs D, SparseAttnWht2Args a) {
             float acc[3] = {0.0f, 0.0f, 0.0f};
             float log_cnt = 0.0f, sc_vm = 0.0f;
             if (valid) {
-                const KvPageWht2* sm2 = SUM2 + (slot_sum_base + lp) * NKV + g;
+                const PageMeanWht4* sm2 = MEAN + head_mean_base + lp;
                 const float sc_km = half_bits_to_f32(sm2->sc_kmean);
                 const uint4 w4 = *(const uint4*)(sm2->k_mean4 + pp * 4);
                 const uint32_t ws[4] = { w4.x, w4.y, w4.z, w4.w };
@@ -828,11 +964,11 @@ extern "C" __global__ void k_attn_sparse_wht2(DevPtrs D, SparseAttnWht2Args a) {
                     pr[h] = 0.0f;
                 }
             }
-            const uint32_t vflag = valid ? 1u : 0u;
+            const uint32_t vflag = (valid && (pr[0] != 0.0f || pr[1] != 0.0f || pr[2] != 0.0f)) ? 1u : 0u;
             for (int q2 = 0; q2 < 8; ++q2) {
                 if (__shfl_sync(FULL_MASK, vflag, q2 * 4) == 0u) continue;
                 const uint32_t qlp = __shfl_sync(FULL_MASK, lp, q2 * 4);
-                const KvPageWht2* sm2 = SUM2 + (slot_sum_base + qlp) * NKV + g;
+                const PageMeanWht4* sm2 = MEAN + head_mean_base + qlp;
                 const uint32_t w = sm2->v_mean4[lane >> 1] >> ((lane & 1) * 16);
                 const float4 v = make_float4(
                     (float)((int)( w        & 0xFu) - 8),
@@ -886,7 +1022,7 @@ extern "C" __global__ void k_attn_sparse_wht2(DevPtrs D, SparseAttnWht2Args a) {
 // Groups CHUNK_SCORE_SUB=16 consecutive queries per union Top-K retrieval set.
 
 struct ScoreChunkWht2Args {
-    uint64_t sum_ptr;
+    uint64_t sk_ptr;
     uint64_t aux_ptr;
     uint32_t T, sub_size, slot_idx, max_pages;
     uint32_t nfar, top_k, pin_pages, mask_words;
@@ -894,17 +1030,17 @@ struct ScoreChunkWht2Args {
     uint32_t topk_cnt_off, ret_mask_off;
 };
 
-// Grid: (NKV, ceil(T / sub_size), 1), block: 256 threads
+// Grid: (ceil(T / sub_size), NKV, 1) [head-grouped for L2 locality!], block: 256 threads
 extern "C" __global__ void k_score_chunk_pages_wht2(DevPtrs D, ScoreChunkWht2Args a) {
     __shared__ __half qs_h[CHUNK_SCORE_SUB][3][HD];
     __shared__ float  sinks[CHUNK_SCORE_SUB][3];
 
-    const float* A         = (const float*)D.act;
-    const KvPageWht2* SUM2 = (const KvPageWht2*)a.sum_ptr;
-    uint32_t* AUX          = (uint32_t*)a.aux_ptr;
+    const float* A       = (const float*)D.act;
+    const PageSkWht2* SK = (const PageSkWht2*)a.sk_ptr;
+    uint32_t* AUX        = (uint32_t*)a.aux_ptr;
 
-    const uint32_t g   = blockIdx.x;
-    const uint32_t sub = blockIdx.y;
+    const uint32_t sub = blockIdx.x;
+    const uint32_t g   = blockIdx.y;
     const uint32_t bg  = sub * NKV + g;
     const int tid  = threadIdx.x;
     const int sg   = tid >> 5;
@@ -951,7 +1087,7 @@ extern "C" __global__ void k_score_chunk_pages_wht2(DevPtrs D, ScoreChunkWht2Arg
     __syncthreads();
 
     float* sc_buf = (float*)(AUX + a.scores_off) + (uint64_t)bg * a.max_pages;
-    const uint64_t slot_base = (uint64_t)a.slot_idx * a.max_pages;
+    const uint64_t head_sk_base = ((uint64_t)a.slot_idx * NKV + g) * a.max_pages;
     const int sb = lane >> 2;
     const int pp = lane & 3;
 
@@ -960,7 +1096,7 @@ extern "C" __global__ void k_score_chunk_pages_wht2(DevPtrs D, ScoreChunkWht2Arg
             if (lane == 0) sc_buf[p] = 1e20f;
             continue;
         }
-        const KvPageWht2* sm = SUM2 + (slot_base + p) * NKV + g;
+        const PageSkWht2* sm = SK + head_sk_base + p;
         const float sc = half_bits_to_f32(sm->sc_sk[sb]);
         float best_s = SPARSE_NEG_INF;
         if (sc > 0.0f) {
@@ -970,10 +1106,10 @@ extern "C" __global__ void k_score_chunk_pages_wht2(DevPtrs D, ScoreChunkWht2Arg
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const uint32_t u = ws[i];
-                kv[i * 4 + 0] = make_float4(LM2_VAL[ u        & 3u], LM2_VAL[(u >>  2) & 3u], LM2_VAL[(u >>  4) & 3u], LM2_VAL[(u >>  6) & 3u]);
-                kv[i * 4 + 1] = make_float4(LM2_VAL[(u >>  8) & 3u], LM2_VAL[(u >> 10) & 3u], LM2_VAL[(u >> 12) & 3u], LM2_VAL[(u >> 14) & 3u]);
-                kv[i * 4 + 2] = make_float4(LM2_VAL[(u >> 16) & 3u], LM2_VAL[(u >> 18) & 3u], LM2_VAL[(u >> 20) & 3u], LM2_VAL[(u >> 22) & 3u]);
-                kv[i * 4 + 3] = make_float4(LM2_VAL[(u >> 24) & 3u], LM2_VAL[(u >> 26) & 3u], LM2_VAL[(u >> 28) & 3u], LM2_VAL[(u >> 30) & 3u]);
+                kv[i * 4 + 0] = make_float4(lm2_deq( u        & 3u), lm2_deq((u >>  2) & 3u), lm2_deq((u >>  4) & 3u), lm2_deq((u >>  6) & 3u));
+                kv[i * 4 + 1] = make_float4(lm2_deq((u >>  8) & 3u), lm2_deq((u >> 10) & 3u), lm2_deq((u >> 12) & 3u), lm2_deq((u >> 14) & 3u));
+                kv[i * 4 + 2] = make_float4(lm2_deq((u >> 16) & 3u), lm2_deq((u >> 18) & 3u), lm2_deq((u >> 20) & 3u), lm2_deq((u >> 22) & 3u));
+                kv[i * 4 + 3] = make_float4(lm2_deq((u >> 24) & 3u), lm2_deq((u >> 26) & 3u), lm2_deq((u >> 28) & 3u), lm2_deq((u >> 30) & 3u));
             }
             for (uint32_t qt = 0u; qt < nt; ++qt) {
                 float acc[3] = {0.0f, 0.0f, 0.0f};
@@ -1007,7 +1143,7 @@ extern "C" __global__ void k_score_chunk_pages_wht2(DevPtrs D, ScoreChunkWht2Arg
 }
 
 struct SparseChunkAttnArgs {
-    uint64_t sum_ptr;
+    uint64_t mean_ptr;
     uint64_t aux_ptr;
     uint32_t T, p0, cap, slot_idx;
     uint32_t page_toks, nfar, max_pages, mask_words;
@@ -1016,7 +1152,7 @@ struct SparseChunkAttnArgs {
     uint32_t topk_cnt_off, ret_mask_off, use_centroids, pad0;
 };
 
-// Grid: (NKV, T, 1), block: 128 threads
+// Grid: (T, NKV, 1) [head-grouped for L2 residency of PageMeanWht4!], block: 128 threads
 extern "C" __global__ void k_attn_sparse_wht2_chunk(DevPtrs D, SparseChunkAttnArgs a) {
     __shared__ float4 qs4[3][HD / 4];
     __shared__ float  rs[3][NREL];
@@ -1024,13 +1160,13 @@ extern "C" __global__ void k_attn_sparse_wht2_chunk(DevPtrs D, SparseChunkAttnAr
     __shared__ float4 os_[4][3][32];
     __shared__ float  wsh[HD];
 
-    const uint8_t* PB      = (const uint8_t*)D.pb;
-    float* A               = (float*)D.act;
-    const uint32_t* KV     = (const uint32_t*)D.kv;
-    const KvPageWht2* SUM2 = (const KvPageWht2*)a.sum_ptr;
-    const uint32_t* AUX    = (const uint32_t*)a.aux_ptr;
+    const uint8_t* PB        = (const uint8_t*)D.pb;
+    float* A                 = (float*)D.act;
+    const uint32_t* KV       = (const uint32_t*)D.kv;
+    const PageMeanWht4* MEAN = (const PageMeanWht4*)a.mean_ptr;
+    const uint32_t* AUX      = (const uint32_t*)a.aux_ptr;
 
-    const uint32_t g = blockIdx.x, t = blockIdx.y;
+    const uint32_t t = blockIdx.x, g = blockIdx.y;
     if (t >= a.T) return;
     const int tid  = threadIdx.x;
     const int sg   = tid >> 5;
@@ -1059,7 +1195,7 @@ extern "C" __global__ void k_attn_sparse_wht2_chunk(DevPtrs D, SparseChunkAttnAr
     const uint32_t topk_cnt  = (a.nfar > 0u) ? AUX[a.topk_cnt_off + bg] : 0u;
     const uint32_t* topk_idx = AUX + a.topk_off + (uint64_t)bg * 128u;
     const uint32_t* ret_mask = AUX + a.ret_mask_off + (uint64_t)bg * a.mask_words;
-    const uint64_t slot_sum_base = (uint64_t)a.slot_idx * a.max_pages;
+    const uint64_t head_mean_base = ((uint64_t)a.slot_idx * NKV + g) * a.max_pages;
     const uint64_t k_base = kv4_full_off(a.slot_idx, 0u, g, a.cap, 0u);
     const uint64_t v_base = kv4_full_off(a.slot_idx, 1u, g, a.cap, 0u);
 
@@ -1173,7 +1309,7 @@ extern "C" __global__ void k_attn_sparse_wht2_chunk(DevPtrs D, SparseChunkAttnAr
             float acc[3] = {0.0f, 0.0f, 0.0f};
             float log_cnt = 0.0f, sc_vm = 0.0f;
             if (valid) {
-                const KvPageWht2* sm2 = SUM2 + (slot_sum_base + lp) * NKV + g;
+                const PageMeanWht4* sm2 = MEAN + head_mean_base + lp;
                 const float sc_km = half_bits_to_f32(sm2->sc_kmean);
                 const uint4 w4 = *(const uint4*)(sm2->k_mean4 + pp * 4);
                 const uint32_t ws[4] = { w4.x, w4.y, w4.z, w4.w };
@@ -1221,11 +1357,11 @@ extern "C" __global__ void k_attn_sparse_wht2_chunk(DevPtrs D, SparseChunkAttnAr
                     pr[h] = 0.0f;
                 }
             }
-            const uint32_t vflag = valid ? 1u : 0u;
+            const uint32_t vflag = (valid && (pr[0] != 0.0f || pr[1] != 0.0f || pr[2] != 0.0f)) ? 1u : 0u;
             for (int q2 = 0; q2 < 8; ++q2) {
                 if (__shfl_sync(FULL_MASK, vflag, q2 * 4) == 0u) continue;
                 const uint32_t qlp = __shfl_sync(FULL_MASK, lp, q2 * 4);
-                const KvPageWht2* sm2 = SUM2 + (slot_sum_base + qlp) * NKV + g;
+                const PageMeanWht4* sm2 = MEAN + head_mean_base + qlp;
                 const uint32_t w = sm2->v_mean4[lane >> 1] >> ((lane & 1) * 16);
                 const float4 v = make_float4(
                     (float)((int)( w        & 0xFu) - 8),
@@ -1273,10 +1409,11 @@ extern "C" __global__ void k_attn_sparse_wht2_chunk(DevPtrs D, SparseChunkAttnAr
     }
 }
 
-static_assert(sizeof(KvPageWht2)          == 416, "KvPageWht2 ABI");
-static_assert(sizeof(PageSumWht2Args)     == 40,  "PageSumWht2Args ABI");
+static_assert(sizeof(PageSkWht2)          == 272, "PageSkWht2 ABI");
+static_assert(sizeof(PageMeanWht4)        == 144, "PageMeanWht4 ABI");
+static_assert(sizeof(PageSumWht2Args)     == 48,  "PageSumWht2Args ABI");
 static_assert(sizeof(KvPrepDecWht4Args)   == 64,  "KvPrepDecWht4Args ABI");
-static_assert(sizeof(ScoreWht2Args)       == 64,  "ScoreWht2Args ABI");
+static_assert(sizeof(ScoreWht2Args)       == 80,  "ScoreWht2Args ABI");
 static_assert(sizeof(SparseAttnWht2Args)  == 88,  "SparseAttnWht2Args ABI");
 static_assert(sizeof(ScoreChunkWht2Args)  == 72,  "ScoreChunkWht2Args ABI");
 static_assert(sizeof(SparseChunkAttnArgs) == 96,  "SparseChunkAttnArgs ABI");

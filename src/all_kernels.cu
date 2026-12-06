@@ -10,3 +10,4 @@
 #include "prefill.cu"
 #include "batch.cu"
 #include "sparse.cu"
+#include "emeans.cu"

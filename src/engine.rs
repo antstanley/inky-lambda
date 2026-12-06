@@ -3,6 +3,10 @@
 //! Ported from Eriskii/erisinky (GPL-3.0-or-later).
 
 use crate::cuda::*;
+use crate::emeans::{
+    build_ivf_gpu, IvfAux, IvfBuildStats, IvfConfig, IvfMode, LaneSparseIvf, ScoreIvfArgs,
+    SparseAttnIvfArgs, EMEANS_KERNELS, IVF_MAX_PROBE,
+};
 use crate::gguf::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -86,6 +90,7 @@ pub const CLS_NAMES: &[&str] = &[
     "embed", "mix_attn", "qkv", "attn", "combine", "wo", "mix_ffn", "router",
     "moe_gu", "moe_down", "ctrl_down", "ctrl_apply", "out_mix", "lm_head", "argmax",
     "kvprep", "wo_post", "gather", "moe_comb", "ffn_post", "ctrl_norm", "topk_route",
+    "score_pg",
 ];
 const C_EMBED: u32 = 0;
 const C_MIXA: u32 = 1;
@@ -107,6 +112,7 @@ const C_WOPOST: u32 = 16;
 const C_FFNPOST: u32 = 19;
 const C_CTRLN: u32 = 20;
 const C_TOPK: u32 = 21;
+const C_SCORE: u32 = 22;
 
 pub const KERNELS: &[&str] = &[
     "k_embed",
@@ -156,13 +162,18 @@ pub const SPARSE_KERNELS: &[&str] = &[
     "k_page_summarize_wht2",
     "k_kvprep_wht4_dec",
     "k_score_pages_wht2",
+    "k_topk_merge_wht2",
     "k_attn_sparse_wht2",
     "k_score_chunk_pages_wht2",
     "k_attn_sparse_wht2_chunk",
 ];
 
-pub const KV_PAGE_WHT2_BYTES: usize = 416;
+pub const PAGE_SK_WHT2_BYTES: usize = 272;
+pub const PAGE_MEAN_WHT4_BYTES: usize = 144;
+pub const KV_PAGE_WHT2_BYTES: usize = PAGE_SK_WHT2_BYTES + PAGE_MEAN_WHT4_BYTES; // 416 B
 pub const CHUNK_SCORE_SUB: usize = 16;
+const MAX_SCORE_SPLITS: usize = 32;
+const SCORE_SMEM_MAX: usize = 2048;
 
 static FATBIN_FP16: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels_fp16.fatbin"));
 static FATBIN_KV8: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kernels_kv8.fatbin"));
@@ -698,7 +709,8 @@ struct KvSliceArgs {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct PageSumWht2Args {
-    sum_ptr: u64,
+    sk_ptr: u64,
+    mean_ptr: u64,
     cap: u32,
     page_toks: u32,
     page0: u32,
@@ -733,7 +745,7 @@ struct KvPrepDecWht4Args {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct ScoreWht2Args {
-    sum_ptr: u64,
+    sk_ptr: u64,
     aux_ptr: u64,
     slot_idx: u32,
     max_pages: u32,
@@ -747,12 +759,16 @@ struct ScoreWht2Args {
     topk_off: u32,
     topk_cnt_off: u32,
     ret_mask_off: u32,
+    nsplits: u32,
+    cand_val_off: u32,
+    cand_idx_off: u32,
+    cand_cnt_off: u32,
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SparseAttnWht2Args {
-    sum_ptr: u64,
+    mean_ptr: u64,
     aux_ptr: u64,
     pos: u32,
     cap: u32,
@@ -777,7 +793,7 @@ struct SparseAttnWht2Args {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct ScoreChunkWht2Args {
-    sum_ptr: u64,
+    sk_ptr: u64,
     aux_ptr: u64,
     t: u32,
     sub_size: u32,
@@ -798,7 +814,7 @@ struct ScoreChunkWht2Args {
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct SparseChunkAttnArgs {
-    sum_ptr: u64,
+    mean_ptr: u64,
     aux_ptr: u64,
     t: u32,
     p0: u32,
@@ -855,15 +871,30 @@ struct SparseAux {
     topk_off: u32,
     topk_cnt_off: u32,
     ret_mask_off: u32,
+    cand_val_off: u32,
+    cand_idx_off: u32,
+    cand_cnt_off: u32,
 }
 
-/// Per-sequence / per-lane sparse `KvPageWht2` index cards + summarized watermark (R2-01).
+/// Per-sequence / per-lane sparse Split-SoA (`PageSkWht2` + `PageMeanWht4`) index cards (R2-01).
 /// Allocated lazily once a sequence approaches the sparse threshold and swapped with `LaneState`.
 struct LaneSparseSum {
     sum_buf: Buf,
+    mean_byte_off: usize,
     page_toks: usize,
     max_pages: usize,
     summarized_pages: usize,
+}
+
+impl LaneSparseSum {
+    #[inline]
+    fn sk_ptr(&self) -> u64 {
+        self.sum_buf.ptr
+    }
+    #[inline]
+    fn mean_ptr(&self) -> u64 {
+        self.sum_buf.ptr + self.mean_byte_off as u64
+    }
 }
 
 /// VRAM-resident immutable shared context prefix mounted once from an `.ikv` cartridge
@@ -1229,6 +1260,9 @@ struct GraphKey {
     sparse_top_k: usize,
     sparse_pin_pages: usize,
     sparse_use_centroids: bool,
+    ivf_cl_ptr: u64,
+    ivf_nprobe: usize,
+    ivf_nfar_built: usize,
     logits: bool,
     argmax: bool,
     loopcd_bits: u32,
@@ -1256,6 +1290,7 @@ pub struct LaneState {
     full_cap: usize,
     swa_valid_from: usize,
     sparse_sum: Option<LaneSparseSum>,
+    sparse_ivf: Option<LaneSparseIvf>,
     decode_graph: Option<(GraphKey, CudaGraph)>,
 }
 
@@ -1264,6 +1299,7 @@ impl LaneState {
         self.kv_swa.len()
             + self.kv_full.len()
             + self.sparse_sum.as_ref().map(|s| s.sum_buf.len()).unwrap_or(0)
+            + self.sparse_ivf.as_ref().map(|v| v.total_bytes()).unwrap_or(0)
     }
 }
 
@@ -1280,6 +1316,9 @@ pub struct Engine {
     sparse_cfg: Cell<SparseConfig>,
     sparse_aux: RefCell<Option<SparseAux>>,
     sparse_sum: RefCell<Option<LaneSparseSum>>,
+    ivf_cfg: Cell<IvfConfig>,
+    ivf_aux: RefCell<Option<IvfAux>>,
+    sparse_ivf: RefCell<Option<LaneSparseIvf>>,
     shared_prefix: RefCell<Option<SharedPrefix>>,
     decode_graph: RefCell<Option<(GraphKey, CudaGraph)>>,
     batch_graphs: RefCell<HashMap<BatchGraphKey, CudaGraph>>,
@@ -1462,6 +1501,7 @@ impl Engine {
         let mut klist: Vec<&str> = KERNELS.to_vec();
         if kv_mode == KvMode::Kv4 {
             klist.extend_from_slice(SPARSE_KERNELS);
+            klist.extend_from_slice(EMEANS_KERNELS);
         }
         let gpu = Gpu::new(fatbin, &klist);
         let (free_vram, total_vram) = gpu.free_vram();
@@ -1573,6 +1613,9 @@ impl Engine {
             sparse_cfg: Cell::new(SparseConfig::default()),
             sparse_aux: RefCell::new(None),
             sparse_sum: RefCell::new(None),
+            ivf_cfg: Cell::new(IvfConfig::default()),
+            ivf_aux: RefCell::new(None),
+            sparse_ivf: RefCell::new(None),
             shared_prefix: RefCell::new(None),
             decode_graph: RefCell::new(None),
             batch_graphs: RefCell::new(HashMap::new()),
@@ -1625,6 +1668,7 @@ impl Engine {
             full_cap: cap0,
             swa_valid_from: 0,
             sparse_sum: None,
+            sparse_ivf: None,
             decode_graph: None,
         }
     }
@@ -1642,6 +1686,7 @@ impl Engine {
         let svf = self.swa_valid_from.replace(lane.swa_valid_from);
         lane.swa_valid_from = svf;
         std::mem::swap(&mut *self.sparse_sum.borrow_mut(), &mut lane.sparse_sum);
+        std::mem::swap(&mut *self.sparse_ivf.borrow_mut(), &mut lane.sparse_ivf);
         std::mem::swap(&mut *self.decode_graph.borrow_mut(), &mut lane.decode_graph);
     }
 
@@ -1698,7 +1743,19 @@ impl Engine {
             .as_ref()
             .map(|s| s.sum_buf.len())
             .unwrap_or(0);
-        aux + sum
+        let ivf = self
+            .sparse_ivf
+            .borrow()
+            .as_ref()
+            .map(|v| v.total_bytes())
+            .unwrap_or(0);
+        let ivf_a = self
+            .ivf_aux
+            .borrow()
+            .as_ref()
+            .map(|a| a.buf.len())
+            .unwrap_or(0);
+        aux + sum + ivf + ivf_a
     }
 
     pub fn shared_prefix_len(&self) -> usize {
@@ -1772,12 +1829,15 @@ impl Engine {
                 let topk_off = align64(scores_off + bg_count * max_pages);
                 let topk_cnt_off = align64(topk_off + bg_count * 128);
                 let ret_mask_off = align64(topk_cnt_off + bg_count);
-                let total_u32 = align64(ret_mask_off + bg_count * mask_words);
+                let cand_val_off = align64(ret_mask_off + bg_count * mask_words);
+                let cand_idx_off = align64(cand_val_off + NKV * MAX_SCORE_SPLITS * 128);
+                let cand_cnt_off = align64(cand_idx_off + NKV * MAX_SCORE_SPLITS * 128);
+                let total_u32 = align64(cand_cnt_off + NKV * MAX_SCORE_SPLITS);
 
                 let sum_bytes = n_full * max_pages * NKV * KV_PAGE_WHT2_BYTES;
                 let aux_buf = self.gpu.buffer_zeroed(total_u32 * 4);
                 eprintln!(
-                    "[inky-lambda] sparse KvPageWht2 enabled: page_toks={}, top_k={} ({} far tok), local={}, pin={}, index={:.1} MiB/lane (lazy) + aux={:.1} MiB (max_pages={})",
+                    "[inky-lambda] sparse KvPageWht2 enabled: page_toks={}, top_k={} ({} far tok), local={}, pin={}, index={:.1} MiB/lane (lazy, Split-SoA) + aux={:.1} MiB (max_pages={})",
                     cfg.page_toks,
                     cfg.top_k,
                     cfg.top_k * cfg.page_toks,
@@ -1796,6 +1856,9 @@ impl Engine {
                     topk_off: topk_off as u32,
                     topk_cnt_off: topk_cnt_off as u32,
                     ret_mask_off: ret_mask_off as u32,
+                    cand_val_off: cand_val_off as u32,
+                    cand_idx_off: cand_idx_off as u32,
+                    cand_cnt_off: cand_cnt_off as u32,
                 });
                 // Drop bound lane's stale sum_buf if page_toks changed
                 let stale = self
@@ -1814,6 +1877,244 @@ impl Engine {
     #[allow(dead_code)]
     pub fn sparse_config(&self) -> SparseConfig {
         self.sparse_cfg.get()
+    }
+
+    /// Configure 2-level e-means hierarchical IVF sparse page routing.
+    pub fn set_ivf(&self, cfg: IvfConfig) {
+        if self.decode_graph.borrow().is_some() {
+            self.gpu.sync();
+            self.decode_graph.borrow_mut().take();
+        }
+        if cfg.enabled {
+            assert!(
+                self.sparse_cfg.get().enabled,
+                "--ivf requires --sparse (and --kv4)"
+            );
+            let mask_words = self
+                .sparse_aux
+                .borrow()
+                .as_ref()
+                .map(|a| a.mask_words)
+                .unwrap_or(1);
+            if self.ivf_aux.borrow().is_none() {
+                *self.ivf_aux.borrow_mut() = Some(IvfAux::new(&self.gpu, mask_words));
+            }
+        }
+        let prev = self.ivf_cfg.get();
+        if !cfg.enabled
+            || prev.n_clusters != cfg.n_clusters
+            || prev.mode != cfg.mode
+            || prev.algo != cfg.algo
+            || prev.epochs != cfg.epochs
+            || prev.deploy_bias != cfg.deploy_bias
+        {
+            self.sparse_ivf.borrow_mut().take();
+        }
+        self.ivf_cfg.set(cfg);
+    }
+
+    pub fn clear_ivf(&self) {
+        if self.decode_graph.borrow().is_some() {
+            self.gpu.sync();
+            self.decode_graph.borrow_mut().take();
+        }
+        self.sparse_ivf.borrow_mut().take();
+        let mut cfg = self.ivf_cfg.get();
+        cfg.enabled = false;
+        self.ivf_cfg.set(cfg);
+    }
+
+    pub fn set_ivf_nprobe(&self, nprobe: usize) {
+        if self.decode_graph.borrow().is_some() {
+            self.gpu.sync();
+            self.decode_graph.borrow_mut().take();
+        }
+        let mut cfg = self.ivf_cfg.get();
+        cfg.nprobe = nprobe;
+        self.ivf_cfg.set(cfg);
+    }
+
+    /// Build (or rebuild) the 2-level IVF cluster index over `nfar` summarized pages on GPU.
+    pub fn build_ivf_now(&self, nfar: usize, cfg: IvfConfig, seed: u64) -> IvfBuildStats {
+        if self.decode_graph.borrow().is_some() {
+            self.gpu.sync();
+            self.decode_graph.borrow_mut().take();
+        }
+        let sm_ref = self.sparse_sum.borrow();
+        let sm = sm_ref.as_ref().expect("build_ivf_now requires summarized sparse_sum");
+        assert!(
+            nfar <= sm.summarized_pages && nfar >= 2,
+            "invalid nfar={nfar} (summarized={})",
+            sm.summarized_pages
+        );
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let mask_words = self.sparse_aux.borrow().as_ref().unwrap().mask_words;
+        if self.ivf_aux.borrow().is_none() {
+            *self.ivf_aux.borrow_mut() = Some(IvfAux::new(&self.gpu, mask_words));
+        }
+        let ptrs = self.ptrs(self.kv_full.borrow().ptr);
+        let ivf = build_ivf_gpu(
+            &self.gpu,
+            &ptrs,
+            sm.sk_ptr(),
+            sm.mean_ptr(),
+            n_full,
+            sm.max_pages,
+            nfar,
+            cfg,
+            seed,
+        );
+        let stats = ivf.stats.clone();
+        *self.sparse_ivf.borrow_mut() = Some(ivf);
+        let mut active_cfg = cfg;
+        active_cfg.enabled = true;
+        self.ivf_cfg.set(active_cfg);
+        stats
+    }
+
+    pub fn sparse_nfar_for(&self, pos_or_p0: usize) -> Option<usize> {
+        self.sparse_nfar(pos_or_p0)
+    }
+
+    /// Read back the last full-layer's top-K retrieved page IDs per KV head from `sparse_aux`.
+    pub fn fetch_last_sparse_topk(&self) -> Vec<Vec<u32>> {
+        let aux_ref = self.sparse_aux.borrow();
+        let Some(aux) = aux_ref.as_ref() else {
+            return Vec::new();
+        };
+        let mut idx_raw = vec![0u8; NKV * 128 * 4];
+        let mut cnt_raw = vec![0u8; NKV * 4];
+        self.gpu
+            .download_at(&aux.aux_buf, aux.topk_off as usize * 4, &mut idx_raw);
+        self.gpu
+            .download_at(&aux.aux_buf, aux.topk_cnt_off as usize * 4, &mut cnt_raw);
+        let mut out = Vec::with_capacity(NKV);
+        for g in 0..NKV {
+            let cnt = u32::from_le_bytes(cnt_raw[g * 4..(g + 1) * 4].try_into().unwrap())
+                .min(128) as usize;
+            let mut v = Vec::with_capacity(cnt);
+            for i in 0..cnt {
+                let off = (g * 128 + i) * 4;
+                v.push(u32::from_le_bytes(idx_raw[off..off + 4].try_into().unwrap()));
+            }
+            out.push(v);
+        }
+        out
+    }
+
+    /// Populate `sparse_sum` with non-degenerate synthetic 64-mode clustered `PageSkWht2` +
+    /// `PageMeanWht4` cards for synthetic large-context (e.g. 3.2M) IVF scaling benchmarks.
+    pub fn fill_synthetic_sparse_pages(&self, total_toks: usize, seed: u64) {
+        self.summarize_up_to(total_toks);
+        let cfg = self.sparse_cfg.get();
+        let mut sm_ref = self.sparse_sum.borrow_mut();
+        let sm = sm_ref
+            .as_mut()
+            .expect("fill_synthetic_sparse_pages requires sparse_sum");
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let n_streams = n_full * NKV;
+        let max_pages = sm.max_pages;
+        let n_pages = (total_toks / cfg.page_toks).min(max_pages);
+
+        // Precompute 64 synthetic cluster centers in R^128, then 512 jittered (PageSk, PageMean) templates.
+        let mut rng = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+        let mut next_f = || -> f32 {
+            // Sum of 3 uniforms minus 1.5 -> approx N(0, 0.5)
+            let u0 = ((next_u64() >> 40) as f32) * (1.0 / 16777216.0);
+            let u1 = ((next_u64() >> 40) as f32) * (1.0 / 16777216.0);
+            let u2 = ((next_u64() >> 40) as f32) * (1.0 / 16777216.0);
+            (u0 + u1 + u2) - 1.5
+        };
+
+        const N_MODES: usize = 64;
+        const N_TMPL: usize = 512;
+        let mut modes = vec![[0.0f32; HD]; N_MODES];
+        for m in &mut modes {
+            for d in 0..HD {
+                m[d] = next_f() * 1.1;
+            }
+        }
+        let mut sk_tmpl = vec![[0u8; PAGE_SK_WHT2_BYTES]; N_TMPL];
+        let mut mn_tmpl = vec![[0u8; PAGE_MEAN_WHT4_BYTES]; N_TMPL];
+        let sc_sk_h: u16 = 0x3400; // FP16 0.25
+        let sc_mn_h: u16 = 0x30CD; // FP16 ~0.15
+        for t in 0..N_TMPL {
+            let mode = &modes[t % N_MODES];
+            // PageMeanWht4: k_mean4[16] (64B), v_mean4[16] (64B), sc_km(2), sc_vm(2), count(4), page_id(4), pad(4)
+            let mut km = [0.0f32; HD];
+            for d in 0..HD {
+                km[d] = mode[d] + next_f() * 0.28;
+            }
+            for w in 0..16 {
+                let mut kw = 0u32;
+                let mut vw = 0u32;
+                for j in 0..8 {
+                    let d = w * 8 + j;
+                    let qk = (km[d] / 0.15).round().clamp(-7.0, 7.0) as i32 + 8;
+                    let qv = (next_f() * 4.0).round().clamp(-7.0, 7.0) as i32 + 8;
+                    kw |= (qk as u32 & 0xF) << (j * 4);
+                    vw |= (qv as u32 & 0xF) << (j * 4);
+                }
+                mn_tmpl[t][w * 4..(w + 1) * 4].copy_from_slice(&kw.to_le_bytes());
+                mn_tmpl[t][64 + w * 4..64 + (w + 1) * 4].copy_from_slice(&vw.to_le_bytes());
+            }
+            mn_tmpl[t][128..130].copy_from_slice(&sc_mn_h.to_le_bytes());
+            mn_tmpl[t][130..132].copy_from_slice(&sc_mn_h.to_le_bytes());
+            mn_tmpl[t][132..136].copy_from_slice(&(cfg.page_toks as u32).to_le_bytes());
+            // PageSkWht2: 8 sub-blocks x 8 u32 (256B) + 8 FP16 scales (16B)
+            for sb in 0..8 {
+                let sb_mode = if sb == 7 { &modes[(t * 7 + 13) % N_MODES] } else { mode };
+                for w in 0..8 {
+                    let mut sw = 0u32;
+                    for j in 0..16 {
+                        let d = w * 16 + j;
+                        let val = (sb_mode[d] + next_f() * 0.35) / 0.25;
+                        let q = if val < -0.9815988 {
+                            0u32
+                        } else if val < 0.0 {
+                            1u32
+                        } else if val < 0.9815988 {
+                            2u32
+                        } else {
+                            3u32
+                        };
+                        sw |= q << (j * 2);
+                    }
+                    let off = (sb * 8 + w) * 4;
+                    sk_tmpl[t][off..off + 4].copy_from_slice(&sw.to_le_bytes());
+                }
+                let soff = 256 + sb * 2;
+                sk_tmpl[t][soff..soff + 2].copy_from_slice(&sc_sk_h.to_le_bytes());
+            }
+        }
+
+        // Stream-by-stream upload to keep host scratch memory tiny (~10 MiB instead of 635 MiB).
+        let mut sk_host = vec![0u8; n_pages * PAGE_SK_WHT2_BYTES];
+        let mut mn_host = vec![0u8; n_pages * PAGE_MEAN_WHT4_BYTES];
+        for st in 0..n_streams {
+            let st_mix = (st as u64).wrapping_mul(0x9E37_79B9);
+            for p in 0..n_pages {
+                let tidx = ((p as u64).wrapping_mul(2654435761).wrapping_add(st_mix) as usize) % N_TMPL;
+                let sk_dst = &mut sk_host[p * PAGE_SK_WHT2_BYTES..(p + 1) * PAGE_SK_WHT2_BYTES];
+                sk_dst.copy_from_slice(&sk_tmpl[tidx]);
+                let mn_dst = &mut mn_host[p * PAGE_MEAN_WHT4_BYTES..(p + 1) * PAGE_MEAN_WHT4_BYTES];
+                mn_dst.copy_from_slice(&mn_tmpl[tidx]);
+                mn_dst[136..140].copy_from_slice(&(p as u32).to_le_bytes());
+            }
+            let sk_off = st * max_pages * PAGE_SK_WHT2_BYTES;
+            let mn_off = sm.mean_byte_off + st * max_pages * PAGE_MEAN_WHT4_BYTES;
+            self.gpu.upload_at(&sm.sum_buf, sk_off, &sk_host);
+            self.gpu.upload_at(&sm.sum_buf, mn_off, &mn_host);
+        }
+        sm.summarized_pages = n_pages;
+        self.gpu.sync();
     }
 
     fn sparse_nfar(&self, pos_or_p0: usize) -> Option<usize> {
@@ -1854,9 +2155,11 @@ impl Engine {
                 return;
             }
             let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+            let mean_byte_off = n_full * aux.max_pages * NKV * PAGE_SK_WHT2_BYTES;
             let sum_bytes = n_full * aux.max_pages * NKV * KV_PAGE_WHT2_BYTES;
             *sm_ref = Some(LaneSparseSum {
                 sum_buf: self.gpu.buffer_zeroed(sum_bytes),
+                mean_byte_off,
                 page_toks: aux.page_toks,
                 max_pages: aux.max_pages,
                 summarized_pages: 0,
@@ -1869,7 +2172,8 @@ impl Engine {
         let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
         let n_pages = complete - sm.summarized_pages;
         let args = PageSumWht2Args {
-            sum_ptr: sm.sum_buf.ptr,
+            sk_ptr: sm.sk_ptr(),
+            mean_ptr: sm.mean_ptr(),
             cap: self.full_cap.get() as u32,
             page_toks: cfg.page_toks as u32,
             page0: sm.summarized_pages as u32,
@@ -2348,6 +2652,19 @@ impl Engine {
         if let Some(ref mut sm) = *self.sparse_sum.borrow_mut() {
             sm.summarized_pages = 0;
         }
+        self.sparse_ivf.borrow_mut().take();
+    }
+
+    pub fn save_cs(&self) -> Vec<u8> {
+        let cs = self.cs.borrow();
+        let mut out = vec![0u8; cs.len()];
+        self.gpu.download_at(&cs, 0, &mut out);
+        out
+    }
+
+    pub fn restore_cs(&self, bytes: &[u8]) {
+        self.gpu.upload_at(&self.cs.borrow(), 0, bytes);
+        self.gpu.sync();
     }
 
     pub fn set_tokens(&self, start: usize, toks: &[u32]) {
@@ -2592,6 +2909,35 @@ impl Engine {
         assert!(pos < self.kv_capacity(), "K/V capacity exceeded: call reserve() first");
         if self.sparse_cfg.get().enabled {
             self.summarize_up_to(pos);
+            if self.ivf_cfg.get().enabled {
+                if let Some(nfar) = self.sparse_nfar(pos) {
+                    let need_build = self.sparse_ivf.borrow().is_none();
+                    if need_build {
+                        let icfg = self.ivf_cfg.get();
+                        let st = self.build_ivf_now(nfar, icfg, 42);
+                        eprintln!(
+                            "[inky-lambda] built {} IVF ({}, K={}, nprobe={}, T={}, B={}, a0={:.3}): {:.1} ms (train {:.1} + fin {:.1} + csr {:.1}) | MSE={:.5} | dead={}/{} | revivals={} | max/mean={:.2}x | {:.2} MiB",
+                            st.algo.name(),
+                            st.mode.name(),
+                            st.k,
+                            icfg.nprobe,
+                            st.epochs,
+                            st.batch_size,
+                            st.alpha0,
+                            st.total_ms,
+                            st.train_ms,
+                            st.finalize_ms,
+                            st.csr_ms,
+                            st.mse,
+                            st.dead_clusters,
+                            st.total_clusters,
+                            st.revivals_total,
+                            st.imbalance_max_over_mean,
+                            st.vram_mib,
+                        );
+                    }
+                }
+            }
         }
         let graph_ok = cfg!(cuda_enabled)
             && self.use_graph
@@ -2636,6 +2982,16 @@ impl Engine {
                 } else {
                     (0, 0, 0, 0, 0, false)
                 };
+            let icfg = self.ivf_cfg.get();
+            let (ivf_cl_ptr, ivf_nprobe, ivf_nfar_built) = if sp_nfar > 0 && icfg.enabled {
+                self.sparse_ivf
+                    .borrow()
+                    .as_ref()
+                    .map(|v| (v.cl_buf.ptr, icfg.nprobe, v.nfar_built))
+                    .unwrap_or((0, 0, 0))
+            } else {
+                (0, 0, 0)
+            };
             let key = GraphKey {
                 kv_swa_ptr: self.kv_swa.borrow().ptr,
                 kv_full_ptr: self.kv_full.borrow().ptr,
@@ -2653,6 +3009,9 @@ impl Engine {
                 sparse_top_k: sp_top_k,
                 sparse_pin_pages: sp_pin_pages,
                 sparse_use_centroids: sp_use_centroids,
+                ivf_cl_ptr,
+                ivf_nprobe,
+                ivf_nfar_built,
                 logits,
                 argmax,
                 loopcd_bits: lcd.omega.to_bits(),
@@ -2914,48 +3273,158 @@ impl Engine {
                 };
                 self.go(C_KVPREP, "k_kvprep_wht4_dec", kv_ptr, &kpa, (NKV, 1, 1), 128);
 
-                let sca = ScoreWht2Args {
-                    sum_ptr: sm.sum_buf.ptr,
-                    aux_ptr: aux.aux_buf.ptr,
-                    slot_idx,
-                    max_pages: sm.max_pages as u32,
-                    nfar: nfar as u32,
-                    top_k: cfg.top_k as u32,
-                    pin_pages: cfg.pin_pages as u32,
-                    mask_words: aux.mask_words as u32,
-                    q_off: ar.q,
-                    sink_off: ar.sink,
-                    scores_off: aux.scores_off,
-                    topk_off: aux.topk_off,
-                    topk_cnt_off: aux.topk_cnt_off,
-                    ret_mask_off: aux.ret_mask_off,
+                let max_ns = (SCORE_SMEM_MAX / cfg.top_k.max(1)).min(MAX_SCORE_SPLITS).max(1);
+                let nsplits = if let Ok(v) = std::env::var("INK_SCORE_SPLITS") {
+                    v.parse::<usize>().unwrap_or(32).clamp(1, max_ns)
+                } else if nfar >= 4096 {
+                    32.min(max_ns)
+                } else if nfar >= 1024 {
+                    16.min(max_ns)
+                } else if nfar >= 256 {
+                    4.min(max_ns)
+                } else {
+                    1
                 };
-                self.go(C_ATTN, "k_score_pages_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                let nsplit = std::env::var("INK_SPARSE_NSPLIT")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(if nfar >= 8192 { 32 } else { 16 })
+                    .clamp(1, MAX_SPLIT);
 
-                let nsplit = 16usize;
-                let spa = SparseAttnWht2Args {
-                    sum_ptr: sm.sum_buf.ptr,
-                    aux_ptr: aux.aux_buf.ptr,
-                    pos: pos as u32,
-                    cap: kcap,
-                    slot_idx,
-                    page_toks: cfg.page_toks as u32,
-                    nfar: nfar as u32,
-                    max_pages: sm.max_pages as u32,
-                    mask_words: aux.mask_words as u32,
-                    nsplit: nsplit as u32,
-                    q_off: ar.q,
-                    r_off: ar.rel,
-                    sink_off: ar.sink,
-                    part_off: ar.part,
-                    relbias_w: l.rel_bias,
-                    topk_off: aux.topk_off,
-                    topk_cnt_off: aux.topk_cnt_off,
-                    ret_mask_off: aux.ret_mask_off,
-                    use_centroids: cfg.use_centroids as u32,
-                    pad0: if graph_splits.is_some() { 1 } else { 0 },
-                };
-                self.go(C_ATTN, "k_attn_sparse_wht2", kv_ptr, &spa, (nsplit, NKV, 1), 128);
+                let icfg = self.ivf_cfg.get();
+                let ivf_ref = self.sparse_ivf.borrow();
+                let iaux_ref = self.ivf_aux.borrow();
+                if icfg.enabled
+                    && ivf_ref
+                        .as_ref()
+                        .is_some_and(|v| v.nfar_built > cfg.top_k && v.nfar_built <= nfar)
+                    && iaux_ref.is_some()
+                {
+                    let ivf = ivf_ref.as_ref().unwrap();
+                    let iaux = iaux_ref.as_ref().unwrap();
+                    let ivf_nfar = ivf.nfar_built;
+                    let ivf_nsplits = icfg.nprobe.min(IVF_MAX_PROBE).clamp(4, max_ns);
+                    let sia = ScoreIvfArgs {
+                        sk_ptr: sm.sk_ptr(),
+                        cl_ptr: ivf.cl_buf.ptr,
+                        list_ptr: ivf.list_buf.ptr,
+                        aux_ptr: aux.aux_buf.ptr,
+                        ivf_aux_ptr: iaux.buf.ptr,
+                        slot_idx,
+                        max_pages: sm.max_pages as u32,
+                        nfar: ivf_nfar as u32,
+                        top_k: cfg.top_k as u32,
+                        pin_pages: cfg.pin_pages as u32,
+                        mask_words: aux.mask_words as u32,
+                        q_off: ar.q,
+                        sink_off: ar.sink,
+                        topk_off: aux.topk_off,
+                        topk_cnt_off: aux.topk_cnt_off,
+                        ret_mask_off: aux.ret_mask_off,
+                        nsplits: ivf_nsplits as u32,
+                        cand_val_off: aux.cand_val_off,
+                        cand_idx_off: aux.cand_idx_off,
+                        cand_cnt_off: aux.cand_cnt_off,
+                        n_clusters: ivf.n_clusters as u32,
+                        nprobe: icfg.nprobe.min(ivf.n_clusters).min(IVF_MAX_PROBE) as u32,
+                        list_stride: ivf.list_stride as u32,
+                        dedup_mode: (ivf.mode == IvfMode::Subblock) as u32,
+                        probe_ids_off: iaux.probe_ids_off,
+                        probe_cnt_off: iaux.probe_cnt_off,
+                        probe_mask_off: iaux.probe_mask_off,
+                        probe_pfx_off: iaux.probe_pfx_off,
+                        bg_pfx_off: iaux.bg_pfx_off,
+                        seen_mask_off: iaux.seen_mask_off,
+                        pad0: 0,
+                    };
+                    self.go(C_SCORE, "k_score_ivf_coarse", kv_ptr, &sia, (NKV, 1, 1), 256);
+                    self.go(C_SCORE, "k_score_ivf_fine", kv_ptr, &sia, (ivf_nsplits, NKV, 1), 256);
+                    self.go(C_SCORE, "k_topk_merge_ivf_wht2", kv_ptr, &sia, (NKV, 1, 1), 256);
+
+                    let spia = SparseAttnIvfArgs {
+                        mean_ptr: sm.mean_ptr(),
+                        cl_ptr: ivf.cl_buf.ptr,
+                        bg_pages_ptr: ivf.bg_buf.ptr,
+                        aux_ptr: aux.aux_buf.ptr,
+                        ivf_aux_ptr: iaux.buf.ptr,
+                        pos: pos as u32,
+                        cap: kcap,
+                        slot_idx,
+                        page_toks: cfg.page_toks as u32,
+                        nfar: ivf_nfar as u32,
+                        max_pages: sm.max_pages as u32,
+                        mask_words: aux.mask_words as u32,
+                        nsplit: nsplit as u32,
+                        q_off: ar.q,
+                        r_off: ar.rel,
+                        sink_off: ar.sink,
+                        part_off: ar.part,
+                        relbias_w: l.rel_bias,
+                        topk_off: aux.topk_off,
+                        topk_cnt_off: aux.topk_cnt_off,
+                        ret_mask_off: aux.ret_mask_off,
+                        use_centroids: cfg.use_centroids as u32,
+                        n_clusters: ivf.n_clusters as u32,
+                        bg_stride: ivf.bg_stride as u32,
+                        probe_ids_off: iaux.probe_ids_off,
+                        probe_cnt_off: iaux.probe_cnt_off,
+                        probe_mask_off: iaux.probe_mask_off,
+                        bg_pfx_off: iaux.bg_pfx_off,
+                        pad0: if graph_splits.is_some() { 1 } else { 0 },
+                    };
+                    self.go(C_ATTN, "k_attn_sparse_ivf_wht2", kv_ptr, &spia, (nsplit, NKV, 1), 128);
+                } else {
+                    let sca = ScoreWht2Args {
+                        sk_ptr: sm.sk_ptr(),
+                        aux_ptr: aux.aux_buf.ptr,
+                        slot_idx,
+                        max_pages: sm.max_pages as u32,
+                        nfar: nfar as u32,
+                        top_k: cfg.top_k as u32,
+                        pin_pages: cfg.pin_pages as u32,
+                        mask_words: aux.mask_words as u32,
+                        q_off: ar.q,
+                        sink_off: ar.sink,
+                        scores_off: aux.scores_off,
+                        topk_off: aux.topk_off,
+                        topk_cnt_off: aux.topk_cnt_off,
+                        ret_mask_off: aux.ret_mask_off,
+                        nsplits: nsplits as u32,
+                        cand_val_off: aux.cand_val_off,
+                        cand_idx_off: aux.cand_idx_off,
+                        cand_cnt_off: aux.cand_cnt_off,
+                    };
+                    if nsplits > 1 {
+                        self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (nsplits, NKV, 1), 256);
+                        self.go(C_SCORE, "k_topk_merge_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                    } else {
+                        self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                    }
+
+                    let spa = SparseAttnWht2Args {
+                        mean_ptr: sm.mean_ptr(),
+                        aux_ptr: aux.aux_buf.ptr,
+                        pos: pos as u32,
+                        cap: kcap,
+                        slot_idx,
+                        page_toks: cfg.page_toks as u32,
+                        nfar: nfar as u32,
+                        max_pages: sm.max_pages as u32,
+                        mask_words: aux.mask_words as u32,
+                        nsplit: nsplit as u32,
+                        q_off: ar.q,
+                        r_off: ar.rel,
+                        sink_off: ar.sink,
+                        part_off: ar.part,
+                        relbias_w: l.rel_bias,
+                        topk_off: aux.topk_off,
+                        topk_cnt_off: aux.topk_cnt_off,
+                        ret_mask_off: aux.ret_mask_off,
+                        use_centroids: cfg.use_centroids as u32,
+                        pad0: if graph_splits.is_some() { 1 } else { 0 },
+                    };
+                    self.go(C_ATTN, "k_attn_sparse_wht2", kv_ptr, &spa, (nsplit, NKV, 1), 128);
+                }
 
                 let ca = CombineArgs {
                     part_off: ar.part,
@@ -3612,7 +4081,7 @@ impl Engine {
             let sm = sm_ref.as_ref().expect("sparse_sum initialized for lane");
             let nsub = t.div_ceil(CHUNK_SCORE_SUB);
             let sca = ScoreChunkWht2Args {
-                sum_ptr: sm.sum_buf.ptr,
+                sk_ptr: sm.sk_ptr(),
                 aux_ptr: aux.aux_buf.ptr,
                 t: tt,
                 sub_size: CHUNK_SCORE_SUB as u32,
@@ -3629,10 +4098,10 @@ impl Engine {
                 topk_cnt_off: aux.topk_cnt_off,
                 ret_mask_off: aux.ret_mask_off,
             };
-            self.go(C_ATTN, "k_score_chunk_pages_wht2", kv_ptr, &sca, (NKV, nsub, 1), 256);
+            self.go(C_SCORE, "k_score_chunk_pages_wht2", kv_ptr, &sca, (nsub, NKV, 1), 256);
 
             let caa = SparseChunkAttnArgs {
-                sum_ptr: sm.sum_buf.ptr,
+                mean_ptr: sm.mean_ptr(),
                 aux_ptr: aux.aux_buf.ptr,
                 t: tt,
                 p0: p0 as u32,
@@ -3655,7 +4124,7 @@ impl Engine {
                 use_centroids: cfg.use_centroids as u32,
                 pad0: 0,
             };
-            self.go(C_ATTN, "k_attn_sparse_wht2_chunk", kv_ptr, &caa, (NKV, t, 1), 128);
+            self.go(C_ATTN, "k_attn_sparse_wht2_chunk", kv_ptr, &caa, (t, NKV, 1), 128);
         } else {
             let aa = AttnBArgs {
                 t: tt,
@@ -4436,9 +4905,9 @@ mod tests {
         assert_eq!(size_of::<SampleFilterArgs>(), 32);
         assert_eq!(size_of::<PrefixDesc>(), 32);
         assert_eq!(size_of::<KvSliceArgs>(), 56);
-        assert_eq!(size_of::<PageSumWht2Args>(), 40);
+        assert_eq!(size_of::<PageSumWht2Args>(), 48);
         assert_eq!(size_of::<KvPrepDecWht4Args>(), 64);
-        assert_eq!(size_of::<ScoreWht2Args>(), 64);
+        assert_eq!(size_of::<ScoreWht2Args>(), 80);
         assert_eq!(size_of::<SparseAttnWht2Args>(), 88);
         assert_eq!(size_of::<ScoreChunkWht2Args>(), 72);
         assert_eq!(size_of::<SparseChunkAttnArgs>(), 96);

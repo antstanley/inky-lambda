@@ -1,4 +1,5 @@
 mod cuda;
+mod emeans;
 mod engine;
 mod gguf;
 mod ikv;
@@ -11,6 +12,7 @@ mod tokenizer;
 mod unicode_tables;
 
 use cuda::{Event, Gpu};
+use emeans::{IvfAlgo, IvfConfig, IvfMode};
 use engine::{Engine, KvMode, LoopCdConfig, SparseConfig};
 use ikv::{bos_absorber_tokens, ensure_ikv_local, fnv1a64, IkvCartridge, DEFAULT_BOS_STRIP};
 use sampler::Sampler;
@@ -36,6 +38,7 @@ commands:
   lambda            AWS Lambda Managed Instances (GPU) multi-concurrency runtime
   check --ref P     verify logits position-by-position against tools/ref_logits.cpp
   prof              per-kernel-class GPU timing breakdown (via CUDA Events)
+  bench-emeans      benchmark e-means vs balanced vs Lloyd IVF clustering & decode routing
   debug             dump intermediate layer tensors for numerical bring-up
 
 options:
@@ -58,6 +61,13 @@ options:
   --sparse-topk K         retrieved far pages per KV head in --sparse mode (default 64 = 8192 tok)
   --page-toks N           tokens per KvPageWht2 page (default 128)
   --no-centroids          disable background centroid Pass 3 in --sparse mode
+  --ivf                   enable 2-level e-means hierarchical IVF sparse routing (auto-enables --sparse)
+  --ivf-clusters K        IVF cluster count per KV head (default 256, max 512)
+  --ivf-nprobe P          IVF clusters probed per decode step (default 32, max 128)
+  --ivf-mode M            IVF clustering mode: page|subblock (default page)
+  --ivf-algo A            IVF algorithm: emeans|balanced|lloyd (default emeans)
+  --ivf-epochs T          override IVF clustering epochs (default auto: 2/8/25)
+  --ivf-deploy-bias       retain dual load-balancing bias at deployment (e-means-balanced)
   --ikv PATH|S3           mount pre-compiled .ikv cartridge (repeatable for blind stitching in run/bench;
                           shared zero-copy prefix in serve/bench-lanes/lambda)
   --no-bos-strip          disable 8-token offline BOS-strip during `pack`
@@ -91,6 +101,7 @@ struct Opts {
     bind: String,
     loopcd: LoopCdConfig,
     sparse: SparseConfig,
+    ivf: IvfConfig,
     ikvs: Vec<String>,
     no_bos_strip: bool,
     wrap_prefix: bool,
@@ -123,6 +134,7 @@ fn parse() -> (String, Opts) {
         bind: "0.0.0.0:8080".into(),
         loopcd: LoopCdConfig::default(),
         sparse: SparseConfig::default(),
+        ivf: IvfConfig::default(),
         ikvs: Vec::new(),
         no_bos_strip: false,
         wrap_prefix: false,
@@ -166,6 +178,31 @@ fn parse() -> (String, Opts) {
             "--sparse-topk" => o.sparse.top_k = v().parse::<usize>().unwrap().clamp(1, 128),
             "--page-toks" => o.sparse.page_toks = v().parse().unwrap(),
             "--no-centroids" => o.sparse.use_centroids = false,
+            "--ivf" => {
+                o.ivf.enabled = true;
+                o.sparse.enabled = true;
+                engine::set_kv_mode(KvMode::Kv4);
+            }
+            "--ivf-clusters" => {
+                o.ivf.n_clusters = v().parse::<usize>().unwrap().clamp(2, emeans::IVF_MAX_K);
+            }
+            "--ivf-nprobe" => {
+                o.ivf.nprobe = v().parse::<usize>().unwrap().clamp(1, emeans::IVF_MAX_PROBE);
+            }
+            "--ivf-mode" => {
+                o.ivf.mode = IvfMode::parse(&v()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
+            }
+            "--ivf-algo" => {
+                o.ivf.algo = IvfAlgo::parse(&v()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
+            }
+            "--ivf-epochs" => o.ivf.epochs = v().parse().unwrap(),
+            "--ivf-deploy-bias" => o.ivf.deploy_bias = true,
             "--ikv" => o.ikvs.push(v()),
             "--no-bos-strip" => o.no_bos_strip = true,
             "--wrap-prefix" => {
@@ -331,6 +368,9 @@ fn pack(o: &Opts) {
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
     }
+    if o.ivf.enabled {
+        eng.set_ivf(o.ivf);
+    }
     let tk = Tokenizer::load(&eng.g);
 
     // Encode protocol wrapper tags with parse_special=true, and document body with parse_special=false
@@ -467,6 +507,9 @@ fn run(o: &Opts) {
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
     }
+    if o.ivf.enabled {
+        eng.set_ivf(o.ivf);
+    }
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed.unwrap());
@@ -526,6 +569,9 @@ fn chat(o: &Opts) {
     eng.loopcd.set(o.loopcd);
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
+    }
+    if o.ivf.enabled {
+        eng.set_ivf(o.ivf);
     }
     let tk = Tokenizer::load(&eng.g);
     let mut sess = Session::new(&eng, &tk);
@@ -598,6 +644,9 @@ fn bench(o: &Opts) {
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
     }
+    if o.ivf.enabled {
+        eng.set_ivf(o.ivf);
+    }
     if let Ok(v) = std::env::var("INK_SKIP") {
         eng.skip.set(v.parse().unwrap());
     }
@@ -620,6 +669,27 @@ fn bench(o: &Opts) {
         let toks = encode_first_turn(&tk, o, &o.prompt);
         sess.prefill(&toks)
     };
+    if o.ivf.enabled {
+        eng.summarize_up_to(sess.n_past);
+        if let Some(nfar) = eng.sparse_nfar_for(sess.n_past) {
+            let st = eng.build_ivf_now(nfar, o.ivf, 42);
+            println!(
+                "ivf build ({}/{}, K={}, nprobe={}, T={}): {:.1} ms (train {:.1} + fin {:.1} + csr {:.1}) | MSE={:.5} | max/mean={:.2}x | {:.2} MiB",
+                st.algo.name(),
+                st.mode.name(),
+                st.k,
+                o.ivf.nprobe,
+                st.epochs,
+                st.total_ms,
+                st.train_ms,
+                st.finalize_ms,
+                st.csr_ms,
+                st.mse,
+                st.imbalance_max_over_mean,
+                st.vram_mib,
+            );
+        }
+    }
     sess.generate(first, n, &mut sampler, |_| true);
     let s = sess.stats;
     if s.mounted_tokens > 0 {
@@ -787,11 +857,17 @@ fn prof(o: &Opts) {
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
     }
+    if o.ivf.enabled {
+        eng.set_ivf(o.ivf);
+    }
     eng.reserve(o.ctx, false);
     eng.reset();
     let toks: Vec<u32> = (0..o.ctx.min(4096)).map(|i| 1000 + (i as u32 * 7) % 5000).collect();
     eng.set_tokens(0, &toks);
     let pos = o.n.min(o.ctx.saturating_sub(64));
+    if o.ivf.enabled {
+        eng.fill_synthetic_sparse_pages(pos, 12345);
+    }
     let ev0 = Event::new();
     let ev1 = Event::new();
     let time = |skip: u32, reps: usize| -> f64 {
@@ -821,6 +897,270 @@ fn prof(o: &Opts) {
     }
     let rest = time(u32::MAX, 5);
     println!("  empty overhead: {rest:.3} ms | sum of classes {tot:.3} ms");
+}
+
+fn bench_emeans(o: &Opts) {
+    engine::set_kv_mode(KvMode::Kv4);
+    let mut sp = o.sparse;
+    sp.enabled = true;
+    let eng = Engine::load(&o.model, o.ctx);
+    eng.set_sparse(sp);
+    let tk = Tokenizer::load(&eng.g);
+
+    let (pos, is_real) = if !o.ikvs.is_empty() {
+        let mut sess = Session::new(&eng, &tk);
+        let first = mount_ikvs_and_prefill_query(o, &mut sess, &tk);
+        eng.release_batch();
+        let p = sess.n_past;
+        eng.reserve(p + 4, false);
+        eng.set_tokens(p, &[first]);
+        eng.summarize_up_to(p);
+        eng.gpu.sync();
+        println!(
+            "=== bench-emeans (REAL .ikv KV cache) | pos={p} | mounted={} | prompt={} ===",
+            sess.stats.mounted_tokens, sess.stats.prompt_tokens
+        );
+        (p, true)
+    } else {
+        eng.reserve_fresh(o.ctx, false);
+        eng.reset();
+        let p = if o.n_set { o.n } else { o.ctx.saturating_sub(1024) }.min(o.ctx.saturating_sub(64));
+        let toks: Vec<u32> = (0..p.min(4096)).map(|i| 1000 + (i as u32 * 7) % 5000).collect();
+        eng.set_tokens(0, &toks);
+        eng.set_tokens(p, &[1234]);
+        let t_syn = Instant::now();
+        eng.fill_synthetic_sparse_pages(p, 12345);
+        println!(
+            "=== bench-emeans (SYNTHETIC 64-mode GMM pages, filled in {:.2}s) | pos={p} ===",
+            t_syn.elapsed().as_secs_f64()
+        );
+        (p, false)
+    };
+
+    let nfar = eng.sparse_nfar_for(pos).unwrap_or_else(|| {
+        panic!("pos={pos} is below sparse threshold (need nfar > top_k={})", sp.top_k)
+    });
+    let k_req = o.ivf.n_clusters.min((nfar / 4).max(8)).min(emeans::IVF_MAX_K);
+    println!(
+        "sparse config: page_toks={}, top_k={}, nfar={} ({} far tok), use_centroids={}, K={k_req}",
+        sp.page_toks,
+        sp.top_k,
+        nfar,
+        nfar * sp.page_toks,
+        sp.use_centroids
+    );
+
+    let saved_cs = eng.save_cs();
+    let ev0 = Event::new();
+    let ev1 = Event::new();
+
+    let time_step = |skip: u32, warmup: usize, reps: usize| -> f64 {
+        eng.skip.set(skip);
+        for _ in 0..warmup {
+            eng.encode_step(pos, true, false);
+        }
+        eng.gpu.sync();
+        let mut ts = Vec::with_capacity(reps);
+        for _ in 0..reps {
+            ev0.record(&eng.gpu);
+            eng.encode_step(pos, true, false);
+            ev1.record(&eng.gpu);
+            ev1.sync();
+            ts.push(ev1.elapsed_ms(&ev0));
+        }
+        eng.skip.set(0);
+        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ts[reps / 2]
+    };
+
+    let kl_and_diff = |ref_lg: &[f32], test_lg: &[f32]| -> (f64, f32, bool) {
+        let am = |v: &[f32]| {
+            v.iter()
+                .enumerate()
+                .fold((0usize, f32::MIN), |b, (i, &x)| if x > b.1 { (i, x) } else { b })
+                .0
+        };
+        let lse = |v: &[f32]| -> f64 {
+            let m = v.iter().cloned().fold(f32::MIN, f32::max) as f64;
+            m + v.iter().map(|&x| ((x as f64) - m).exp()).sum::<f64>().ln()
+        };
+        let (l_ref, l_tst) = (lse(ref_lg), lse(test_lg));
+        let kl: f64 = ref_lg
+            .iter()
+            .zip(test_lg)
+            .map(|(&b, &a)| {
+                let pb = ((b as f64) - l_ref).exp();
+                pb * (((b as f64) - l_ref) - ((a as f64) - l_tst))
+            })
+            .sum();
+        let maxdiff = ref_lg
+            .iter()
+            .zip(test_lg)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        (kl.max(0.0), maxdiff, am(ref_lg) == am(test_lg))
+    };
+
+    let topk_recall = |ref_tk: &[Vec<u32>], tst_tk: &[Vec<u32>]| -> f64 {
+        let mut hits = 0usize;
+        let mut tot = 0usize;
+        for (r, t) in ref_tk.iter().zip(tst_tk.iter()) {
+            for &p in r {
+                tot += 1;
+                if t.contains(&p) {
+                    hits += 1;
+                }
+            }
+        }
+        if tot == 0 { 100.0 } else { 100.0 * hits as f64 / tot as f64 }
+    };
+
+    // --- 1. Exact Flat Lossless #3 Baseline ---
+    eng.clear_ivf();
+    eng.restore_cs(&saved_cs);
+    eng.encode_step(pos, true, false);
+    eng.gpu.sync();
+    let ref_logits: Vec<f32> = eng
+        .fetch_logits()
+        .iter()
+        .map(|&x| softcap(x, eng.softcap))
+        .collect();
+    let ref_topk = eng.fetch_last_sparse_topk();
+    let flat_ms = time_step(0, 10, 15);
+    let flat_ng_ms = time_step(1u32 << 31, 3, 9);
+    let cls_score = engine::CLS_NAMES.iter().position(|&n| n == "score_pg").unwrap();
+    let cls_attn = engine::CLS_NAMES.iter().position(|&n| n == "attn").unwrap();
+    let flat_score_ms = flat_ng_ms - time_step(1 << cls_score, 3, 9);
+    let flat_attn_ms = flat_ng_ms - time_step(1 << cls_attn, 3, 9);
+    println!(
+        "\n[FLAT LOSSLESS #3] step={flat_ms:.3} ms ({:.1} tok/s) | score_pg={flat_score_ms:.3} ms | attn={flat_attn_ms:.3} ms",
+        1e3 / flat_ms
+    );
+
+    // --- 2. Clustering Speed & Quality Matrix (e-means vs e-means-balanced vs Lloyd@25) ---
+    println!(
+        "\n--- Clustering Build Benchmark (64 streams = 8 full slots x 8 KV heads, K={k_req}) ---"
+    );
+    println!(
+        "{:<8} {:<16} {:>2} {:>6} {:>7} {:>7} {:>6} {:>8} {:>7} {:>9} {:>7} {:>4} {:>7} {:>5} {:>6}",
+        "mode", "algo", "T", "B", "train", "fin", "csr", "total_ms", "vs_Llyd", "MSE", "dead", "rev", "max/mn", "CV", "MiB"
+    );
+    let modes = [IvfMode::Page, IvfMode::Subblock];
+    for mode in modes {
+        let specs: &[(IvfAlgo, usize, bool, &str)] = &[
+            (IvfAlgo::Lloyd, 25, false, "lloyd"),
+            (IvfAlgo::Emeans, 2, false, "e-means"),
+            (IvfAlgo::Emeans, 3, false, "e-means"),
+            (IvfAlgo::EmeansBalanced, 8, false, "e-means-bal"),
+            (IvfAlgo::EmeansBalanced, 8, true, "e-means-bal+b"),
+        ];
+        let mut lloyd_ms = 0.0f64;
+        for &(algo, epochs, deploy_bias, label) in specs {
+            let cfg = IvfConfig {
+                enabled: true,
+                n_clusters: k_req,
+                nprobe: o.ivf.nprobe.min(k_req),
+                mode,
+                algo,
+                epochs,
+                deploy_bias,
+            };
+            let st = eng.build_ivf_now(nfar, cfg, 42);
+            if algo == IvfAlgo::Lloyd {
+                lloyd_ms = st.total_ms;
+            }
+            let sp_vs_lloyd = if lloyd_ms > 0.0 { lloyd_ms / st.total_ms.max(1e-6) } else { 1.0 };
+            println!(
+                "{:<8} {:<16} {:>2} {:>6} {:>7.1} {:>7.1} {:>6.1} {:>8.1} {:>6.2}x {:>9.5} {:>3}/{:<3} {:>4} {:>6.2}x {:>5.2} {:>6.2}",
+                mode.name(),
+                label,
+                st.epochs,
+                st.batch_size,
+                st.train_ms,
+                st.finalize_ms,
+                st.csr_ms,
+                st.total_ms,
+                sp_vs_lloyd,
+                st.mse,
+                st.dead_clusters,
+                st.total_clusters,
+                st.revivals_total,
+                st.imbalance_max_over_mean,
+                st.imbalance_cv,
+                st.vram_mib,
+            );
+        }
+    }
+
+    // --- 3. Decode Latency + Logit KL + Top-K Recall vs nprobe ---
+    let nprobes: Vec<usize> = [8usize, 16, 32, 64, 128]
+        .into_iter()
+        .filter(|&p| p <= k_req)
+        .collect();
+    let decode_cfgs: &[(IvfMode, IvfAlgo, usize, bool, &str)] = &[
+        (IvfMode::Page, IvfAlgo::Emeans, 2, false, "page/e-means(T=2)"),
+        (IvfMode::Page, IvfAlgo::EmeansBalanced, 8, false, "page/bal(T=8)"),
+        (IvfMode::Subblock, IvfAlgo::Emeans, 2, false, "subblock/e-means(T=2)"),
+    ];
+    let cls_score = engine::CLS_NAMES.iter().position(|&n| n == "score_pg").unwrap();
+    let cls_attn = engine::CLS_NAMES.iter().position(|&n| n == "attn").unwrap();
+
+    println!(
+        "\n--- 2-Level IVF Decode Sweep vs Flat Lossless #3 ({flat_ms:.3} ms / {:.1} tok/s) ---",
+        1e3 / flat_ms
+    );
+    println!(
+        "{:<22} {:>6} {:>8} {:>8} {:>7} {:>8} {:>8} {:>10} {:>8} {:>6} {:>7}",
+        "config", "nprobe", "step_ms", "tok/s", "vs_flat", "score_pg", "attn_ms", "KL_div", "maxdiff", "argmax", "tk_rec"
+    );
+    for &(mode, algo, epochs, deploy_bias, label) in decode_cfgs {
+        let base_cfg = IvfConfig {
+            enabled: true,
+            n_clusters: k_req,
+            nprobe: nprobes[0],
+            mode,
+            algo,
+            epochs,
+            deploy_bias,
+        };
+        let _ = eng.build_ivf_now(nfar, base_cfg, 42);
+        for &npr in &nprobes {
+            eng.set_ivf_nprobe(npr);
+            // Clean parity evaluation with restored conv state
+            eng.restore_cs(&saved_cs);
+            eng.encode_step(pos, true, false);
+            eng.gpu.sync();
+            let tst_logits: Vec<f32> = eng
+                .fetch_logits()
+                .iter()
+                .map(|&x| softcap(x, eng.softcap))
+                .collect();
+            let tst_topk = eng.fetch_last_sparse_topk();
+            let (kl, maxdiff, am_ok) = kl_and_diff(&ref_logits, &tst_logits);
+            let rec = topk_recall(&ref_topk, &tst_topk);
+
+            // CUDA-Graphed steady-state decode latency
+            let ms = time_step(0, 8, 15);
+            let ng_ms = time_step(1u32 << 31, 2, 7);
+            let sc_ms = ng_ms - time_step(1 << cls_score, 2, 7);
+            let at_ms = ng_ms - time_step(1 << cls_attn, 2, 7);
+            println!(
+                "{:<22} {:>6} {:>8.3} {:>8.1} {:>6.2}x {:>8.3} {:>8.3} {:>10.6} {:>8.4} {:>6} {:>6.1}%",
+                label,
+                npr,
+                ms,
+                1e3 / ms,
+                flat_ms / ms,
+                sc_ms,
+                at_ms,
+                if is_real { kl } else { 0.0 },
+                if is_real { maxdiff } else { 0.0 },
+                if !is_real { "n/a" } else if am_ok { "OK" } else { "DIFF" },
+                rec,
+            );
+        }
+    }
+    eng.clear_ivf();
 }
 
 fn bench_lanes(o: &Opts) {
@@ -938,6 +1278,7 @@ fn main() {
         "check" => check(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),
+        "bench-emeans" => bench_emeans(&o),
         "help" | "-h" | "--help" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
