@@ -1,3 +1,4 @@
+mod cartridge_pool;
 mod cuda;
 mod emeans;
 mod engine;
@@ -11,6 +12,7 @@ mod session;
 mod tokenizer;
 mod unicode_tables;
 
+use cartridge_pool::{ChunkRouter, CorpusManifest, RamCartridgePool};
 use cuda::{Event, Gpu};
 use emeans::{IvfAlgo, IvfConfig, IvfMode};
 use engine::{Engine, KvMode, LoopCdConfig, SparseConfig};
@@ -39,6 +41,8 @@ commands:
   check --ref P     verify logits position-by-position against tools/ref_logits.cpp
   prof              per-kernel-class GPU timing breakdown (via CUDA Events)
   bench-emeans      benchmark e-means vs balanced vs Lloyd IVF clustering & decode routing
+  bench-pool        benchmark chunked .ikv CPU-RAM pool, BM25 routing & direct-DMA VRAM hot-load
+  serve-pool        HTTP server (/v1/chat/completions, /pool/stats) with RAM-cached chunk hot-load
   debug             dump intermediate layer tensors for numerical bring-up
 
 options:
@@ -73,6 +77,13 @@ options:
   --no-bos-strip          disable 8-token offline BOS-strip during `pack`
   --wrap-prefix           wrap `pack` input in Inkling system/effort tags for zero-copy SharedPrefix
   --slice START:END       optional token slice of last --ikv (EOF = zero-prefill; mid-file = 1K hybrid)
+  --manifest PATH         chunked .ikv corpus manifest JSON (for bench-pool / serve-pool)
+  --queries PATH          JSON array of test queries for bench-pool
+  --ram-budget-gib F      CPU RAM cache budget in GiB for .ikv chunks (default 20.0)
+  --ram-pin               pin cached .ikv kv_full in CUDA pinned RAM for wire-speed DMA
+  --preload               preload .ikv chunks into CPU RAM at startup
+  --max-active-toks N     max stitched context tokens in VRAM per routed query (default 524288)
+  --top-chunks N          max dynamic non-pinned chunks routed per query (default 2)
   --loopcd OMEGA          enable LoopCD contrastive decoding (pass-3 vs pass-1, e.g. 0.5)
   --loopcd-adaptive       scale LoopCD omega dynamically by output entropy
   --hide-thinking         suppress reasoning stream output
@@ -106,6 +117,13 @@ struct Opts {
     no_bos_strip: bool,
     wrap_prefix: bool,
     slice: Option<(usize, usize)>,
+    manifest: Option<String>,
+    queries: Option<String>,
+    ram_budget_gib: f64,
+    ram_pin: bool,
+    preload: bool,
+    max_active_toks: usize,
+    top_chunks: usize,
 }
 
 fn parse() -> (String, Opts) {
@@ -139,6 +157,13 @@ fn parse() -> (String, Opts) {
         no_bos_strip: false,
         wrap_prefix: false,
         slice: None,
+        manifest: None,
+        queries: None,
+        ram_budget_gib: 20.0,
+        ram_pin: false,
+        preload: false,
+        max_active_toks: 524_288,
+        top_chunks: 2,
     };
     while let Some(a) = args.next() {
         let mut v = || {
@@ -217,6 +242,13 @@ fn parse() -> (String, Opts) {
                 });
                 o.slice = Some((s0.parse().unwrap(), s1.parse().unwrap()));
             }
+            "--manifest" => o.manifest = Some(v()),
+            "--queries" => o.queries = Some(v()),
+            "--ram-budget-gib" => o.ram_budget_gib = v().parse().unwrap(),
+            "--ram-pin" => o.ram_pin = true,
+            "--preload" => o.preload = true,
+            "--max-active-toks" => o.max_active_toks = v().parse().unwrap(),
+            "--top-chunks" => o.top_chunks = v().parse().unwrap(),
             "--loopcd" => o.loopcd.omega = v().parse().unwrap(),
             "--loopcd-adaptive" => {
                 o.loopcd.adaptive = true;
@@ -1163,6 +1195,462 @@ fn bench_emeans(o: &Opts) {
     eng.clear_ivf();
 }
 
+fn pool_header_str(o: &Opts) -> String {
+    let mut hdr = String::new();
+    if !o.system.is_empty() {
+        hdr += &format!("<|message_system|><|content_text|>{}<|end_message|>", o.system);
+    }
+    hdr += &format!(
+        "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|><|message_user|><|content_text|>",
+        effort_str(&o.effort)
+    );
+    hdr
+}
+
+fn run_pool_query(
+    eng: &Engine,
+    tk: &Tokenizer,
+    router: &ChunkRouter,
+    pool: &mut RamCartridgePool,
+    hdr: &str,
+    prompt: &str,
+    o: &Opts,
+    max_toks: usize,
+) -> Result<(String, cartridge_pool::RouteDecision, cartridge_pool::MountStats, f64, f64, usize), String> {
+    let decision = router.route(prompt, pool.vram_resident_ids(), o.max_active_toks, o.top_chunks);
+    let mstats = pool.mount_chunks(eng, tk, hdr, &decision.chunk_ids)?;
+
+    let mut qtoks = tk.encode("\n\n", false);
+    qtoks.extend(tk.encode(prompt, false));
+    qtoks.extend(tk.encode("<|end_message|>", true));
+
+    let mut sess = Session::from_mounted(eng, tk, mstats.end_pos);
+    let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed.unwrap());
+    let first = sess.prefill(&qtoks);
+    let pf_ms = sess.stats.prompt_time.as_secs_f64() * 1e3;
+
+    let mut out_bytes = Vec::new();
+    let mut r = Renderer::new(!o.hide_thinking, o.raw);
+    sess.generate(first, max_toks, &mut sampler, |t| {
+        r.push(tk, t, &mut out_bytes);
+        true
+    });
+    r.end(&mut out_bytes);
+    let text = String::from_utf8_lossy(&out_bytes).into_owned();
+    let dec_tok_s = sess.stats.gen_tokens as f64 / sess.stats.gen_time.as_secs_f64().max(1e-9);
+    Ok((text, decision, mstats, pf_ms, dec_tok_s, sess.stats.gen_tokens))
+}
+
+fn bench_pool(o: &Opts) {
+    let manifest_path = o.manifest.as_deref().unwrap_or_else(|| {
+        eprintln!("bench-pool requires --manifest <manifest.json>");
+        std::process::exit(2);
+    });
+    let manifest = CorpusManifest::load(manifest_path).unwrap_or_else(|e| panic!("{e}"));
+    let t_idx = Instant::now();
+    let router = ChunkRouter::build(&manifest);
+    let idx_ms = t_idx.elapsed().as_secs_f64() * 1e3;
+    let total_corpus_toks: usize = manifest.chunks.iter().map(|c| c.tokens).sum();
+
+    engine::set_kv_mode(KvMode::Kv4);
+    let mut sp = o.sparse;
+    sp.enabled = true;
+    let eng = Engine::load(&o.model, o.ctx);
+    eng.set_sparse(sp);
+    if o.ivf.enabled {
+        eng.set_ivf(o.ivf);
+    }
+    let tk = Tokenizer::load(&eng.g);
+
+    let ram_budget_bytes = (o.ram_budget_gib * (1u64 << 30) as f64) as usize;
+    let mut pool = RamCartridgePool::new(&manifest, ram_budget_bytes, o.ram_pin);
+    println!(
+        "=== bench-pool: '{}' | {} chunks ({} total tok) | {} notes ({} terms) indexed in {:.1} ms | RAM budget {:.1} GiB (pin={}) ===",
+        manifest.corpus_name,
+        manifest.chunks.len(),
+        total_corpus_toks,
+        router.num_notes(),
+        router.num_terms(),
+        idx_ms,
+        o.ram_budget_gib,
+        o.ram_pin,
+    );
+    if o.preload {
+        let (loaded, ms) = pool.preload(&eng).unwrap_or_else(|e| panic!("preload failed: {e}"));
+        let gib = pool.ram_used_bytes() as f64 / (1u64 << 30) as f64;
+        println!(
+            "[pool] preloaded {loaded}/{} chunks into CPU RAM ({:.2} GiB, pin={}) in {:.1} ms ({:.2} GiB/s)",
+            manifest.chunks.len(),
+            gib,
+            o.ram_pin,
+            ms,
+            gib / (ms / 1e3).max(1e-9),
+        );
+    }
+
+    struct QItem {
+        id: String,
+        prompt: String,
+        must_contain: Vec<String>,
+        expected_chunk: Option<String>,
+    }
+    let queries: Vec<QItem> = if let Some(ref qp) = o.queries {
+        let raw = std::fs::read_to_string(qp).expect("read --queries JSON");
+        let jv = json::JsonValue::parse(&raw).expect("parse --queries JSON");
+        jv.as_arr()
+            .expect("--queries must be a JSON array")
+            .iter()
+            .enumerate()
+            .map(|(i, item)| QItem {
+                id: item
+                    .get("id")
+                    .and_then(json::JsonValue::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Q{}", i + 1)),
+                prompt: item
+                    .get("prompt")
+                    .and_then(json::JsonValue::as_str)
+                    .expect("query missing 'prompt'")
+                    .to_string(),
+                must_contain: item
+                    .get("must_contain")
+                    .and_then(json::JsonValue::as_arr)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(json::JsonValue::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                expected_chunk: item
+                    .get("expected_chunk")
+                    .and_then(json::JsonValue::as_str)
+                    .map(str::to_string),
+            })
+            .collect()
+    } else {
+        vec![
+            QItem {
+                id: "Q1_cold".into(),
+                prompt: o.prompt.clone(),
+                must_contain: Vec::new(),
+                expected_chunk: None,
+            },
+            QItem {
+                id: "Q2_warm_hit".into(),
+                prompt: o.prompt.clone(),
+                must_contain: Vec::new(),
+                expected_chunk: None,
+            },
+        ]
+    };
+
+    let hdr = pool_header_str(o);
+    let max_toks = if o.n_set { o.n } else { 384 };
+    println!(
+        "\n{:<24} {:<7} {:>6} {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>7} {:<8} {}",
+        "query_id", "vram", "rt_ms", "dma_ms", "GiB/s", "sum_ms", "pf_ms", "TTFT", "tok/s", "ctx_k", "result", "chunks"
+    );
+
+    let mut qa_pass = 0usize;
+    let mut qa_total = 0usize;
+    let mut rt_pass = 0usize;
+    let mut rt_total = 0usize;
+    let mut json_rows: Vec<String> = Vec::new();
+    let mut dec_speeds: Vec<f64> = Vec::new();
+    let mut cold_dma_gbps: Vec<f64> = Vec::new();
+    let mut partial_ttfts: Vec<f64> = Vec::new();
+    let mut full_ttfts: Vec<f64> = Vec::new();
+
+    for q in &queries {
+        let (text, dec, ms, pf_ms, dec_tps, gen_n) =
+            run_pool_query(&eng, &tk, &router, &mut pool, &hdr, &q.prompt, o, max_toks)
+                .unwrap_or_else(|e| panic!("query {} failed: {e}", q.id));
+        let ttft_ms = dec.route_ms + ms.total_mount_ms + pf_ms;
+        let low = text.to_ascii_lowercase();
+        let hits = q
+            .must_contain
+            .iter()
+            .filter(|m| low.contains(&m.to_ascii_lowercase()))
+            .count();
+        let qa_ok = q.must_contain.is_empty() || hits == q.must_contain.len();
+        if !q.must_contain.is_empty() {
+            qa_total += 1;
+            if qa_ok {
+                qa_pass += 1;
+            }
+        }
+        let rt_ok = q
+            .expected_chunk
+            .as_ref()
+            .is_none_or(|ec| dec.chunk_ids.iter().any(|c| c == ec));
+        if q.expected_chunk.is_some() {
+            rt_total += 1;
+            if rt_ok {
+                rt_pass += 1;
+            }
+        }
+        let res_tag = if q.must_contain.is_empty() {
+            "OK".to_string()
+        } else if qa_ok {
+            format!("PASS({hits}/{})", q.must_contain.len())
+        } else {
+            format!("FAIL({hits}/{})", q.must_contain.len())
+        };
+        dec_speeds.push(dec_tps);
+        if ms.dma_bytes > 0 {
+            cold_dma_gbps.push(ms.dma_gib_s());
+        }
+        if ms.vram_hit_kind == "partial" {
+            partial_ttfts.push(ttft_ms);
+        } else if ms.vram_hit_kind == "full" {
+            full_ttfts.push(ttft_ms);
+        }
+        println!(
+            "{:<24} {:<7} {:>6.2} {:>7.1} {:>7.2} {:>7.1} {:>6.1} {:>7.1} {:>7.1} {:>6.0}K {:<8} [{}]",
+            q.id,
+            ms.vram_hit_kind,
+            dec.route_ms,
+            ms.dma_ms,
+            ms.dma_gib_s(),
+            ms.summarize_ms,
+            pf_ms,
+            ttft_ms,
+            dec_tps,
+            ms.end_pos as f64 / 1024.0,
+            res_tag,
+            dec.chunk_ids.join(","),
+        );
+        if !qa_ok {
+            let snip: String = text.replace('\n', " ").chars().take(180).collect();
+            println!("    MISS {}: {snip}", q.id);
+        }
+        let chunks_j = dec
+            .chunk_ids
+            .iter()
+            .map(|c| json::json_str(c))
+            .collect::<Vec<_>>()
+            .join(",");
+        json_rows.push(format!(
+            "{{\"id\":{},\"vram_hit\":{},\"chunks\":[{chunks_j}],\"route_ms\":{:.3},\"disk_ms\":{:.2},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"tail_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2},\"gen_tokens\":{gen_n},\"active_toks\":{},\"qa_ok\":{qa_ok},\"rt_ok\":{rt_ok},\"output\":{}}}",
+            json::json_str(&q.id),
+            json::json_str(ms.vram_hit_kind),
+            dec.route_ms,
+            ms.disk_load_ms,
+            ms.dma_ms,
+            ms.dma_gib_s(),
+            ms.summarize_ms,
+            ms.tail_restore_ms,
+            pf_ms,
+            ttft_ms,
+            dec_tps,
+            ms.end_pos,
+            json::json_str(&text),
+        ));
+    }
+
+    let avg = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
+    println!("\n=== bench-pool summary ===");
+    println!(
+        "  Q&A recall        : {qa_pass}/{qa_total} | Routing hit: {rt_pass}/{rt_total}"
+    );
+    println!(
+        "  RAM pool          : {}/{} chunks cached ({:.2} GiB / {:.1} GiB, pin={}) | hits={} misses={} evictions={}",
+        pool.ram_cached_count(),
+        manifest.chunks.len(),
+        pool.ram_used_bytes() as f64 / (1u64 << 30) as f64,
+        o.ram_budget_gib,
+        o.ram_pin,
+        pool.total_ram_hits,
+        pool.total_ram_misses,
+        pool.total_ram_evictions,
+    );
+    println!(
+        "  VRAM reuse        : full_hits={} partial_hits={} cold_swaps={} | avg DMA {:.2} GiB/s | avg partial TTFT {:.1} ms | avg full-hit TTFT {:.1} ms | avg decode {:.1} tok/s",
+        pool.total_vram_full_hits,
+        pool.total_vram_partial_hits,
+        pool.total_vram_cold_swaps,
+        avg(&cold_dma_gbps),
+        avg(&partial_ttfts),
+        avg(&full_ttfts),
+        avg(&dec_speeds),
+    );
+    if let Some(ref outp) = o.out_path {
+        let body = format!(
+            "{{\"corpus\":{},\"pin_ram\":{},\"qa_pass\":{qa_pass},\"qa_total\":{qa_total},\"rt_pass\":{rt_pass},\"rt_total\":{rt_total},\"results\":[{}]}}\n",
+            json::json_str(&manifest.corpus_name),
+            o.ram_pin,
+            json_rows.join(",")
+        );
+        std::fs::write(outp, body).expect("write --out JSON");
+        println!("  Saved JSON report -> {outp}");
+    }
+}
+
+fn serve_pool(o: &Opts) {
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    let manifest_path = o.manifest.as_deref().unwrap_or_else(|| {
+        eprintln!("serve-pool requires --manifest <manifest.json>");
+        std::process::exit(2);
+    });
+    let manifest = CorpusManifest::load(manifest_path).unwrap_or_else(|e| panic!("{e}"));
+    let router = ChunkRouter::build(&manifest);
+
+    engine::set_kv_mode(KvMode::Kv4);
+    let mut sp = o.sparse;
+    sp.enabled = true;
+    let eng = Engine::load(&o.model, o.ctx);
+    eng.set_sparse(sp);
+    if o.ivf.enabled {
+        eng.set_ivf(o.ivf);
+    }
+    let tk = Tokenizer::load(&eng.g);
+
+    let ram_budget_bytes = (o.ram_budget_gib * (1u64 << 30) as f64) as usize;
+    let mut pool = RamCartridgePool::new(&manifest, ram_budget_bytes, o.ram_pin);
+    if o.preload {
+        let (loaded, ms) = pool.preload(&eng).unwrap_or_else(|e| panic!("preload failed: {e}"));
+        eprintln!(
+            "[serve-pool] preloaded {loaded}/{} chunks into CPU RAM ({:.2} GiB, pin={}) in {:.1} ms",
+            manifest.chunks.len(),
+            pool.ram_used_bytes() as f64 / (1u64 << 30) as f64,
+            o.ram_pin,
+            ms,
+        );
+    }
+    let hdr = pool_header_str(o);
+    let listener = TcpListener::bind(&o.bind).unwrap_or_else(|e| panic!("bind {}: {e}", o.bind));
+    eprintln!(
+        "[serve-pool] listening on http://{} ({} chunks, {} notes, max_active_toks={}, pin={})",
+        o.bind,
+        manifest.chunks.len(),
+        router.num_notes(),
+        o.max_active_toks,
+        o.ram_pin,
+    );
+
+    let send_json = |mut stream: std::net::TcpStream, status: &str, body: &str| {
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = stream.write_all(resp.as_bytes());
+    };
+
+    for conn in listener.incoming().flatten() {
+        let _ = conn.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        let mut reader = std::io::BufReader::new(conn);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
+            continue;
+        }
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let path = parts.next().unwrap_or("/");
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0).min(8 << 20);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 && reader.read_exact(&mut body).is_err() {
+            continue;
+        }
+        let stream = reader.into_inner();
+        match (method, path) {
+            ("GET", "/health") | ("GET", "/pool/stats") => {
+                let vram_j = pool
+                    .vram_resident_ids()
+                    .iter()
+                    .map(|c| json::json_str(c))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let s = format!(
+                    "{{\"status\":\"ok\",\"corpus\":{},\"chunks_total\":{},\"ram_cached\":{},\"ram_used_mib\":{:.1},\"pin_ram\":{},\"vram_chunks\":[{vram_j}],\"ram_hits\":{},\"ram_misses\":{},\"vram_full_hits\":{},\"vram_partial_hits\":{},\"vram_cold_swaps\":{}}}",
+                    json::json_str(&manifest.corpus_name),
+                    manifest.chunks.len(),
+                    pool.ram_cached_count(),
+                    pool.ram_used_bytes() as f64 / (1u64 << 20) as f64,
+                    o.ram_pin,
+                    pool.total_ram_hits,
+                    pool.total_ram_misses,
+                    pool.total_vram_full_hits,
+                    pool.total_vram_partial_hits,
+                    pool.total_vram_cold_swaps,
+                );
+                send_json(stream, "200 OK", &s);
+            }
+            ("POST", "/v1/chat/completions") | ("POST", "/v1/completions") => {
+                let body_s = String::from_utf8_lossy(&body);
+                let parsed = json::JsonValue::parse(&body_s);
+                let (prompt, max_toks) = match parsed {
+                    Ok(v) => {
+                        let mt = v
+                            .get("max_tokens")
+                            .and_then(json::JsonValue::as_f64)
+                            .map(|x| (x as usize).clamp(1, 2048))
+                            .unwrap_or(if o.n_set { o.n } else { 384 });
+                        let p = if let Some(msgs) = v.get("messages").and_then(json::JsonValue::as_arr) {
+                            msgs.iter()
+                                .filter_map(|m| m.get("content").and_then(json::JsonValue::as_str))
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        } else {
+                            v.get("prompt")
+                                .and_then(json::JsonValue::as_str)
+                                .unwrap_or("")
+                                .to_string()
+                        };
+                        (p, mt)
+                    }
+                    Err(e) => {
+                        send_json(stream, "400 Bad Request", &format!("{{\"error\":{}}}", json::json_str(&e)));
+                        continue;
+                    }
+                };
+                match run_pool_query(&eng, &tk, &router, &mut pool, &hdr, &prompt, o, max_toks) {
+                    Ok((text, dec, ms, pf_ms, dec_tps, gen_n)) => {
+                        let ttft = dec.route_ms + ms.total_mount_ms + pf_ms;
+                        let chunks_j = dec
+                            .chunk_ids
+                            .iter()
+                            .map(|c| json::json_str(c))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let resp = format!(
+                            "{{\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{gen_n}}},\"pool\":{{\"chunks\":[{chunks_j}],\"vram_hit\":{},\"route_ms\":{:.3},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2}}}}}",
+                            json::json_str(&text),
+                            ms.end_pos,
+                            json::json_str(ms.vram_hit_kind),
+                            dec.route_ms,
+                            ms.dma_ms,
+                            ms.dma_gib_s(),
+                            ms.summarize_ms,
+                            pf_ms,
+                            ttft,
+                            dec_tps,
+                        );
+                        send_json(stream, "200 OK", &resp);
+                    }
+                    Err(e) => {
+                        send_json(stream, "500 Internal Server Error", &format!("{{\"error\":{}}}", json::json_str(&e)));
+                    }
+                }
+            }
+            _ => send_json(stream, "404 Not Found", "{\"error\":\"not found\"}"),
+        }
+    }
+}
+
 fn bench_lanes(o: &Opts) {
     let kv_mode = engine::get_kv_mode();
     let n_tokens = if o.n_set { o.n } else { 128 };
@@ -1279,6 +1767,8 @@ fn main() {
         "debug" => debug(&o),
         "prof" => prof(&o),
         "bench-emeans" => bench_emeans(&o),
+        "bench-pool" => bench_pool(&o),
+        "serve-pool" => serve_pool(&o),
         "help" | "-h" | "--help" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");

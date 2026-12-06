@@ -13,6 +13,10 @@ pub enum JsonValue {
     Obj(Vec<(String, JsonValue)>),
 }
 
+pub fn json_str(s: &str) -> String {
+    JsonValue::Str(s.to_string()).to_json()
+}
+
 pub const MAX_JSON_DEPTH: usize = 128;
 
 #[allow(dead_code)]

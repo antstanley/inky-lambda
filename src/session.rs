@@ -38,6 +38,18 @@ impl<'a> Session<'a> {
         }
     }
 
+    /// Create a session starting right after an already-mounted VRAM KV prefix (without
+    /// resetting `cs` or `sparse_sum`, preserving 0-ms VRAM prefix cache hits).
+    pub fn from_mounted(eng: &'a Engine, tk: &'a Tokenizer, n_past: usize) -> Session<'a> {
+        Session {
+            eng,
+            tk,
+            n_past,
+            pending: None,
+            stats: Stats::default(),
+        }
+    }
+
     pub fn ctx_left(&self) -> usize {
         self.eng.max_ctx.saturating_sub(self.n_past + 1)
     }

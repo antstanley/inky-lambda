@@ -179,6 +179,9 @@ mod imp {
     }
 
     impl PinnedBuf {
+        pub fn len(&self) -> usize {
+            self.len
+        }
         pub fn as_slice(&self) -> &[u8] {
             unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
         }
@@ -573,6 +576,137 @@ mod imp {
             self.sync();
         }
 
+        /// Strided direct-DMA upload from pageable host RAM into VRAM using a reusable
+        /// double-buffered pinned host staging ring (`stg[0..2]`). Eliminates temporary
+        /// VRAM allocation and GPU slice-copy while overlapping parallel CPU memcpy with
+        /// PCIe Gen4 H2D DMA.
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_strided_staged_pinned(
+            &self,
+            dst: &Buf,
+            dst_row_bytes: usize,
+            dst_col_off: usize,
+            src: &[u8],
+            src_row_bytes: usize,
+            src_col_off: usize,
+            copy_bytes: usize,
+            n_rows: usize,
+            stg: &mut [PinnedBuf; 2],
+        ) {
+            if n_rows == 0 || copy_bytes == 0 {
+                return;
+            }
+            assert!(
+                src_col_off + copy_bytes <= src_row_bytes
+                    && n_rows * src_row_bytes <= src.len(),
+                "upload_strided_staged_pinned src out of bounds"
+            );
+            assert!(
+                dst_col_off + copy_bytes <= dst_row_bytes
+                    && n_rows * dst_row_bytes <= dst.len,
+                "upload_strided_staged_pinned dst out of bounds"
+            );
+            let cap = stg[0].len.min(stg[1].len);
+            assert!(cap > 0, "staging buffer empty");
+            let ev = [Event::new(), Event::new()];
+            let mut in_flight = [false, false];
+            let mut slot = 0usize;
+
+            for r in 0..n_rows {
+                let s_base = r * src_row_bytes + src_col_off;
+                let d_base = r * dst_row_bytes + dst_col_off;
+                let mut off = 0usize;
+                while off < copy_bytes {
+                    let n = cap.min(copy_bytes - off);
+                    if in_flight[slot] {
+                        ev[slot].sync();
+                        in_flight[slot] = false;
+                    }
+                    let src_slice = &src[s_base + off..s_base + off + n];
+                    let dst_slice = &mut stg[slot].as_mut_slice()[..n];
+                    if n >= (4 << 20) {
+                        let n_threads = 4usize;
+                        let stripe = (n.div_ceil(n_threads)).div_ceil(64) * 64;
+                        std::thread::scope(|sc| {
+                            let mut srem = src_slice;
+                            let mut drem = dst_slice;
+                            while !srem.is_empty() {
+                                let take = stripe.min(srem.len());
+                                let (sp, sr) = srem.split_at(take);
+                                let (dp, dr) = drem.split_at_mut(take);
+                                srem = sr;
+                                drem = dr;
+                                sc.spawn(move || dp.copy_from_slice(sp));
+                            }
+                        });
+                    } else {
+                        dst_slice.copy_from_slice(src_slice);
+                    }
+                    unsafe {
+                        check(
+                            cuMemcpyHtoDAsync_v2(
+                                dst.ptr + (d_base + off) as u64,
+                                stg[slot].ptr as *const c_void,
+                                n,
+                                self.stream,
+                            ),
+                            "cuMemcpyHtoDAsync(strided_staged)",
+                        );
+                    }
+                    ev[slot].record(self);
+                    in_flight[slot] = true;
+                    slot ^= 1;
+                    off += n;
+                }
+            }
+            self.sync();
+        }
+
+        /// Zero-memcpy strided direct-DMA upload from a CUDA pinned host buffer straight
+        /// into VRAM (`n_rows` async H2D transfers at full PCIe Gen4 wire bandwidth).
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_strided_from_pinned(
+            &self,
+            dst: &Buf,
+            dst_row_bytes: usize,
+            dst_col_off: usize,
+            src: &PinnedBuf,
+            src_row_bytes: usize,
+            src_col_off: usize,
+            copy_bytes: usize,
+            n_rows: usize,
+        ) {
+            if n_rows == 0 || copy_bytes == 0 {
+                return;
+            }
+            assert!(
+                src_col_off + copy_bytes <= src_row_bytes
+                    && n_rows * src_row_bytes <= src.len,
+                "upload_strided_from_pinned src out of bounds"
+            );
+            assert!(
+                dst_col_off + copy_bytes <= dst_row_bytes
+                    && n_rows * dst_row_bytes <= dst.len,
+                "upload_strided_from_pinned dst out of bounds"
+            );
+            for r in 0..n_rows {
+                let s_off = r * src_row_bytes + src_col_off;
+                let d_off = r * dst_row_bytes + dst_col_off;
+                unsafe {
+                    check(
+                        cuMemcpyHtoDAsync_v2(
+                            dst.ptr + d_off as u64,
+                            src.ptr.add(s_off) as *const c_void,
+                            copy_bytes,
+                            self.stream,
+                        ),
+                        "cuMemcpyHtoDAsync(strided_pinned)",
+                    );
+                }
+            }
+            self.sync();
+        }
+
         /// Stream-ordered device-to-host copy (waits for prior kernels on `self.stream`).
         pub fn download_at(&self, src: &Buf, src_off: usize, dst: &mut [u8]) {
             assert!(
@@ -750,6 +884,9 @@ mod imp {
         data: Vec<u8>,
     }
     impl PinnedBuf {
+        pub fn len(&self) -> usize {
+            self.data.len()
+        }
         pub fn as_slice(&self) -> &[u8] {
             &self.data
         }
@@ -827,6 +964,43 @@ mod imp {
                 src.len(),
                 dst.len
             );
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_strided_staged_pinned(
+            &self,
+            dst: &Buf,
+            dst_row_bytes: usize,
+            dst_col_off: usize,
+            src: &[u8],
+            src_row_bytes: usize,
+            src_col_off: usize,
+            copy_bytes: usize,
+            n_rows: usize,
+            _stg: &mut [PinnedBuf; 2],
+        ) {
+            if n_rows == 0 || copy_bytes == 0 {
+                return;
+            }
+            assert!(src_col_off + copy_bytes <= src_row_bytes && n_rows * src_row_bytes <= src.len());
+            assert!(dst_col_off + copy_bytes <= dst_row_bytes && n_rows * dst_row_bytes <= dst.len);
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_strided_from_pinned(
+            &self,
+            dst: &Buf,
+            dst_row_bytes: usize,
+            dst_col_off: usize,
+            src: &PinnedBuf,
+            src_row_bytes: usize,
+            src_col_off: usize,
+            copy_bytes: usize,
+            n_rows: usize,
+        ) {
+            if n_rows == 0 || copy_bytes == 0 {
+                return;
+            }
+            assert!(src_col_off + copy_bytes <= src_row_bytes && n_rows * src_row_bytes <= src.data.len());
+            assert!(dst_col_off + copy_bytes <= dst_row_bytes && n_rows * dst_row_bytes <= dst.len);
         }
         pub fn download_at(&self, src: &Buf, src_off: usize, dst: &mut [u8]) {
             assert!(

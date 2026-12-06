@@ -1303,6 +1303,21 @@ impl LaneState {
     }
 }
 
+/// Source buffer for direct CPU-RAM -> GPU-VRAM `.ikv` hot-loading.
+pub enum KvFullSrc<'a> {
+    Pageable(&'a [u8]),
+    Pinned(&'a PinnedBuf),
+}
+
+impl<'a> KvFullSrc<'a> {
+    pub fn len(&self) -> usize {
+        match self {
+            KvFullSrc::Pageable(s) => s.len(),
+            KvFullSrc::Pinned(p) => p.len(),
+        }
+    }
+}
+
 pub struct Engine {
     pub g: Gguf,
     w: Buf,
@@ -1329,6 +1344,7 @@ pub struct Engine {
     slot_kind: Vec<(bool, usize)>,
     tok_readback: RefCell<PinnedBuf>,
     batch_readback: RefCell<PinnedBuf>,
+    dma_stage: RefCell<Option<[PinnedBuf; 2]>>,
     batch_logits: RefCell<Option<Buf>>,
     logits_host: RefCell<Vec<f32>>,
     logits_early_host: RefCell<Vec<f32>>,
@@ -1626,6 +1642,7 @@ impl Engine {
             slot_kind,
             tok_readback: RefCell::new(tok_readback),
             batch_readback: RefCell::new(batch_readback),
+            dma_stage: RefCell::new(None),
             batch_logits: RefCell::new(None),
             logits_host: RefCell::new(vec![0.0; n_vocab]),
             logits_early_host: RefCell::new(vec![0.0; n_vocab]),
@@ -2312,7 +2329,37 @@ impl Engine {
         slice_end: usize,
         mount_tail: bool,
     ) -> Result<usize, String> {
-        let h = &cart.header;
+        self.mount_ikv_direct_at(
+            p0,
+            &cart.header,
+            KvFullSrc::Pageable(&cart.kv_full),
+            &cart.kv_swa,
+            &cart.cs,
+            &cart.toks,
+            slice_start,
+            slice_end,
+            mount_tail,
+            false,
+        )
+    }
+
+    /// Direct-DMA mount of an `.ikv` cartridge slice from CPU RAM (`Pageable` via reusable
+    /// double-buffered 64 MiB pinned staging ring, or `Pinned` via zero-memcpy hardware DMA)
+    /// straight into `self.kv_full` with ZERO temporary VRAM allocation and ZERO `k_kv_slice_copy`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_ikv_direct_at(
+        &self,
+        p0: usize,
+        h: &crate::ikv::IkvHeader,
+        kv_full_src: KvFullSrc<'_>,
+        kv_swa: &[u8],
+        cs: &[u8],
+        toks: &[u32],
+        slice_start: usize,
+        slice_end: usize,
+        mount_tail: bool,
+        defer_summarize: bool,
+    ) -> Result<usize, String> {
         if h.kv_mode != self.kv_mode {
             return Err(format!(
                 ".ikv kv_mode mismatch: file uses {} but engine is running {} (zero double-quantization policy: pass matching --kv4/--kv8 flag)",
@@ -2348,71 +2395,119 @@ impl Engine {
                 n_tot.min(EXT)
             ));
         }
-        if cart.kv_full.len() as u64 != h.kv_full_bytes
-            || cart.kv_swa.len() as u64 != h.kv_swa_bytes
-            || cart.cs.len() as u64 != h.cs_bytes
-            || cart.toks.len() != n_tot
+        if kv_full_src.len() as u64 != h.kv_full_bytes
+            || kv_swa.len() as u64 != h.kv_swa_bytes
+            || cs.len() as u64 != h.cs_bytes
+            || toks.len() != n_tot
         {
             return Err(".ikv cartridge payload sizes do not match header".into());
         }
         let rb = self.kv_mode.row_bytes();
 
         self.reserve(p0 + len + 1, true);
-        let full_tmp = self.gpu.buffer_with(&cart.kv_full);
-        let fa = KvSliceArgs {
-            src_ptr: full_tmp.ptr,
-            dst_ptr: self.kv_full.borrow().ptr,
-            n_slots: n_full as u32,
-            src_cap: h.n_tokens,
-            dst_cap: self.full_cap.get() as u32,
-            src_pos0: slice_start as u32,
-            dst_pos0: p0 as u32,
-            n_toks: len as u32,
-            row_bytes: rb as u32,
-            src_ring: 0,
-            dst_ring: 0,
-            pad0: 0,
-        };
-        let p = self.ptrs_default();
-        self.gpu
-            .launch("k_kv_slice_copy", &p, &fa, (len, n_full * 2 * NKV, 1), 64);
+        let n_rows = n_full * 2 * NKV;
+        let dst_cap = self.full_cap.get();
+        let dst_row_bytes = dst_cap * rb;
+        let src_row_bytes = n_tot * rb;
+        let dst_col_off = p0 * rb;
+        let src_col_off = slice_start * rb;
+        let copy_bytes = len * rb;
+
+        match kv_full_src {
+            KvFullSrc::Pageable(bytes) => {
+                let mut stg_ref = self.dma_stage.borrow_mut();
+                let stg = stg_ref.get_or_insert_with(|| {
+                    [self.gpu.pinned(32 << 20), self.gpu.pinned(32 << 20)]
+                });
+                self.gpu.upload_strided_staged_pinned(
+                    &self.kv_full.borrow(),
+                    dst_row_bytes,
+                    dst_col_off,
+                    bytes,
+                    src_row_bytes,
+                    src_col_off,
+                    copy_bytes,
+                    n_rows,
+                    stg,
+                );
+            }
+            KvFullSrc::Pinned(pbuf) => {
+                self.gpu.upload_strided_from_pinned(
+                    &self.kv_full.borrow(),
+                    dst_row_bytes,
+                    dst_col_off,
+                    pbuf,
+                    src_row_bytes,
+                    src_col_off,
+                    copy_bytes,
+                    n_rows,
+                );
+            }
+        }
 
         let end = p0 + len;
         if mount_tail && slice_end == n_tot {
-            let swa_len = (h.swa_len as usize).min(len);
-            let swa_tmp = self.gpu.buffer_with(&cart.kv_swa);
-            let sa = KvSliceArgs {
-                src_ptr: swa_tmp.ptr,
-                dst_ptr: self.kv_swa.borrow().ptr,
-                n_slots: n_swa as u32,
-                src_cap: h.swa_len,
-                dst_cap: self.swa_cap.get() as u32,
-                src_pos0: (h.swa_len as usize - swa_len) as u32,
-                dst_pos0: (end - swa_len) as u32,
-                n_toks: swa_len as u32,
-                row_bytes: rb as u32,
-                src_ring: 0,
-                dst_ring: 1,
-                pad0: 0,
-            };
-            self.gpu
-                .launch("k_kv_slice_copy", &p, &sa, (swa_len, n_swa * 2 * NKV, 1), 64);
-            self.gpu.upload_at(&self.cs.borrow(), 0, &cart.cs);
-            // Update SWA valid floor: if the restored tail covers all newly mounted positions
-            // (`end - swa_len <= p0`), preserve prior validity; otherwise valid SWA rows begin at `end - swa_len`.
-            if end - swa_len > p0 {
-                self.swa_valid_from.set(end - swa_len);
-            }
+            self.restore_swa_tail_from_ikv(p0, end, h.swa_len as usize, kv_swa, cs);
         } else {
             // Tail-less mount: SWA ring was NOT written for [p0 .. end); prevent attending unwritten/stale rows (R2-04).
             self.swa_valid_from.set(end);
         }
-        self.set_tokens(p0, &cart.toks[slice_start..slice_end]);
+        self.set_tokens(p0, &toks[slice_start..slice_end]);
         self.gpu.sync();
-        if self.sparse_cfg.get().enabled {
+        if !defer_summarize && self.sparse_cfg.get().enabled {
             self.summarize_up_to(end);
         }
         Ok(end)
+    }
+
+    /// Restore ONLY the 1,024-token SWA ring tail + 442 KiB conv state `cs` for the final
+    /// stitched cartridge (used both on tail mount and on 100% VRAM prefix cache hits!).
+    pub fn restore_swa_tail_from_ikv(
+        &self,
+        p0: usize,
+        end: usize,
+        hdr_swa_len: usize,
+        kv_swa: &[u8],
+        cs: &[u8],
+    ) {
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let rb = self.kv_mode.row_bytes();
+        let len = end.saturating_sub(p0);
+        let swa_len = hdr_swa_len.min(len);
+        let swa_tmp = self.gpu.buffer_with(kv_swa);
+        let sa = KvSliceArgs {
+            src_ptr: swa_tmp.ptr,
+            dst_ptr: self.kv_swa.borrow().ptr,
+            n_slots: n_swa as u32,
+            src_cap: hdr_swa_len as u32,
+            dst_cap: self.swa_cap.get() as u32,
+            src_pos0: (hdr_swa_len - swa_len) as u32,
+            dst_pos0: (end - swa_len) as u32,
+            n_toks: swa_len as u32,
+            row_bytes: rb as u32,
+            src_ring: 0,
+            dst_ring: 1,
+            pad0: 0,
+        };
+        let p = self.ptrs_default();
+        self.gpu
+            .launch("k_kv_slice_copy", &p, &sa, (swa_len, n_swa * 2 * NKV, 1), 64);
+        self.gpu.upload_at(&self.cs.borrow(), 0, cs);
+        if end - swa_len > p0 {
+            self.swa_valid_from.set(end - swa_len);
+        }
+        self.gpu.sync();
+    }
+
+    /// Rewind `summarized_pages` to `keep_pages` when hot-swapping tail chunks after a
+    /// VRAM prefix hit so only newly DMA'd pages are re-summarized into `sparse_sum`.
+    pub fn truncate_sparse_pages(&self, keep_pages: usize) {
+        if let Some(ref mut sm) = *self.sparse_sum.borrow_mut() {
+            if keep_pages < sm.summarized_pages {
+                sm.summarized_pages = keep_pages;
+            }
+        }
+        self.sparse_ivf.borrow_mut().take();
     }
 
     /// Mount an `.ikv` cartridge ONCE into VRAM as an immutable zero-copy `SharedPrefix`,
