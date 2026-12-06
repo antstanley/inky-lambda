@@ -119,3 +119,60 @@ aws s3 sync s3://inky-lambda-models-977033859625-us-east-1/cartridges/inkling-re
   --manifest ./research_chunks/manifest.json --preload --ram-budget-gib 18.0 \
   --max-active-toks 320000 --top-chunks 1 --effort none --greedy --bind 0.0.0.0:8080
 ```
+
+---
+
+## 5. Full-Corpus Scale-Up: Entire `16.74M`-Token (`105` Chunks, `23,811` Notes) `inkling-research-graph/notes/` in `256 GiB` CPU RAM (`g6e.8xlarge`)
+
+To validate the architecture at full repository scale (**`5.15×` larger than a single 48 GiB L40S's `3.25M`-token VRAM ceiling**), we packed **all `23,811` markdown notes** of `inkling-research-graph/notes/` (`curated` + all `4,608` `expanded/` academic reviews + all `19,169` `web/` documents) into **`105` BOS-stripped `.ikv` cartridges**, persisted all `140.53 GiB` to S3, and preloaded **all `105/105` chunks simultaneously into the `248 GiB` host CPU RAM** of a `g6e.8xlarge` (1× L40S, `us-east-1d`).
+
+### 5.1 Router & Preloader Refinements for `23,811` Notes (`src/cartridge_pool.rs`)
+1. **`O(|query|)` exact-stem lookup:** Replaced linear scan over `stem_to_notes` (`23,811` keys) with direct token/path-stem `HashMap::get`, keeping per-query routing at **`1.4–3.2 ms`** across **`101,672` unique terms**.
+2. **Anchor-only exact `.md` match guard:** When a query explicitly cites a `.md` file residing in a pinned anchor (`core_curated`) and no dynamic chunk has an exact stem match, skips mounting extraneous dynamic chunks — eliminating the `Q06_mooncake` distractor miss (`93.6 tok/s`, `128.2 ms` TTFT, `2/2` PASS).
+3. **8-thread parallel NVMe `preload`:** Lifted cold NVMe-to-CPU-RAM preload bandwidth from `0.37 GiB/s` -> **`1.89 GiB/s`**, loading all `105` chunks (`140.53 GiB`) into CPU RAM in **`74.5 s`**.
+
+### 5.2 Parallel Packing & Full-Corpus Totals (Same-Region `us-east-1` S3 VPC Gateway)
+* **Total indexed notes:** `23,811` across **`105` chunks** (`core_curated` + `58` `expanded_*` + `46` `web_*`)
+* **Exact packed tokens:** **`16,744,724` tokens (`16.74M`)**
+* **Total `.ikv` size on S3:** **`140.53 GiB`** (`150,895,510,608` bytes)
+* **Aggregate GPU pack work:** `150.8` GPU-min (`1,851.1 tok/s` avg across L40S workers; S3 VPC Gateway uploads averaged `~2.3 s` per `1.3 GiB` chunk = `~560 MiB/s`, `$0.00` same-region transfer).
+* **Full S3-to-NVMe sync on `g6e.8xlarge`:** All `105` `.ikv` chunks (`140.53 GiB`) downloaded in **`134.2 s` (`1.05 GiB/s`)** (`137 s` total including the `16.28 GiB` GGUF model).
+
+### 5.3 Live `g6e.8xlarge` 20-Query Full-Corpus Benchmark (`Q01..Q20`, Chunk #0 -> Chunk #102)
+
+| Metric | Pageable `210 GiB` RAM + `64 MiB` Staged DMA (`-n 384`) | Full CUDA-Pinned `--ram-pin` (`140.5 GiB` pinned, `-n 64` timing) |
+|---|---:|---:|
+| Corpus hot in CPU RAM simultaneously | **105/105 chunks (`16.74M` tok, `140.53 GiB`)** | **105/105 chunks (`16.74M` tok, `140.53 GiB`)** |
+| BM25 index build (`23,811` notes, `101,672` terms) | **`340.6 ms`** | `338.1 ms` |
+| Cold NVMe -> CPU RAM preload (`140.53 GiB`) | **`74.5 s` (`1.89 GiB/s`)** | `122.0 s` (`1.15 GiB/s`, OS page-locking overhead) |
+| Per-query routing latency | **`1.40–3.25 ms`** (`~2.1 ms` median) | `1.38–3.20 ms` |
+| **Chunk routing accuracy** | **`20/20` (100.0%)** | **`20/20` (100.0%)** |
+| **End-to-end factual Q&A recall** | **`20/20` (100.0%)** | *(timing-only `-n 64`)* |
+| Direct-DMA bandwidth (`g6e.8xlarge` L40S) | **`11.08 GiB/s` avg (`11.82` peak)** | **`11.46 GiB/s` avg (`11.89` peak)** |
+| **Avg Partial-Swap TTFT** (anchor reused `0 ms`, 1 chunk DMA'd) | **`268.7 ms`** (`103–137 ms` DMA) | **`267.8 ms`** |
+| **Avg Full VRAM-Hit TTFT** (`0.0 ms` DMA, `0.0 ms` summarize) | **`149.1 ms`** (`128.2–182.2 ms`) | **`149.0 ms`** |
+| **Avg Decode Throughput** | **`93.4 tok/s`** (`93.8` peak) | **`94.2 tok/s`** (`94.7` peak) |
+
+**Per-Query Highlights Across the `16.74M`-Token Span:**
+* **Chunk #0 (`core_curated`, anchor-only `91K` tok):** `Q01` (`302 ms` cold), `Q04` (`134 ms`), `Q05` (`132 ms`), **`Q06_mooncake` (`128.2 ms` TTFT, `93.6 tok/s`, `2/2` PASS!)**
+* **Chunk #1 (`expanded_kv_quant_01`, `261K` tok):** `Q02 W4404782141` (`328 ms` partial, `3/3` PASS) -> `Q03 W6910586635` (`182 ms` full hit, `0.0 ms` DMA, `2/2` PASS)
+* **Chunk #15 (`expanded_agents_rag_09`, STEVE):** `113.3 ms` DMA (`11.80 GiB/s`), `299.8 ms` TTFT, `93.3 tok/s`, `2/2` PASS
+* **Chunk #30 (`expanded_general_14`, W4379538751):** `116.1 ms` DMA (`11.81 GiB/s`), `267.8 ms` TTFT, `93.5 tok/s`, `2/2` PASS
+* **Chunk #50 (`expanded_general_34`, SWAG):** `114.5 ms` DMA (`11.80 GiB/s`), `294.4 ms` TTFT, `93.6 tok/s`, `2/2` PASS
+* **Chunk #85 (`web_24`, OpenClaw Visitor Access):** `113.4 ms` DMA (`11.80 GiB/s`), `264.3 ms` TTFT, `93.6 tok/s`, `1/1` PASS
+* **Chunk #102 (`web_41`, Outlook TLS -> ISO 639-2):** `113.9 ms` DMA (`11.82 GiB/s`, `266.9 ms` TTFT, `1/1` PASS) -> **`162.7 ms` full VRAM hit (`0.0 ms` DMA, `93.3 tok/s`, `2/2` PASS!)**
+
+Live HTTP `serve-pool` with all `105/105` chunks (`143,905 MiB` in CPU RAM) was verified end-to-end across `mooncake.md` (`288.7 ms` cold), `SWAG` (`290.6 ms` partial), `Outlook TLS` (`254.6 ms` partial), and `ISO 639-2` (`150.5 ms` full hit, `0.0 ms` DMA) at **`93.4–93.6 tok/s`**.
+
+### 5.4 Full `16.74M`-Token Cartridge Pool Persisted on S3
+* **Location:** `s3://inky-lambda-models-977033859625-us-east-1/cartridges/inkling-research-graph/full_105/`
+* **Contents:** All `105` `.ikv` cartridges (`140.53 GiB`), `manifest.json` (local relative paths), `manifest_s3.json` (direct `s3://` URIs), `pool_queries_17m.json`, and prebuilt L40S Linux binary `_staging/inky-lambda-l40s`.
+
+```bash
+# Re-run the full 16.74M-token pool on any g6e.8xlarge (256 GiB RAM) with zero recompilation:
+aws s3 sync s3://inky-lambda-models-977033859625-us-east-1/cartridges/inkling-research-graph/full_105/ ./full_105/ --exclude "_staging/*" --exclude "_meta/*"
+./inky-lambda serve-pool -m ./Inkling-2-Mini-Q4_K_M.gguf --kv4 --sparse -c 524288 \
+  --manifest ./full_105/manifest.json --preload --ram-budget-gib 210.0 \
+  --max-active-toks 320000 --top-chunks 1 --effort none --greedy --bind 0.0.0.0:8080
+```
+

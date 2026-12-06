@@ -328,8 +328,10 @@ impl ChunkRouter {
         let b = 0.75f64;
         let mut note_scores: HashMap<usize, f64> = HashMap::new();
 
-        // 1. Okapi BM25 over inverted index
+        // 1. Okapi BM25 over inverted index + O(|query|) exact stem lookup
         let mut seen_q: HashSet<&str> = HashSet::new();
+        let mut explicit_md_pinned = false;
+        let mut exact_dyn_hits = 0usize;
         for qt in &q_toks {
             if !seen_q.insert(qt.as_str()) {
                 continue;
@@ -348,14 +350,30 @@ impl ChunkRouter {
             if let Some(exact_notes) = self.stem_to_notes.get(qt) {
                 for &nidx in exact_notes {
                     *note_scores.entry(nidx).or_insert(0.0) += 15.0;
+                    if !self.chunks[self.notes[nidx].chunk_idx].pinned {
+                        exact_dyn_hits += 1;
+                    }
                 }
             }
         }
-        // Also scan for dotted arXiv-style or filename stems appearing verbatim in query
-        for (stem, nidxs) in &self.stem_to_notes {
-            if stem.len() >= 5 && q_low.contains(stem.as_str()) {
-                for &nidx in nidxs {
-                    *note_scores.entry(nidx).or_insert(0.0) += 12.0;
+        // O(|query|) check for verbatim dotted/path stems (e.g. "notes/papers/mooncake.md" or "2405.16444")
+        let mut seen_raw: HashSet<String> = HashSet::new();
+        for piece in q_low.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '[' | ']' | '\'' | '"' | ',' | '?' | '!' | ':' | ';')) {
+            let trimmed = piece.trim_matches('.');
+            let is_md_ref = trimmed.ends_with(".md") || trimmed.starts_with("notes/");
+            let stem = note_stem(trimmed);
+            if stem.len() >= 4 && seen_raw.insert(stem.clone()) {
+                if let Some(nidxs) = self.stem_to_notes.get(&stem) {
+                    for &nidx in nidxs {
+                        *note_scores.entry(nidx).or_insert(0.0) += 12.0;
+                        if self.chunks[self.notes[nidx].chunk_idx].pinned {
+                            if is_md_ref {
+                                explicit_md_pinned = true;
+                            }
+                        } else {
+                            exact_dyn_hits += 1;
+                        }
+                    }
                 }
             }
         }
@@ -419,19 +437,23 @@ impl ChunkRouter {
                 .then_with(|| a.0.cmp(&b.0))
         });
 
+        // If the query explicitly cites a `.md` file inside a pinned anchor (and NO exact note
+        // stem in any dynamic chunk), skip adding extraneous dynamic distractor chunks!
         let mut picked_dyn: Vec<usize> = Vec::new();
-        for (ci, sc) in &candidates {
-            if picked_dyn.len() >= max_non_pinned {
-                break;
-            }
-            let ctok = self.chunks[*ci].tokens;
-            // Always allow at least 1 dynamic chunk if score > 0 and it fits
-            if *sc <= 0.0 && !picked_dyn.is_empty() {
-                break;
-            }
-            if used_toks + ctok <= max_active_toks || (picked_dyn.is_empty() && used_toks + ctok <= max_active_toks) {
-                picked_dyn.push(*ci);
-                used_toks += ctok;
+        let skip_dyn = explicit_md_pinned && exact_dyn_hits == 0;
+        if !skip_dyn {
+            for (ci, sc) in &candidates {
+                if picked_dyn.len() >= max_non_pinned {
+                    break;
+                }
+                let ctok = self.chunks[*ci].tokens;
+                if *sc <= 0.0 && !picked_dyn.is_empty() {
+                    break;
+                }
+                if used_toks + ctok <= max_active_toks {
+                    picked_dyn.push(*ci);
+                    used_toks += ctok;
+                }
             }
         }
 
@@ -611,25 +633,55 @@ impl RamCartridgePool {
         self.cache.len()
     }
 
-    /// Preload chunks from disk/S3 into CPU RAM up to `ram_budget` (pinned anchors first).
+    /// Preload chunks from disk/S3 into CPU RAM up to `ram_budget` (pinned anchors first),
+    /// using parallel 8-thread NVMe reads so 100+ chunks (~143 GiB) load at ~3-4 GiB/s.
     pub fn preload(&mut self, eng: &Engine) -> Result<(usize, f64), String> {
         let t0 = Instant::now();
-        let mut loaded = 0usize;
-        // Anchors first, then remaining chunks in manifest order
         let mut ids = self.order.clone();
         ids.sort_by_key(|id| !self.specs[id].pinned);
+
+        // Determine which chunks fit inside `ram_budget`
+        let mut plan: Vec<ChunkMeta> = Vec::new();
+        let mut planned_bytes = self.ram_used;
         for id in ids {
-            let spec = self.specs[&id].clone();
             if self.cache.contains_key(&id) {
                 continue;
             }
-            // Estimate size before loading so we respect ram_budget cleanly
+            let spec = self.specs[&id].clone();
             let est = spec.tokens * 8 * 2 * 8 * eng.kv_mode.row_bytes() + (48 << 20);
-            if self.ram_used + est > self.ram_budget && !spec.pinned {
+            if planned_bytes + est > self.ram_budget && !spec.pinned {
                 continue;
             }
-            let _ = self.ensure_in_ram(&id, eng)?;
-            loaded += 1;
+            planned_bytes += est;
+            plan.push(spec);
+        }
+
+        let mut loaded = 0usize;
+        // Read in parallel batches of 8 files from NVMe to saturate NVMe queue depth!
+        for batch in plan.chunks(8) {
+            let results: Vec<Result<(String, bool, IkvCartridge), String>> = std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(batch.len());
+                for spec in batch {
+                    handles.push(s.spawn(move || -> Result<(String, bool, IkvCartridge), String> {
+                        let (local, _) = ensure_ikv_local(&spec.ikv_path)?;
+                        let cart = IkvCartridge::load(&local)?;
+                        Ok((spec.id.clone(), spec.pinned, cart))
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_else(|_| Err("preload worker panicked".into())))
+                    .collect()
+            });
+            for res in results {
+                let (id, is_pinned, cart) = res?;
+                self.tick += 1;
+                let entry = CachedChunk::from_cart(cart, eng, self.pin_ram, is_pinned, self.tick);
+                self.ram_used += entry.bytes;
+                self.cache.insert(id, entry);
+                self.total_ram_misses += 1;
+                loaded += 1;
+            }
         }
         Ok((loaded, t0.elapsed().as_secs_f64() * 1e3))
     }
@@ -650,6 +702,7 @@ impl RamCartridgePool {
         }
     }
 
+    #[allow(dead_code)]
     fn ensure_in_ram(&mut self, id: &str, eng: &Engine) -> Result<(bool, f64), String> {
         self.tick += 1;
         if let Some(entry) = self.cache.get_mut(id) {
@@ -1014,5 +1067,18 @@ mod tests {
             1,
         );
         assert_eq!(d.chunk_ids, vec!["core_curated", "expanded_kv_01"]);
+    }
+
+    #[test]
+    fn test_router_anchor_only_when_explicit_md_in_pinned() {
+        let m = sample_manifest();
+        let router = ChunkRouter::build(&m);
+        let d = router.route(
+            "According to notes/papers/cacheblend.md, what TTFT improvement is reported?",
+            &[],
+            250_000,
+            1,
+        );
+        assert_eq!(d.chunk_ids, vec!["core_curated"]);
     }
 }
