@@ -1,0 +1,13 @@
+config_id,label,hardware,corpus_tokens,notes,chunks,ikv_gib,pack_1gpu_s,pack_parallel_s,active_vram_kv_gib,active_ctx_k,route_ms,route_acc_pct,partial_ttft_ms,full_hit_ttft_ms,dma_avg_gibs,decode_toks,qa_pass,qa_total,qa_recall_pct,notes_summary
+mono_684k_base,Monolithic 684K (Baseline),g6e.xlarge (L40S),683959,406,1,5.59,460.3,460.3,5.59,684,,,680.0,680.0,10.40,45.39,7,7,100.0,Baseline 92f49d1 sparse
+mono_684k_l3,Monolithic 684K (Lossless #3),g6e.xlarge (L40S),683959,406,1,5.59,460.3,460.3,5.59,684,,,693.5,693.5,10.40,88.01,7,7,100.0,Lossless #3 sparse (1.94x)
+mono_684k_sp1,SharedPrefix 684K (1L Dense),g6e.xlarge (L40S),683959,406,1,5.59,460.3,460.3,5.59,684,,,888.9,888.9,,21.04,,,,Dense k_attn_lanes bottleneck
+mono_684k_sp4,SharedPrefix 684K (4L Dense),g6e.xlarge (L40S),683959,406,1,5.59,460.3,460.3,5.59,684,,,2253.5,2253.5,,32.00,,,,4L agg (8.0/L); 16.8 GiB saved
+mono_136m_base,Monolithic 1.36M (Baseline),g6e.xlarge (L40S),1362495,892,1,11.10,1063.5,1063.5,12.10,1362,,,1307.0,1307.0,10.70,29.44,5,7,71.4,Distractor crowding + cache thrash
+mono_136m_l3,Monolithic 1.36M (Lossless #3),g6e.xlarge (L40S),1362495,892,1,11.10,1063.5,1063.5,12.10,1362,,,1283.4,1283.4,10.70,84.81,5,7,71.4,2 OpenAlex IDs crowded out
+pool_10c_k2_page,10-Chunk 1.52M (top-2 Pageable),g6e.xlarge (L40S),1519417,1020,10,12.77,848.9,110.3,3.60,420,0.25,100.0,347.6,179.2,11.51,90.6,11,14,78.6,64 MiB staged DMA ring
+pool_10c_k2_pin,10-Chunk 1.52M (top-2 Pinned),g6e.xlarge (L40S),1519417,1020,10,12.77,848.9,110.3,3.60,420,0.25,100.0,347.2,180.2,11.69,90.4,11,14,78.6,12.77 GiB cuMemAllocHost_v2
+pool_10c_lru4,10-Chunk 1.52M (4 GiB LRU Cap),g6e.xlarge (L40S),1519417,1020,10,12.77,848.9,110.3,2.20,260,0.25,100.0,2686.9,152.2,10.73,93.0,11,14,78.6,5 LRU evictions (NVMe miss)
+pool_10c_k1_page,10-Chunk 1.52M (top-1 Focused),g6e.xlarge (L40S),1519417,1020,10,12.77,848.9,110.3,2.20,260,0.25,100.0,292.7,152.2,10.72,92.8,13,14,92.9,9/9 expanded+web; Q06 fixed next
+pool_105c_page,105-Chunk 16.74M (Pageable DMA),g6e.8xlarge (L40S),16744724,23811,105,140.53,9048.0,1140.0,2.20,253,2.10,100.0,268.7,149.1,11.08,93.4,20,20,100.0,All 105/105 in 248 GiB RAM (74.5s load)
+pool_105c_pin,105-Chunk 16.74M (Pinned RAM),g6e.8xlarge (L40S),16744724,23811,105,140.53,9048.0,1140.0,2.20,253,2.04,100.0,267.8,149.0,11.46,94.2,,,122.0s preload (-n 64 timing run)

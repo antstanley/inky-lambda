@@ -164,7 +164,7 @@ def chart_01_headline_gains() -> Path:
         "Packaging": C["navy"],
     }
 
-    fig, ax = plt.subplots(figsize=(11.5, 6.8))
+    fig, ax = plt.subplots(figsize=(12.2, 8.2))
     y = np.arange(len(rows))
     mults = [float(r["multiplier"]) for r in rows]
     colors = [cat_colors.get(r["category"], C["navy"]) for r in rows]
@@ -174,29 +174,29 @@ def chart_01_headline_gains() -> Path:
     ax.axvline(1.0, color=C["slate"], linestyle="--", linewidth=1.0, alpha=0.7)
 
     ax.set_xscale("log")
-    ax.set_xlim(0.88, 42000)
+    ax.set_xlim(0.88, 68000)
     ax.set_yticks(y)
-    ax.set_yticklabels([r["metric"] for r in rows], fontsize=9.3)
+    ax.set_yticklabels([r["metric"] for r in rows], fontsize=9.1)
     ax.set_xlabel("Improvement Factor (Log Scale, Higher = Bigger Gain)")
     style_ax(ax, "x")
 
     for yi, r, m, col in zip(y, rows, mults, colors):
         label = f"{m:,.1f}×" if m >= 10 else f"{m:.2f}×"
         ax.text(m * 1.15, yi, f"{label}   ", va="center", ha="left",
-                fontsize=9.2, fontweight="bold", color=col)
+                fontsize=9.0, fontweight="bold", color=col)
         # Measure clean offset factor based on formatted label width
-        pad = 2.15 if len(label) <= 5 else (2.65 if len(label) <= 6 else 3.35)
+        pad = 2.25 if len(label) <= 5 else (2.75 if len(label) <= 6 else 3.45)
         ax.text(m * 1.15 * pad, yi, f"({r['after_label']})", va="center", ha="left",
-                fontsize=8.0, color=C["subtext"])
+                fontsize=7.9, color=C["subtext"])
 
     handles = [Patch(facecolor=col, label=cat) for cat, col in cat_colors.items()]
     ax.legend(handles=handles, loc="lower right", ncol=2, title="Category", title_fontsize=8.8)
 
-    fig.subplots_adjust(top=0.87, bottom=0.11, left=0.28, right=0.97)
+    fig.subplots_adjust(top=0.89, bottom=0.09, left=0.29, right=0.97)
     set_header(
         fig,
-        "inky-lambda Headline Gains Across Phases 2b -> 5 -> 6 -> 3.25M",
-        "Measured speedup and resource reduction multipliers on NVIDIA L40S (Spot EC2 & AWS Lambda LMI-GPU)",
+        "inky-lambda Headline Gains Across Phases 2b -> 6 -> 3.25M -> 16.74M",
+        "Measured speedup, memory, and latency multipliers on NVIDIA L40S (Spot EC2, g6e.8xlarge & AWS Lambda LMI-GPU)",
         "data/headline_gains.csv",
     )
     return save(fig, "01_headline_gains.png")
@@ -2381,6 +2381,587 @@ def xref_07_m5_metal_vs_l40s_cuda() -> Path:
     return save(fig, "xref_07_m5_metal_vs_l40s_cuda.png")
 
 
+# ---------------------------------------------------------------------------
+# 25. Lossless #3 Sparse Speedup & e-means IVF Scaling (256K -> 3.2M)
+# ---------------------------------------------------------------------------
+def chart_25_sparse_lossless_and_ivf_scaling() -> Path:
+    rows = [r for r in load_csv("sparse_lossless_scaling.csv") if r["context_label"] != "3.2M (nsplit=16)"]
+    ctx_m = [float(r["context_tokens"]) / 1e6 for r in rows]
+    base_tps = [float(r["baseline_toks"]) for r in rows]
+    l3_tps = [float(r["lossless3_toks"]) for r in rows]
+    base_ms = [float(r["baseline_ms"]) for r in rows]
+    l3_ms = [float(r["lossless3_ms"]) for r in rows]
+    score_ms = [float(r["lossless3_score_pg_ms"]) for r in rows]
+    attn_ms = [float(r["lossless3_attn_ms"]) for r in rows]
+    other_ms = [max(0.0, t - s - a) for t, s, a in zip(l3_ms, score_ms, attn_ms)]
+
+    ivf_rows = [r for r in rows if r["emeans_subblock_p32_toks"].strip() != ""]
+    ivf_x = [float(r["context_tokens"]) / 1e6 for r in ivf_rows]
+    ivf_page_tps = [float(r["emeans_page_p32_toks"]) for r in ivf_rows]
+    ivf_sub_tps = [float(r["emeans_subblock_p32_toks"]) for r in ivf_rows]
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.8, 5.5), gridspec_kw={"width_ratios": [1.08, 1.05]})
+
+    # Left panel: Throughput scaling
+    ax1.plot(ctx_m, base_tps, "o--", color=C["slate"], lw=2.0, ms=6.5, label="Baseline (92f49d1, 8-block AoS)")
+    ax1.plot(ctx_m, l3_tps, "s-", color=C["blue"], lw=2.6, ms=7.2, label="#3 Strictly Lossless (Split-SoA + 32-split)")
+    ax1.plot(ivf_x, ivf_sub_tps, "D-", color=C["teal"], lw=2.1, ms=7.0, label="#2 e-means Subblock IVF (p32, 100% NIAH)")
+    ax1.plot(ivf_x, ivf_page_tps, "^:", color=C["orange"], lw=1.9, ms=7.0, mfc="#FFFFFF", mew=1.8,
+             label="#2 e-means Page IVF (p32, loses needles)")
+
+    # Key speedup callouts
+    ax1.annotate("1.94×\n(88.0 tok/s)", xy=(0.684, 88.01), xytext=(0.48, 72.0),
+                 fontsize=8.0, fontweight="bold", color=C["blue"], ha="center",
+                 arrowprops=dict(arrowstyle="->", color=C["blue"], lw=1.0))
+    ax1.annotate("2.88×\n(84.8 tok/s)", xy=(1.362, 84.81), xytext=(1.38, 66.0),
+                 fontsize=8.0, fontweight="bold", color=C["blue"], ha="center",
+                 arrowprops=dict(arrowstyle="->", color=C["blue"], lw=1.0))
+    ax1.annotate("4.79× Lossless!\n71.4 vs 14.9 tok/s", xy=(3.20, 71.4), xytext=(2.42, 54.0),
+                 fontsize=8.3, fontweight="bold", color=C["blue"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.25", fc="#EFF6FF", ec=C["blue"]),
+                 arrowprops=dict(arrowstyle="->", color=C["blue"], lw=1.2))
+    ax1.annotate("Subblock IVF: 85.2 tok/s\n(1.19× #3 | 5.72× base)", xy=(3.20, 85.2), xytext=(2.35, 98.5),
+                 fontsize=7.8, fontweight="bold", color=C["teal"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.22", fc="#F0FDFA", ec=C["teal"]),
+                 arrowprops=dict(arrowstyle="->", color=C["teal"], lw=1.0))
+    ax1.annotate("Page IVF: 91.0\n(6.11×, needle loss)", xy=(3.20, 91.0), xytext=(2.82, 107.0),
+                 fontsize=7.6, fontweight="bold", color=C["orange"], ha="center",
+                 arrowprops=dict(arrowstyle="->", color=C["orange"], lw=0.9))
+
+    ax1.set_xlim(0.1, 3.45)
+    ax1.set_ylim(8, 118)
+    ax1.set_xlabel("Active Context Length (Millions of Tokens)")
+    ax1.set_ylabel("Decode Throughput (tok/s — Higher is Better)")
+    ax1.set_title("Decode Throughput: Lossless #3 vs. e-means IVF (L40S)")
+    ax1.legend(loc="lower left", fontsize=7.6)
+    style_ax(ax1, "both")
+
+    # Right panel: Latency slope collapse + component breakdown
+    x = np.arange(len(rows))
+    lbls = [r["context_label"].replace(" (nsplit=32)", "") for r in rows]
+    w = 0.54
+    ax2.bar(x, other_ms, w, color="#CBD5E1", label="Base Model (MoE + MLP + Norm, ~8.0 ms)")
+    ax2.bar(x, attn_ms, w, bottom=other_ms, color=C["teal"], label="Lossless #3 Sparse Attn + Pass 3")
+    ax2.bar(x, score_ms, w, bottom=np.array(other_ms) + np.array(attn_ms), color=C["blue"],
+            label="Lossless #3 score_pg (32-split Top-K)")
+    ax2.plot(x, base_ms, "o--", color=C["crimson"], lw=2.1, ms=6.2, label="Baseline (92f49d1) Total Step (ms)")
+
+    for xi, tot, bm in zip(x, l3_ms, base_ms):
+        ax2.text(xi, tot + 1.1, f"{tot:.1f}", ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=C["blue"])
+        ax2.text(xi, bm + 1.8, f"{bm:.1f}", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=C["crimson"])
+
+    ax2.annotate("Baseline slope: +17.8 ms / 1M tok\n(82% spent in 8-block score_pg)",
+                 xy=(4.85, 51.0), xytext=(0.45, 47.0),
+                 fontsize=7.9, fontweight="bold", color=C["crimson"],
+                 bbox=dict(boxstyle="round,pad=0.25", fc="#FEF2F2", ec=C["crimson"]),
+                 arrowprops=dict(arrowstyle="->", color=C["crimson"], lw=1.1))
+    ax2.annotate("Lossless #3 slope: +1.1 ms / 1M (16× flatter!)\nscore_pg is only 1.1–3.3 ms -> Amdahl cap for IVF",
+                 xy=(6.0, 16.5), xytext=(2.85, 21.0),
+                 fontsize=7.4, fontweight="bold", color=C["navy"],
+                 bbox=dict(boxstyle="round,pad=0.24", fc="#F8FAFC", ec=C["navy"]),
+                 arrowprops=dict(arrowstyle="->", color=C["navy"], lw=1.0))
+
+    ax2.set_xticks(x)
+    ax2.set_xticklabels(lbls, fontsize=8.6)
+    ax2.set_ylim(0, 79)
+    ax2.set_xlabel("Context Length")
+    ax2.set_ylabel("Per-Token Decode Latency (ms/tok — Lower is Better)")
+    ax2.set_title("Latency Slope Collapse & Amdahl Component Breakdown")
+    ax2.legend(loc="upper left", fontsize=7.4)
+    style_ax(ax2, "y")
+
+    fig.subplots_adjust(top=0.81, bottom=0.13, wspace=0.22)
+    set_header(
+        fig,
+        "Lossless #3 Split-SoA Sparse Speedup & e-means IVF Scaling (256K -> 3.2M)",
+        "Zero-extra-VRAM Split-SoA + branchless lm2_deq + 32-split exact Top-K delivers 4.79× at 3.2M with exact parity",
+        "data/sparse_lossless_scaling.csv",
+    )
+    return save(fig, "25_sparse_lossless_and_ivf_scaling.png")
+
+
+# ---------------------------------------------------------------------------
+# 26. e-means GPU Clustering Speedup & Needle-Dilution Recall Pareto
+# ---------------------------------------------------------------------------
+def chart_26_emeans_clustering_and_recall_tradeoff() -> Path:
+    cl_rows = load_csv("emeans_clustering_bench.csv")
+    rc_rows = load_csv("emeans_nprobe_recall.csv")
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.0, 5.6), gridspec_kw={"width_ratios": [1.08, 1.08]})
+
+    # Left panel: Subblock clustering total time (Lloyd@25 vs e-means T=2 vs e-means-bal T=8)
+    ds_order = ["Real 684K .ikv", "Real 1.36M .ikv", "Synth 3.2M (K=256)", "Synth 3.2M (K=512)"]
+    ds_lbls = ["Real 684K\n(K=256, 2.7M sb)", "Real 1.36M\n(K=256, 5.4M sb)",
+               "3.2M (K=256)\n(12.8M sb)", "3.2M (K=512)\n(12.8M sb)"]
+    algos = [
+        ("lloyd", 25, "Lloyd@25 (Classical Full-Batch)", C["slate"]),
+        ("e-means-bal", 8, "e-means-balanced (T=8, max/mean 2.0–2.6×)", C["purple"]),
+        ("e-means", 2, "e-means (T=2, 0 dead clusters, lower MSE)", C["teal"]),
+    ]
+    x = np.arange(len(ds_order))
+    w = 0.27
+    for i, (alg, ep, lbl, col) in enumerate(algos):
+        vals, spds = [], []
+        for ds in ds_order:
+            m = [r for r in cl_rows if r["dataset"] == ds and r["mode"] == "subblock"
+                 and r["algorithm"] == alg and int(r["epochs_t"]) == ep][0]
+            vals.append(float(m["total_ms"]))
+            spds.append(float(m["speedup_vs_lloyd"]))
+        bars = ax1.bar(x + (i - 1) * w, vals, w, color=col, label=lbl)
+        for rect, v, sp in zip(bars, vals, spds):
+            txt = f"{v/1000:.1f}s" if v >= 1000 else f"{v:.0f}ms"
+            if alg == "e-means":
+                txt = f"{txt}\n({sp:.1f}×)"
+            ax1.text(rect.get_x() + rect.get_width() / 2, v * 1.12, txt,
+                     ha="center", va="bottom", fontsize=6.9, fontweight="bold", color=col)
+
+    ax1.set_yscale("log")
+    ax1.set_ylim(80, 75000)
+    ax1.set_xticks(x)
+    ax1.set_xticklabels(ds_lbls, fontsize=8.2)
+    ax1.set_ylabel("Total GPU Build Time: Train + Fin + CSR (ms, Log)")
+    ax1.set_title("64-Stream Subblock IVF Build Speed: e-means vs. Lloyd@25")
+    ax1.legend(loc="upper left", fontsize=7.4)
+    style_ax(ax1, "y")
+
+    ax1.text(0.02, 0.72,
+             "Page mode (K=256..512): 3.68×–5.69× faster\n"
+             "e-means-bal cuts imbalance: 6.59× -> 2.00×\n"
+             "3.2M K=512 dead: 0 (e-means) vs 8,710 (Lloyd)",
+             transform=ax1.transAxes, ha="left", va="top", fontsize=7.2, color=C["navy"],
+             bbox=dict(boxstyle="round,pad=0.28", fc="#F8FAFC", ec=C["navy"], alpha=0.95))
+
+    # Right panel: Speed vs Top-64 Recall Pareto (Real 684K & Real 1.36M)
+    ax2.axvspan(20, 65, color="#FEF2F2", alpha=0.65, zorder=0)
+    ax2.text(43.5, 86.4, "Needle Dilution Zone\npage/e-means (p16/p32):\n1/3 NIAH (33%) | 6/7 684K",
+             ha="center", va="center", fontsize=7.8, fontweight="bold", color=C["crimson"],
+             bbox=dict(boxstyle="round,pad=0.26", fc="#FFFFFF", ec=C["crimson"], alpha=0.95))
+
+    series = [
+        ("Real 684K .ikv", "page/e-means(T=2)", "684K page/e-means (p8..128)", C["orange"], "^--"),
+        ("Real 684K .ikv", "subblock/e-means(T=2)", "684K subblock/e-means (p8..128)", C["teal"], "o-"),
+        ("Real 1.36M .ikv", "page/e-means(T=2)", "1.36M page/e-means (p8..64)", C["crimson"], "v:"),
+        ("Real 1.36M .ikv", "subblock/e-means(T=2)", "1.36M subblock/e-means (p16..128)", C["blue"], "s-"),
+    ]
+    for ds, cfg, lbl, col, fmt in series:
+        sub = [r for r in rc_rows if r["dataset"] == ds and r["config"] == cfg]
+        sub.sort(key=lambda r: int(r["nprobe"]))
+        rx = [float(r["top64_recall_pct"]) for r in sub]
+        ry = [float(r["toks"]) for r in sub]
+        ax2.plot(rx, ry, fmt, color=col, lw=2.0, ms=6.2, label=lbl)
+        for r in sub:
+            if int(r["nprobe"]) == 32 and "subblock" in cfg:
+                if "684K" in ds:
+                    ax2.annotate(f"p32 ({float(r['top64_recall_pct']):.1f}%)",
+                                 (float(r["top64_recall_pct"]), float(r["toks"])),
+                                 xytext=(24, 9), textcoords="offset points", ha="center",
+                                 fontsize=7.3, fontweight="bold", color=col)
+                else:
+                    ax2.annotate(f"p32 ({float(r['top64_recall_pct']):.1f}%)",
+                                 (float(r["top64_recall_pct"]), float(r["toks"])),
+                                 xytext=(-68, -12), textcoords="offset points", ha="left",
+                                 fontsize=7.3, fontweight="bold", color=col)
+
+    ax2.scatter([100.0], [87.7], color=C["navy"], s=150, marker="*", zorder=6,
+                label="Flat Lossless #3 Exact (684K: 87.7 | 1.36M: 84.7)")
+    ax2.scatter([100.0], [84.7], color=C["navy"], s=150, marker="*", zorder=6)
+
+    ax2.annotate("Subblock IVF (p16/p32):\n3/3 NIAH (100%) & 7/7 684K!\nRescues diluted needles",
+                 xy=(90.8, 88.2), xytext=(72.0, 93.4),
+                 fontsize=7.7, fontweight="bold", color=C["emerald"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.25", fc="#ECFDF5", ec=C["emerald"]),
+                 arrowprops=dict(arrowstyle="->", color=C["emerald"], lw=1.1))
+
+    ax2.set_xlim(22, 105)
+    ax2.set_ylim(77.5, 96.4)
+    ax2.set_xlabel("Exact Top-64 Far-Page Recall vs. Flat Scoring (% — Higher is Better)")
+    ax2.set_ylabel("Decode Throughput (tok/s — Higher is Better)")
+    ax2.set_title("Speed vs. Recall Pareto on Real 684K & 1.36M .ikv Cartridges")
+    ax2.legend(loc="lower left", fontsize=7.1)
+    style_ax(ax2, "both")
+
+    fig.subplots_adjust(top=0.81, bottom=0.13, wspace=0.22)
+    set_header(
+        fig,
+        "e-means (arXiv:2611.09501) GPU Clustering Speedup & IVF Needle-Dilution Tradeoff",
+        "e-means builds 64-stream KV indices 3.7×–6.3× faster than Lloyd@25; subblock indexing is required to prevent needle dilution",
+        "data/emeans_clustering_bench.csv, data/emeans_nprobe_recall.csv",
+    )
+    return save(fig, "26_emeans_clustering_and_recall_tradeoff.png")
+
+
+# ---------------------------------------------------------------------------
+# 27. Hero Comparison: Monolithic 684K/1.36M -> 10-Chunk 1.52M -> 105-Chunk 16.74M
+# ---------------------------------------------------------------------------
+def chart_27_monolithic_vs_chunked_pool_evolution() -> Path:
+    rows = {r["config_id"]: r for r in load_csv("monolithic_vs_chunked_pool.csv")}
+
+    fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(15.4, 5.6))
+
+    # Panel 1: Searchable Corpus Scale (M tok) vs Active VRAM KV (GiB)
+    ids1 = ["mono_684k_l3", "mono_136m_l3", "pool_10c_k1_page", "pool_105c_page"]
+    lbls1 = ["Mono 684K\n(5.6G KV)", "Mono 1.36M\n(12.1G KV)", "10-Chunk\n(2.2G KV)", "105-Chunk\n(2.2G KV)"]
+    corp_m = [float(rows[k]["corpus_tokens"]) / 1e6 for k in ids1]
+    cols1 = [C["slate"], C["orange"], C["teal"], C["blue"]]
+
+    x1 = np.arange(len(ids1))
+    bars1 = ax1.bar(x1, corp_m, 0.56, color=cols1, alpha=0.92)
+    ax1.axhline(3.25, color=C["crimson"], linestyle="--", lw=1.6, zorder=4)
+    ax1.annotate("Single-L40S Physical VRAM Wall (3.25M tok)",
+                 xy=(1.0, 3.35), xytext=(1.15, 6.4),
+                 fontsize=7.5, fontweight="bold", color=C["crimson"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.22", fc="#FEF2F2", ec=C["crimson"]),
+                 arrowprops=dict(arrowstyle="->", color=C["crimson"], lw=1.0))
+
+    for rect, cm in zip(bars1, corp_m):
+        ax1.text(rect.get_x() + rect.get_width() / 2, cm + 0.32,
+                 f"{cm:.2f}M", ha="center", va="bottom",
+                 fontsize=8.1, fontweight="bold", color=C["text"])
+
+    ax1.annotate("5.15× VRAM wall!\n5.5× less active KV\nthan 1.36M mono",
+                 xy=(3.0, 16.74), xytext=(1.35, 13.8),
+                 fontsize=7.8, fontweight="bold", color=C["blue"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.25", fc="#EFF6FF", ec=C["blue"]),
+                 arrowprops=dict(arrowstyle="->", color=C["blue"], lw=1.1))
+
+    ax1.set_xticks(x1)
+    ax1.set_xticklabels(lbls1, fontsize=7.9)
+    ax1.set_xlim(-0.55, 3.6)
+    ax1.set_ylim(0, 20.0)
+    ax1.set_ylabel("Live Searchable Corpus (Million Tokens)")
+    ax1.set_title("1. Corpus Scale vs. Active VRAM KV")
+    style_ax(ax1, "y")
+
+    # Panel 2: Query TTFT Spectrum (ms, log scale)
+    ttft_items = [
+        ("10-Chunk NVMe\nLRU Miss (4G cap)", float(rows["pool_10c_lru4"]["partial_ttft_ms"]), C["crimson"]),
+        ("Monolithic 1.36M\nCold Mount", float(rows["mono_136m_l3"]["partial_ttft_ms"]), C["orange"]),
+        ("Monolithic 684K\nCold Mount", float(rows["mono_684k_l3"]["partial_ttft_ms"]), C["amber"]),
+        ("10-Chunk 1.52M\nRAM Swap", float(rows["pool_10c_k1_page"]["partial_ttft_ms"]), C["teal"]),
+        ("105-Chunk 16.74M\nRAM Partial Swap", float(rows["pool_105c_page"]["partial_ttft_ms"]), C["blue"]),
+        ("105-Chunk 16.74M\nFull VRAM Hit", float(rows["pool_105c_page"]["full_hit_ttft_ms"]), C["emerald"]),
+    ]
+    y2 = np.arange(len(ttft_items))
+    vals2 = [v for _, v, _ in ttft_items]
+    cols2 = [c for _, _, c in ttft_items]
+    bars2 = ax2.barh(y2, vals2, 0.58, color=cols2, alpha=0.92)
+    for rect, v, col in zip(bars2, vals2, cols2):
+        ax2.text(v * 1.12, rect.get_y() + rect.get_height() / 2, f"{v:,.0f} ms",
+                 va="center", ha="left", fontsize=8.0, fontweight="bold", color=col)
+
+    ax2.set_xscale("log")
+    ax2.set_xlim(60, 12500)
+    ax2.set_yticks(y2)
+    ax2.set_yticklabels([lbl for lbl, _, _ in ttft_items], fontsize=7.8)
+    ax2.invert_yaxis()
+    ax2.set_xlabel("Time to First Token (ms, Log — Lower is Better)")
+    ax2.set_title("2. TTFT: NVMe Miss -> RAM Swap -> VRAM Hit")
+    style_ax(ax2, "x")
+    ax2.text(0.97, 0.05, "RAM vs NVMe: 9.2× faster\n16.74M Full Hit: 0.0 ms DMA",
+             transform=ax2.transAxes, ha="right", va="bottom", fontsize=7.4, fontweight="bold",
+             color=C["emerald"], bbox=dict(boxstyle="round,pad=0.22", fc="#ECFDF5", ec=C["emerald"]))
+
+    # Panel 3: Recall (%) + Decode Speed (tok/s)
+    ids3 = ["mono_684k_base", "mono_684k_l3", "mono_136m_l3", "pool_10c_k1_page", "pool_105c_page"]
+    lbls3 = ["Mono\n684K\nBase", "Mono\n684K\n#3", "Mono\n1.36M\n#3", "10-Ch\n1.52M", "105-Ch\n16.74M"]
+    rec3 = [float(rows[k]["qa_recall_pct"]) for k in ids3]
+    qa_txt = [f"{rows[k]['qa_pass']}/{rows[k]['qa_total']}" for k in ids3]
+    tps3 = [float(rows[k]["decode_toks"]) for k in ids3]
+    cols3 = [C["light_slate"], C["teal"], C["crimson"], C["blue"], C["emerald"]]
+
+    x3 = np.arange(len(ids3))
+    bars3 = ax3.bar(x3, rec3, 0.56, color=cols3, alpha=0.88, label="Q&A Recall (%)")
+    for xi, (rect, rv, qt) in enumerate(zip(bars3, rec3, qa_txt)):
+        y_pos = 76.0 if xi == 0 else (56.0 if xi == 2 else 58.0)
+        ax3.text(rect.get_x() + rect.get_width() / 2, y_pos, f"{qt}\n{rv:.0f}%",
+                 ha="center", va="center", fontsize=7.4, fontweight="bold", color="#FFFFFF")
+
+    ax3_r = ax3.twinx()
+    ax3_r.plot(x3, tps3, "D-", color=C["navy"], lw=2.2, ms=6.6, zorder=6, label="Decode tok/s")
+    for xi, tp in zip(x3, tps3):
+        dy = 5.5 if xi != 0 else -11.5
+        ax3_r.text(xi, tp + dy, f"{tp:.1f}", ha="center", va="bottom", fontsize=7.8,
+                   fontweight="bold", color=C["navy"],
+                   bbox=dict(boxstyle="round,pad=0.14", fc="#FFFFFF", ec=C["navy"], lw=0.6, alpha=0.92))
+
+    ax3.text(2.0, 29.0, "Crowded out!\n(0.6% top-64)",
+             ha="center", va="center", fontsize=7.0, fontweight="bold", color=C["crimson"],
+             bbox=dict(boxstyle="round,pad=0.20", fc="#FEF2F2", ec=C["crimson"]))
+
+    ax3.set_xticks(x3)
+    ax3.set_xticklabels(lbls3, fontsize=7.6)
+    ax3.set_ylim(0, 120)
+    ax3_r.set_ylim(0, 120)
+    ax3.set_ylabel("Factual Q&A Recall (%)", color=C["text"])
+    ax3_r.set_ylabel("Decode Speed (tok/s)", color=C["navy"])
+    ax3_r.spines["top"].set_visible(False)
+    ax3_r.spines["right"].set_color(C["navy"])
+    ax3.set_title("3. Recall Recovery & Decode Speed")
+    style_ax(ax3, "y")
+
+    h1, l1 = ax3.get_legend_handles_labels()
+    h2, l2 = ax3_r.get_legend_handles_labels()
+    ax3.legend(h1 + h2, l1 + l2, loc="lower right", fontsize=7.1)
+
+    fig.subplots_adjust(top=0.80, bottom=0.16, wspace=0.42)
+    set_header(
+        fig,
+        "From Monolithic 684K/1.36M Cartridges to 16.74M-Token CPU-RAM Hot-Loading",
+        "Chunking + BM25/1-hop routing + direct DMA breaks the 3.25M VRAM wall while restoring 100% recall at 93.4 tok/s",
+        "data/monolithic_vs_chunked_pool.csv",
+    )
+    return save(fig, "27_monolithic_vs_chunked_pool_evolution.png")
+
+
+# ---------------------------------------------------------------------------
+# 28. Full 16.74M-Token (105 Chunks) Per-Query Latency Breakdown (Q01..Q20)
+# ---------------------------------------------------------------------------
+def chart_28_pool_17m_per_query_latency_breakdown() -> Path:
+    rows = load_csv("pool_17m_per_query.csv")
+    x = np.arange(len(rows))
+
+    rt = np.array([float(r["route_ms"]) for r in rows])
+    dma = np.array([float(r["dma_ms"]) for r in rows])
+    sm = np.array([float(r["sum_ms"]) for r in rows])
+    pf = np.array([float(r["pf_ms"]) for r in rows])
+    ttft = np.array([float(r["ttft_ms"]) for r in rows])
+    oh = np.maximum(0.0, ttft - (rt + dma + sm + pf))
+    tps = np.array([float(r["decode_toks"]) for r in rows])
+    hits = [r["vram_hit"] for r in rows]
+
+    fig, ax = plt.subplots(figsize=(14.8, 6.0))
+
+    w = 0.68
+    ax.bar(x, rt, w, color=C["teal"], label="BM25 + Graph Route (~2.1 ms)")
+    ax.bar(x, dma, w, bottom=rt, color=C["blue"], label="CPU RAM -> VRAM Direct DMA (11.1 GiB/s avg, 0 ms on hit)")
+    ax.bar(x, sm, w, bottom=rt + dma, color=C["purple"], label="Sparse Page Summarize (~3.1 ms)")
+    ax.bar(x, pf, w, bottom=rt + dma + sm, color=C["amber"], label="Query Prefill (~122–181 ms)")
+    ax.bar(x, oh, w, bottom=rt + dma + sm + pf, color=C["pale_slate"], label="SWA Ring + Conv Restore / Dispatch")
+
+    for xi, tot, h in zip(x, ttft, hits):
+        if h == "full" or (h == "partial" and dma[xi] == 0.0):
+            ax.text(xi, tot + 6, f"{tot:.0f}\nHIT", ha="center", va="bottom",
+                    fontsize=7.0, fontweight="bold", color=C["emerald"])
+        else:
+            ax.text(xi, tot + 6, f"{tot:.0f}", ha="center", va="bottom",
+                    fontsize=7.2, fontweight="bold", color=C["text"])
+
+    ax2 = ax.twinx()
+    ax2.plot(x, tps, "o-", color=C["emerald"], lw=2.2, ms=5.5, zorder=6,
+             label="Decode Speed (avg 93.4 tok/s — flat across 105 chunks!)")
+    ax2.set_ylim(66, 105)
+    ax2.set_ylabel("Decode Throughput (tok/s)", color=C["emerald"])
+    ax2.tick_params(axis="y", colors=C["emerald"])
+    ax2.spines["top"].set_visible(False)
+    ax2.spines["right"].set_color(C["emerald"])
+
+    # Average reference lines placed cleanly in right margin
+    ax.axhline(268.7, color=C["blue"], linestyle=":", lw=1.2, alpha=0.8)
+    ax.text(19.72, 268.7, "Partial avg\n268.7 ms", ha="left", va="center",
+            fontsize=7.4, fontweight="bold", color=C["blue"],
+            bbox=dict(boxstyle="round,pad=0.18", fc="#EFF6FF", ec=C["blue"], lw=0.7))
+    ax.axhline(149.1, color=C["emerald"], linestyle=":", lw=1.2, alpha=0.8)
+    ax.text(19.72, 149.1, "Full-hit avg\n149.1 ms", ha="left", va="center",
+            fontsize=7.4, fontweight="bold", color=C["emerald"],
+            bbox=dict(boxstyle="round,pad=0.18", fc="#ECFDF5", ec=C["emerald"], lw=0.7))
+
+    x_lbls = [
+        f"Q{int(r['query_idx']):02d}\n{r['chunk_span_label'].split(' ')[1]}"
+        for r in rows
+    ]
+    ax.set_xticks(x)
+    ax.set_xticklabels(x_lbls, fontsize=7.6)
+    ax.set_ylim(0, 485)
+    ax.set_xlim(-0.7, 21.85)
+    ax.set_xlabel("Query Across Full 16.74M-Token Repository Span (Chunk #0 -> Chunk #104, 23,811 Notes)")
+    ax.set_ylabel("Time to First Token Breakdown (ms)")
+    style_ax(ax, "y")
+
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="upper left", ncol=2, fontsize=7.4)
+
+    ax.text(0.99, 0.97,
+            "g6e.8xlarge (1× L40S, 248 GiB RAM)\n105/105 chunks resident (140.53 GiB)\nRouting: 20/20 (100%) | Q&A: 20/20 (100%)",
+            transform=ax.transAxes, ha="right", va="top", fontsize=7.8, fontweight="bold",
+            color=C["navy"], bbox=dict(boxstyle="round,pad=0.3", fc="#EFF6FF", ec=C["navy"], alpha=0.96))
+
+    fig.subplots_adjust(top=0.83, bottom=0.13)
+    set_header(
+        fig,
+        "Live 16.74M-Token (105-Chunk) Per-Query TTFT Breakdown & Decode Stability (Q01–Q20)",
+        "Every query spans Chunk #0 to #104 with 20/20 (100%) exact routing & factual recall at a flat 93.4 tok/s decode",
+        "data/pool_17m_per_query.csv",
+    )
+    return save(fig, "28_pool_17m_per_query_latency_breakdown.png")
+
+
+# ---------------------------------------------------------------------------
+# 29. DMA Staging vs Full --ram-pin & Chunked Parallel Packing Scaling
+# ---------------------------------------------------------------------------
+def chart_29_dma_staging_vs_pinned_and_pack_scaling() -> Path:
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.0, 5.5), gridspec_kw={"width_ratios": [1.06, 1.06]})
+
+    # Left panel: Pageable 64 MiB Staged DMA vs Full 140.5 GiB --ram-pin (16.74M g6e.8xlarge)
+    metrics = ["Avg DMA BW\n(GiB/s)", "Peak DMA BW\n(GiB/s)", "Partial TTFT\n(ms / 25)", "Cold Preload\n(sec / 10)"]
+    page_vals = [11.08, 11.82, 268.7 / 25.0, 74.5 / 10.0]
+    pin_vals = [11.46, 11.89, 267.8 / 25.0, 122.0 / 10.0]
+    page_lbls = ["11.08\nGiB/s", "11.82\nGiB/s", "268.7\nms", "74.5 s\n(1.89G/s)"]
+    pin_lbls = ["11.46\nGiB/s", "11.89\nGiB/s", "267.8\nms", "122.0 s\n(1.15G/s)"]
+
+    x1 = np.arange(len(metrics))
+    w1 = 0.35
+    b1 = ax1.bar(x1 - w1 / 2, page_vals, w1, color=C["blue"], label="Pageable RAM + 64 MiB Pinned Ring (Recommended)")
+    b2 = ax1.bar(x1 + w1 / 2, pin_vals, w1, color=C["purple"], alpha=0.88, label="Full CUDA-Pinned --ram-pin (140.5 GiB locked)")
+
+    for rect, lbl in zip(b1, page_lbls):
+        ax1.text(rect.get_x() + rect.get_width() / 2, rect.get_height() + 0.28, lbl,
+                 ha="center", va="bottom", fontsize=7.3, fontweight="bold", color=C["blue"])
+    for rect, lbl in zip(b2, pin_lbls):
+        ax1.text(rect.get_x() + rect.get_width() / 2, rect.get_height() + 0.28, lbl,
+                 ha="center", va="bottom", fontsize=7.3, fontweight="bold", color=C["purple"])
+
+    ax1.annotate("99.4% of full-pin peak BW\n0.9 ms TTFT delta\n1.64× faster cold preload!\n(0 cgroup lock risk)",
+                 xy=(3 - w1 / 2, 9.75), xytext=(2.62, 16.0),
+                 fontsize=7.5, fontweight="bold", color=C["navy"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.26", fc="#EFF6FF", ec=C["navy"]),
+                 arrowprops=dict(arrowstyle="->", color=C["navy"], lw=1.0))
+
+    ax1.set_xticks(x1)
+    ax1.set_xticklabels(metrics, fontsize=8.3)
+    ax1.set_ylim(0, 22.5)
+    ax1.set_ylabel("Scaled Metric Value (Exact Labels Above Bars)")
+    ax1.set_title("64 MiB Staged DMA Ring vs. 140.5 GiB --ram-pin")
+    ax1.legend(loc="upper left", fontsize=7.3)
+    style_ax(ax1, "y")
+
+    # Right panel: Offline Cartridge Packing Scaling (Monolithic O(N^2) vs Chunked Parallel)
+    pack_items = [
+        ("Mono\n684K\n(1 GPU)", 460.3 / 60.0, "7.7 min\n(1,537 tok/s)", C["slate"]),
+        ("Mono\n1.36M\n(1 GPU)", 1063.5 / 60.0, "17.7 min\n(1,348 tok/s)", C["crimson"]),
+        ("10-Chunk\n1.52M\n(1 GPU)", 848.9 / 60.0, "14.1 min\n(1,930 tok/s)", C["teal"]),
+        ("10-Chunk\n1.52M\n(10× Spot)", 110.3 / 60.0, "1.8 min\n(9.6× faster!)", C["emerald"]),
+        ("105-Chunk\n16.74M\n(8× Spot)", 1140.0 / 60.0, "~19.0 min\n(12.3× corpus!)", C["blue"]),
+    ]
+    x2 = np.arange(len(pack_items))
+    v2 = [v for _, v, _, _ in pack_items]
+    c2 = [c for _, _, _, c in pack_items]
+    bars2 = ax2.bar(x2, v2, 0.54, color=c2, alpha=0.92)
+    for rect, (_, v, lbl, col) in zip(bars2, pack_items):
+        ax2.text(rect.get_x() + rect.get_width() / 2, v + 0.45, lbl,
+                 ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=col)
+
+    ax2.annotate("Beating O(N^2) prefill:\n1.52M chunked packs 20% faster\nthan 1.36M mono on ONE GPU!",
+                 xy=(2, 16.7), xytext=(2.2, 23.6),
+                 fontsize=7.6, fontweight="bold", color=C["teal"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.25", fc="#F0FDFA", ec=C["teal"]),
+                 arrowprops=dict(arrowstyle="->", color=C["teal"], lw=1.0))
+
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels([lbl for lbl, _, _, _ in pack_items], fontsize=7.9)
+    ax2.set_ylim(0, 28.5)
+    ax2.set_ylabel("Wall-Clock Pack Time (Minutes — Lower is Better)")
+    ax2.set_title("Offline Pack Scaling: Monolithic vs. Parallel Chunked")
+    style_ax(ax2, "y")
+
+    fig.subplots_adjust(top=0.81, bottom=0.16, wspace=0.22)
+    set_header(
+        fig,
+        "Systems Engineering: 64 MiB Staged DMA Efficiency & Parallel Chunk Packing",
+        "Double-buffered 64 MiB pinned staging matches full-RAM pinning without OS lock overhead; chunking eliminates O(N^2) pack drag",
+        "data/monolithic_vs_chunked_pool.csv, data/pool_17m_per_query.csv",
+    )
+    return save(fig, "29_dma_staging_vs_pinned_and_pack_scaling.png")
+
+
+# ---------------------------------------------------------------------------
+# XREF 08. Macro-RAG in KV Space Frontier: Physical VRAM Wall vs CPU-RAM Tiers & SharedPrefix Gap
+# ---------------------------------------------------------------------------
+def xref_08_macro_rag_kv_frontier() -> Path:
+    rows = {r["config_id"]: r for r in load_csv("monolithic_vs_chunked_pool.csv")}
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.6), gridspec_kw={"width_ratios": [1.12, 1.04]})
+
+    # Left panel: Single-L40S Corpus Capacity Envelope (VRAM vs CPU RAM Pool)
+    tiers = [
+        ("FP16 Dense KV\n(L40S 48 GB VRAM)", 0.85, 0.0, C["light_slate"], "0.85M OOM"),
+        ("WHT-KV4 + Sparse\n(L40S 48 GB VRAM)", 3.25, 0.0, C["orange"], "3.25M Verified (99.4% VRAM)"),
+        ("RAM Pool: g6e.xlarge\n(32 GiB Host RAM)", 1.52, 2.50, C["teal"], "1.52M live / ~2.5M cap"),
+        ("RAM Pool: g6e.2xlarge\n(64 GiB Host RAM)", 0.0, 6.00, C["pale_slate"], "~6.0M projected cap"),
+        ("RAM Pool: g6e.4xlarge\n(128 GiB Host RAM)", 0.0, 13.00, C["pale_slate"], "~13.0M projected cap"),
+        ("RAM Pool: g6e.8xlarge\n(256 GiB Host RAM)", 16.74, 27.00, C["blue"], "16.74M LIVE (20/20) / ~27M cap"),
+    ]
+    y1 = np.arange(len(tiers))
+    for yi, (_, live_m, cap_m, col, lbl) in enumerate(tiers):
+        if cap_m > 0:
+            ax1.barh(yi, cap_m, 0.56, color="#E2E8F0", edgecolor="#94A3B8", lw=0.8,
+                     label="Host RAM Pool Capacity Ceiling (~8.4 GiB/1M)" if yi == 2 else None)
+        if live_m > 0:
+            ax1.barh(yi, live_m, 0.56, color=col, alpha=0.93,
+                     label="Live L40S Verified Scale" if yi == 5 else None)
+        end_x = max(live_m, cap_m)
+        ax1.text(end_x + 0.55, yi, lbl, va="center", ha="left",
+                 fontsize=7.8, fontweight="bold",
+                 color=C["blue"] if yi == 5 else (C["orange"] if yi == 1 else C["text"]))
+
+    ax1.axvline(3.25, color=C["crimson"], linestyle="--", lw=1.6, zorder=5)
+    ax1.annotate("3.25M Physical\nL40S VRAM Wall",
+                 xy=(3.25, 0.55), xytext=(22.5, 0.15),
+                 fontsize=7.8, fontweight="bold", color=C["crimson"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.24", fc="#FEF2F2", ec=C["crimson"]),
+                 arrowprops=dict(arrowstyle="->", color=C["crimson"], lw=1.1))
+
+    ax1.set_yticks(y1)
+    ax1.set_yticklabels([t[0] for t in tiers], fontsize=8.1)
+    ax1.invert_yaxis()
+    ax1.set_xlim(0, 42.0)
+    ax1.set_xlabel("Live Searchable Corpus Scale on One NVIDIA L40S (Million Tokens)")
+    ax1.set_title("Breaking the 3.25M Physical VRAM Wall via CPU-RAM Pool")
+    ax1.legend(loc="center right", fontsize=7.5)
+    style_ax(ax1, "x")
+
+    # Right panel: Serving Architecture Throughput Gap (Dense SharedPrefix vs Sparse vs RAM Pool)
+    srv = [
+        ("SharedPrefix\n684K\n1L Dense", float(rows["mono_684k_sp1"]["decode_toks"]), C["crimson"], "889 ms"),
+        ("SharedPrefix\n684K\n4L Dense", float(rows["mono_684k_sp4"]["decode_toks"]), C["orange"], "8.0/L\n-16.8G"),
+        ("Mono 684K\nSparse\nBaseline", float(rows["mono_684k_base"]["decode_toks"]), C["slate"], "680 ms"),
+        ("Mono 684K\nSparse\nLossless #3", float(rows["mono_684k_l3"]["decode_toks"]), C["teal"], "694 ms"),
+        ("105-Chunk\n16.74M\nRAM Pool", float(rows["pool_105c_page"]["decode_toks"]), C["blue"], "149–269\nms\n20/20"),
+    ]
+    x2 = np.arange(len(srv))
+    v2 = [v for _, v, _, _ in srv]
+    c2 = [c for _, _, c, _ in srv]
+    bars2 = ax2.bar(x2, v2, 0.56, color=c2, alpha=0.92)
+    for rect, (_, v, col, note) in zip(bars2, srv):
+        ax2.text(rect.get_x() + rect.get_width() / 2, v + 2.2, f"{v:.1f} tok/s",
+                 ha="center", va="bottom", fontsize=8.0, fontweight="bold", color=col)
+        ax2.text(rect.get_x() + rect.get_width() / 2, v * 0.48, note,
+                 ha="center", va="center", fontsize=6.9, fontweight="bold",
+                 color="#FFFFFF")
+
+    ax2.annotate("Next Frontier: Sparse SharedPrefix\n1 shared 143 MiB KvPageWht2 index across 8–48\nLMI-GPU lanes -> unlocks sparse speed at high B!",
+                 xy=(1.0, 39.5), xytext=(1.6, 108.0),
+                 fontsize=7.6, fontweight="bold", color=C["navy"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.25", fc="#EFF6FF", ec=C["navy"]),
+                 arrowprops=dict(arrowstyle="->", color=C["navy"], lw=1.0))
+
+    ax2.set_xticks(x2)
+    ax2.set_xticklabels([s[0] for s in srv], fontsize=7.8)
+    ax2.set_ylim(0, 126)
+    ax2.set_ylabel("Decode Throughput (tok/s — Higher is Better)")
+    ax2.set_title("Serving Gap: Dense SharedPrefix vs. Sparse & RAM Pool")
+    style_ax(ax2, "y")
+
+    fig.subplots_adjust(top=0.81, bottom=0.16, wspace=0.22)
+    set_header(
+        fig,
+        "Cross-Ref #8: Macro-RAG in KV Space — Single-GPU Capacity Frontier & Serving Gap",
+        "Bridging SPOT_MAX_CONTEXT.md, LMI_GPU_CARTRIDGE_SHARING.md & MACRO_RAG_KV_CARTRIDGES.md (16.74M verified on 1× L40S)",
+        "data/monolithic_vs_chunked_pool.csv, data/spot_niah_ladder.csv",
+    )
+    return save(fig, "xref_08_macro_rag_kv_frontier.png")
+
+
 def main() -> None:
     generators = [
         chart_01_headline_gains,
@@ -2407,6 +2988,11 @@ def main() -> None:
         chart_22_cost_decision_matrix,
         chart_23_niah_workload_mapping,
         chart_24_review_findings,
+        chart_25_sparse_lossless_and_ivf_scaling,
+        chart_26_emeans_clustering_and_recall_tradeoff,
+        chart_27_monolithic_vs_chunked_pool_evolution,
+        chart_28_pool_17m_per_query_latency_breakdown,
+        chart_29_dma_staging_vs_pinned_and_pack_scaling,
         xref_01_lambda_vs_spot_clock_paradox,
         xref_02_linear_scaling_laws,
         xref_03_vram_envelope_multi_gpu,
@@ -2414,6 +3000,7 @@ def main() -> None:
         xref_05_concurrency_pareto_frontier,
         xref_06_payload_density_transport_walls,
         xref_07_m5_metal_vs_l40s_cuda,
+        xref_08_macro_rag_kv_frontier,
     ]
     generated: list[Path] = []
     for fn in generators:

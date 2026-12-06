@@ -1,0 +1,21 @@
+query_idx,query_id,chunk_span_label,vram_hit,route_ms,dma_ms,dma_gib_s,sum_ms,pf_ms,ttft_ms,decode_toks,ctx_k,qa_pass,qa_total,chunks,pin_dma_ms,pin_dma_gib_s,pin_ttft_ms,pin_decode_toks
+1,Q01_bench_matrix,Chunk #0 (core),cold,2.62,104.0,7.26,2.1,129.9,302.3,93.1,91,3,3,core_curated,66.1,11.42,263.4,94.0
+2,Q02_l2norm_W4404,Chunk #1 (kv_quant),partial,2.34,136.7,10.35,3.2,177.6,327.9,93.0,261,3,3,core_curated+expanded_kv_quant_01,136.5,10.37,327.7,94.1
+3,Q03_xkv_W6910,Chunk #1 (kv_quant),full,1.89,0.0,0.00,0.0,175.8,182.2,93.0,261,2,2,core_curated+expanded_kv_quant_01,0.0,0.00,181.9,94.2
+4,Q04_turboquant,Chunk #0 (core),partial,1.65,0.0,0.00,0.0,128.0,134.1,93.4,91,2,2,core_curated,0.0,0.00,134.0,94.0
+5,Q05_cacheblend,Chunk #0 (core),full,1.40,0.0,0.00,0.0,125.6,131.5,93.5,91,3,3,core_curated,0.0,0.00,131.4,94.3
+6,Q06_mooncake,Chunk #0 (core),full,1.64,0.0,0.00,0.0,122.2,128.2,93.6,91,2,2,core_curated,0.0,0.00,128.3,94.3
+7,Q07_tokendance,Chunk #104 (web_43),partial,1.40,86.3,11.57,2.3,137.0,226.9,93.6,211,3,3,core_curated+web_43,85.6,11.65,226.0,94.7
+8,Q08_routing_xfmr,Chunk #3 (sparse),partial,1.77,117.9,11.82,3.2,148.1,271.0,93.1,259,2,2,core_curated+expanded_sparse_attn_01,117.3,11.89,269.8,94.1
+9,Q09_sciq_W2738,Chunk #3 (sparse),full,1.66,0.0,0.00,0.0,143.0,149.1,93.4,259,2,2,core_curated+expanded_sparse_attn_01,0.0,0.00,149.0,94.0
+10,Q10_relpos_W2789,Chunk #2 (serving),partial,1.81,185.7,8.72,3.7,159.6,366.8,92.7,286,3,3,core_curated+expanded_serving_sys_01,185.7,8.72,367.2,93.6
+11,Q11_word2vec_W1614,Chunk #5 (moe),partial,2.30,116.3,11.80,3.1,147.8,269.5,93.4,256,2,2,core_curated+expanded_moe_arch_01,115.5,11.88,268.2,94.4
+12,Q12_inkling_card,Chunk #60 (web_01),partial,2.14,104.0,11.74,2.8,142.5,251.5,93.6,238,3,3,core_curated+web_01,103.2,11.83,250.0,94.6
+13,Q13_dfspath_web01,Chunk #60 (web_01),full,2.06,0.0,0.00,0.0,134.3,140.9,93.8,238,2,2,core_curated+web_01,0.0,0.00,140.7,94.4
+14,Q14_swebench_web02,Chunk #61 (web_02),partial,3.04,103.3,11.73,2.8,143.4,252.6,93.8,237,1,1,core_curated+web_02,102.6,11.82,251.1,94.5
+15,Q15_steve_agent_c15,Chunk #15 (agents),partial,2.45,113.3,11.80,3.1,180.9,299.8,93.3,252,2,2,core_curated+expanded_agents_rag_09,112.7,11.87,298.8,94.3
+16,Q16_optcache_c30,Chunk #30 (gen_14),partial,2.16,116.1,11.81,3.1,146.4,267.8,93.5,256,2,2,core_curated+expanded_general_14,115.5,11.88,266.5,94.3
+17,Q17_swag_c50,Chunk #50 (gen_34),partial,2.55,114.5,11.80,3.1,174.3,294.4,93.6,254,2,2,core_curated+expanded_general_34,113.8,11.88,292.7,94.2
+18,Q18_openclaw_c85,Chunk #85 (web_24),partial,2.68,113.4,11.80,3.1,145.1,264.3,93.6,252,1,1,core_curated+web_24,112.8,11.87,263.2,94.2
+19,Q19_outlook_c102,Chunk #102 (web_41),partial,2.92,113.9,11.82,3.1,147.0,266.9,93.5,253,1,1,core_curated+web_41,113.3,11.87,265.8,94.3
+20,Q20_iso639_c102,Chunk #102 (web_41),full,3.25,0.0,0.00,0.0,155.0,162.7,93.3,253,2,2,core_curated+web_41,0.0,0.00,162.6,94.3

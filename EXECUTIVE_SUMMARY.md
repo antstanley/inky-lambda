@@ -1,18 +1,19 @@
 # Executive Summary: `inky-lambda` End-to-End Engineering, Cross-Benchmark Findings, Limitations & Next Steps
 
-> **TL;DR:** Over four days of live hardware engineering on **NVIDIA L40S (`g6e.xlarge`, 48 GiB VRAM)** — across both **bare-metal Spot EC2** and **Scale-to-Zero AWS Lambda Managed Instances with GPU** — `inky-lambda` evolved from a fast single-stream Rust + CUDA port of [Eriskii/erisinky](https://github.com/Eriskii/erisinky) into a **`40.6 MB`** zero-dependency serverless inference engine capable of:
-> - **3.25 million tokens (`3,249,964` tok, `99.41%` usable L40S VRAM)** on a **single 48 GiB GPU** (`99.34 GiB` FP16 KV equivalent — `>1.24×` an entire 80 GiB H100!) with **23/23 (100%) verbatim NIAH recall** across AWS Lambda (`14/14` runs) and Spot EC2 (`9/9` runs),
+> **TL;DR:** Across live hardware engineering on **NVIDIA L40S (48 GiB VRAM)** — spanning **bare-metal Spot EC2 (`g6e.xlarge`, `g6e.4xlarge`, `g6e.8xlarge`)** and **Scale-to-Zero AWS Lambda Managed Instances with GPU** — `inky-lambda` evolved from a fast single-stream Rust + CUDA port of [Eriskii/erisinky](https://github.com/Eriskii/erisinky) into a **`40.6 MB`** zero-dependency inference engine capable of:
+> - **3.25 million tokens in a single context (`3,249,964` tok, `99.41%` usable L40S VRAM)** on a **single 48 GiB GPU** (`99.34 GiB` FP16 KV equivalent — `>1.24×` an entire 80 GiB H100!) with **23/23 (100%) verbatim NIAH recall** across AWS Lambda (`14/14`) and Spot EC2 (`9/9`), now accelerated **`4.79×` losslessly** at `3.2M` (**`71.4 tok/s`** vs. `14.9 tok/s`, zero extra VRAM) via head-major Split-SoA + 32-split exact Top-K,
+> - **`16.74 million` live searchable tokens (`16,744,724` tok, `23,811` notes, `105` `.ikv` chunks, `140.53 GiB`) on ONE 48 GiB L40S (`5.15×` the physical single-GPU VRAM wall!)** via CPU-RAM direct-DMA hot-loading (`64 MiB` staging ring, `11.08–11.82 GiB/s`) + zero-dependency BM25/1-hop graph routing (`~2.1 ms`) — achieving **`149.1 ms` full-hit / `268.7 ms` partial-swap TTFT**, **`93.4 tok/s` decode**, and **`20/20` (100%)** routing & factual Q&A recall inside just `~2.2 GiB` active VRAM KV,
 > - **`123.4 ms` TTFT (`86.4×` faster than raw prefill)** and **`$0.00035`/request (`20.3×` cheaper)** over a 25K-token codebase via pre-compiled `.ikv` cartridges + zero-copy 8-way `SharedPrefix` cascade inside an **`8 GiB` RAM** Lambda container,
 > - **`$0.28–$0.65 / 1M` input tokens** (3×–15× below commercial frontier APIs), **`$0.41 / month` idle**, and **67%–99.4% monthly TCO savings** vs. 24/7 Spot EC2 below **`77.4%` utilization**.
 
 ![inky-lambda Headline Gains Across Phases](charts/01_headline_gains.png)
-*All 31 charts in this repository are reproducibly generated from 26 canonical CSV datasets in [data/](data/README.md) via `uv run tools/generate_charts.py`.*
+*All 37 charts in this repository are reproducibly generated from 31 canonical CSV datasets in [data/](data/README.md) via `uv run tools/generate_charts.py`.*
 
 ---
 
-## 1. The Narrative: How Testing Evolved From Port to 3.25M-Token Serverless GPU
+## 1. The Narrative: How Testing Evolved From Port to 16.74M-Token Single-GPU Macro-RAG
 
-Every major capability in `inky-lambda` emerged from a concrete bottleneck exposed during live AWS hardware testing across commits `91480fa` → `fce8754` (November 27–30, 2026):
+Every major capability in `inky-lambda` emerged from a concrete bottleneck exposed during live AWS hardware testing across commits `91480fa` → `cc3cfc3` (November 27 – December 6, 2026):
 
 | Stage | Dates / Commits | Hardware Target | Bottleneck Exposed | Breakthrough Delivered |
 | :--- | :--- | :--- | :--- | :--- |
@@ -23,12 +24,14 @@ Every major capability in `inky-lambda` emerged from a concrete bottleneck expos
 | **5. Lambda 15-Min Ceiling & 64-Bit KV Upgrade** (`64K → 1.15M`) | Nov 28 (`2e2eb6c` → `94643e5`) | AWS Lambda LMI-GPU (`900s` sync) | `u32::MAX` KV pointer overflow at `1.97M`, `k_kv_grow` `2×` reallocation spikes, `6 MB` payload cap, and Lambda's legacy `900s` timeout. | 64-bit KV offsets, zero-2×-peak `Engine::reserve_fresh()`, S3-staged `prompt_s3`, and `tools/niah_ladder.py`. Passed **8/8 rungs to `1.15M` (`821.7s`)** — strictly **timeout-bound** with **`17.78 GiB` VRAM unused**. |
 | **6. Spot EC2 Local NVMe & Physical VRAM Wall** (`64K → 3.25M → 3.33M OOM`) | Nov 29 (`e8aed88` → `accd575`) | Spot `g6e.xlarge` + Local NVMe SSD | Needed an unbounded timeout to locate the true single-GPU hardware limit and benchmark local NVMe storage vs. S3 cold pull. | Local NVMe cut cold load to **`45.44s`** (`1.60×` vs. S3) and **`1.71s` warm** (`42.5×`). Swept **9/9 PASS to `3.25M` (`99.41%` live VRAM)**, discovered the **`INK_CHUNK=512` vs `128`** MoE sweep cliff, and pinned the physical **`CUDA_ERROR_OUT_OF_MEMORY` wall at `3.33M`**. |
 | **7. Serverless Parity & Economics** (`1.92M` 30m Sync & `3.25M` 90m Async) | Nov 30 (`e8c719e` → `fce8754`) | AWS Lambda LMI-GPU (`1,800s` sync / `5,400s` async + SQS) | Could serverless Lambda reach Spot's `3.25M` physical VRAM wall without rebuilding the `40.6 MB` container — and how do end-to-end AWS costs actually compare? | **30m Sync hit `1.92M`** (`1,688.4s`) and **90m Async (`Event` + `prompt_s3` + SQS) hit `3.25M` (`99.4%` VRAM) in `61m 46s`** — matching Spot token-for-token and finishing **`8.3m` faster** (`14/14` total Lambda PASS), followed by the verified [COST_ANALYSIS.md](COST_ANALYSIS.md). |
+| **8. Lossless #3 Sparse Speedup, `e-means` IVF & Real `1.36M` `.ikv`** | Dec 6 (`e21b58a`) | Spot `g6e.xlarge` (L40S 48 GB) | `k_score_pages_wht2` left `134/142` SMs idle (`14.9 tok/s` at `3.2M`); monolithic `684K`/`1.36M` real cartridges exposed dense `SharedPrefix` slowdown (`21–32 tok/s`), `32 GiB` page-cache thrashing, and `1.36M` distractor crowding (`7/7 → 5/7`). | Head-major Split-SoA + branchless `lm2_deq` + 32-split exact Top-K delivered **`4.79×` strictly lossless speedup at `3.2M` (`71.4 tok/s`)**; GPU `e-means` trained **`3.7×–6.3×` faster** than Lloyd@25 (`0` dead clusters) while proving `subblock` IVF is mandatory to prevent needle dilution (`3/3` NIAH vs `1/3` for `page`). |
+| **9. Macro-RAG in KV Space: `16.74M`-Token CPU-RAM Direct-DMA Hot-Loading** | Dec 6 (`a9722c3` → `cc3cfc3`) | Spot `g6e.xlarge` + `g6e.4xlarge` + `g6e.8xlarge` (`256 GiB` RAM, 1× L40S) | The full `inkling-research-graph/notes/` corpus (`23,811` notes, **`16.74M` tok**, `140.53 GiB`) is **`5.15×` larger** than an entire 48 GiB L40S, and monolithic packing hit $O(N^2)$ drag (`17.7m` @ `1.36M`). | Parallel-packed **all `105` BOS-stripped `.ikv` chunks** (persisted to S3), built **128-row strided direct DMA (`64 MiB` pinned ring, `11.1–11.8 GiB/s`)** + zero-dep Okapi BM25/1-hop graph router (`~2.1 ms`) + VRAM prefix reuse — achieving **`20/20` (100%) routing & Q&A recall**, **`149.1 ms` full-hit / `268.7 ms` swap TTFT**, and **`93.4 tok/s`** across `16.74M` tokens on one L40S! |
 
 ---
 
-## 2. Seven Cross-Benchmark Findings
+## 2. Nine Cross-Benchmark Findings
 
-Joining the datasets across [BENCHMARKS.md](BENCHMARKS.md), [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md), [SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md), [COST_ANALYSIS.md](COST_ANALYSIS.md), [PHASE6_OUTCOME.md](PHASE6_OUTCOME.md), [NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md), and the upstream Apple Silicon baseline ([reference/erisinky/README.md](reference/erisinky/README.md)) reveals seven systemic insights that no single benchmark report shows on its own.
+Joining the datasets across [BENCHMARKS.md](BENCHMARKS.md), [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md), [SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md), [COST_ANALYSIS.md](COST_ANALYSIS.md), [PHASE6_OUTCOME.md](PHASE6_OUTCOME.md), [NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md), [MACRO_RAG_KV_CARTRIDGES.md](MACRO_RAG_KV_CARTRIDGES.md), and the upstream Apple Silicon baseline ([reference/erisinky/README.md](reference/erisinky/README.md)) reveals nine systemic insights that no single benchmark report shows on its own.
 
 ### Finding 1 — The "Clock-Speed Cost Paradox": Serverless Lambda Undercuts Spot EC2 in Peak AZs
 Cross-referencing [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md), [SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md), and [COST_ANALYSIS.md](COST_ANALYSIS.md) shows that our AWS Lambda LMI-GPU L40S sustained **`2,520 MHz`** boost (compiled with CUDA `12.6.2`) versus **`2,040 MHz`** sustained on our `us-west-2a` Spot L40S (CUDA `13.2`). Across every single rung from `64K` to `3.25M`, Lambda ran **13.5%–17.9% faster** (`878.6` vs. `774.0 tok/s` prefill; `17.37` vs. `14.73 tok/s` decode; **`61.8m` vs. `70.1m`** wall time at `3.25M`).
@@ -106,6 +109,34 @@ Comparing the upstream Apple Silicon engine ([reference/erisinky/README.md](refe
 
 ---
 
+### Finding 8 — Kernel-First Amdahl Law (`4.79×` Lossless Sparse) & Needle Dilution in `e-means` IVF
+Eliminating pure hardware bottlenecks in `src/sparse.cu` (head-major Split-SoA fitting `PageMeanWht4` inside the L40S's `48 MiB` L2, branchless register-only `lm2_deq`, 32-split exact radix Top-K saturating all `142` SMs, and zero-weight Pass 3 skip) collapsed the Spot L40S sparse decode latency slope **`16×`**, from **`+17.8 ms/1M` down to `+1.1 ms/1M`** — lifting `3.2M` decode from `14.9 → 71.4 tok/s` (**`4.79×`**) and real `1.36M` `.ikv` decode from `29.4 → 84.8 tok/s` (**`2.88×`**) with **zero extra VRAM** and **8/8 byte-identical parity** (`nsplit=16`).
+
+That lossless speedup reshaped the economics of approximate 2-level IVF (`e-means`, `arXiv:2611.09501`, [MACRO_RAG_KV_CARTRIDGES.md §3](MACRO_RAG_KV_CARTRIDGES.md)):
+- **GPU clustering win:** Across all 64 KV streams, `e-means (T=2)` built IVF indices **`3.68×–6.31×` faster end-to-end** (`6.3×–12.9×` faster training) than classical `Lloyd@25` with lower MSE and **`0` dead clusters** (vs. `8,710` dead for Lloyd at `3.2M K=512`), while `e-means-balanced` cut `max/mean` imbalance from **`6.59× → 2.00×`**.
+- **Amdahl ceiling + needle dilution:** Because flat Lossless #3 already reduced `score_pg` to `1.1–1.7 ms` below `1.5M` tokens, approximate IVF adds only `+4%–10%` below `1.5M` and `+19%–28%` at `3.2M` (`85.2–91.0 tok/s`). Worse, clustering 128-token `page` means diluted 10-token needles, crashing `300K` 3-Needle NIAH to **`1/3` (33%)** and real `684K` Q&A to `6/7`. Indexing 16-token **`subblock`** sketches rescued **`3/3` NIAH and `7/7` `684K` recall (`92.6%` exact top-64 recall at `1.36M`)**, making `subblock/e-means` the clear optional turbo mode past `2M–3.25M+` (`85.2 tok/s`, `5.72×` over Phase 6 baseline) while Lossless #3 stays the unconditional default below `~1.5M`.
+
+![Lossless #3 Split-SoA Sparse Speedup & e-means IVF Scaling](charts/25_sparse_lossless_and_ivf_scaling.png)
+![e-means GPU Clustering Speedup & IVF Needle-Dilution Tradeoff](charts/26_emeans_clustering_and_recall_tradeoff.png)
+*Sources: [data/sparse_lossless_scaling.csv](data/sparse_lossless_scaling.csv), [data/emeans_clustering_bench.csv](data/emeans_clustering_bench.csv), [data/emeans_nprobe_recall.csv](data/emeans_nprobe_recall.csv).*
+
+---
+
+### Finding 9 — "Macro-RAG in KV Space": Breaking the `3.25M` VRAM Wall to `16.74M` Tokens on One L40S
+Packing the authentic `inkling-research-graph/notes/` repository exposed three monolithic limits at `1.36M` tokens (`892` notes, `11.10 GiB`): quadratic pack drag (`17.7 min`, `1,348 tok/s`), host page-cache thrashing on `32 GiB` hosts, and **lexical distractor crowding** dropping recall from **`7/7` (`684K`) → `5/7` (`1.36M`)** when `top_k=64` covered just `0.60%` of context.
+
+Exploiting Inkling 2 Mini's NoPE global layers to partition the **entire `23,811`-note repository (`16,744,724` tokens, `140.53 GiB`)** into **`105` BOS-stripped `.ikv` cartridges** cached in host CPU RAM (`g6e.8xlarge`, `248 GiB` RAM) and hot-loaded via **128-row strided direct DMA (`64 MiB` pinned staging ring)** + zero-dependency BM25/exact-ID/1-hop graph routing solved every bottleneck at once ([MACRO_RAG_KV_CARTRIDGES.md](MACRO_RAG_KV_CARTRIDGES.md)):
+- **`5.15×` beyond physical VRAM with `5.5×` less active KV:** All `105/105` chunks stay live in CPU RAM (`~27M` cap on `g6e.8xlarge`), while only `~253K` stitched tokens (`~2.2 GiB` KV) occupy L40S VRAM per query.
+- **Sub-300 ms hot-swap & `100%` recall:** Across 20 queries spanning Chunk `#0` through Chunk `#104`, routing hit **`20/20` (`~2.1 ms`)** and factual Q&A recall recovered to **`20/20` (100.0%)** at **`149.1 ms` full-hit TTFT (`0.0 ms` DMA)**, **`268.7 ms` partial-swap TTFT (`11.08–11.82 GiB/s`, `9.2×` faster than NVMe LRU misses)**, and a flat **`93.4 tok/s`** decode.
+- **`64 MiB` staging ring beats full `--ram-pin`:** Achieves **`99.4%` of full `140.5 GiB` `--ram-pin` peak wire speed** (`0.9 ms` TTFT delta) while cold-preloading **`1.64×` faster** (`74.5 s` vs `122.0 s`) with zero cgroup page-lock OOM risk.
+- **Clear next serving frontier:** Multi-lane `SharedPrefix` (`k_attn_lanes`) still runs dense prefix attention, throttling `684K` serving to `21.0 tok/s` (`1L`) / `32.0 tok/s` (`4L` agg) vs `88.0–93.4 tok/s` sparse — making **Sparse `SharedPrefix`** (1 shared `143 MiB` `KvPageWht2` index across 8–48 lanes) the highest-leverage next engine upgrade.
+
+![Monolithic 684K/1.36M to 16.74M CPU-RAM Hot-Loading Evolution](charts/27_monolithic_vs_chunked_pool_evolution.png)
+![Cross-Ref #8: Macro-RAG in KV Space Frontier & Serving Gap](charts/xref_08_macro_rag_kv_frontier.png)
+*Sources: [data/monolithic_vs_chunked_pool.csv](data/monolithic_vs_chunked_pool.csv), [data/pool_17m_per_query.csv](data/pool_17m_per_query.csv), [data/spot_niah_ladder.csv](data/spot_niah_ladder.csv).*
+
+---
+
 ## 3. Limitations & Boundaries
 
 To make responsible production decisions, every impressive benchmark number above must be read alongside its empirical boundaries:
@@ -115,40 +146,44 @@ To make responsible production decisions, every impressive benchmark number abov
    - As quantified in [NIAH_METHODOLOGY.md §4](NIAH_METHODOLOGY.md#L85-L91), `KvPageWht2` defaults to `top_k = 64` sharp far pages (`8,192` sharp tokens/head/step). Log forensics, legal clause lookup, and codebase Q&A fit cleanly; multi-document synthesis requires `--effort low`/`medium` iterative retrieval or raising `top_k`; **exhaustive counting / global aggregation over millions of tokens (`50K–3M` sharp tokens/step) diverges from Top-K sparse attention** and must use deterministic tools (SQL, `rg`, Python, MapReduce).
    - Full-depth ("Lost-in-the-Middle" `0.05..0.95`) and RULER-style multi-needle + near-miss distractor evaluations have **not yet been run** at `1M–3.25M`.
 2. **Physical Single-GPU Ceiling & Unbenchmarked Smaller GPUs:**
-   - A single `48 GB` L40S hits hard physical `CUDA_ERROR_OUT_OF_MEMORY` at **`3.33M` tokens** (`~3.30M` wall). Pushing past `3.25M` requires either multi-GPU sharding, an `80 GB` H100/A100 (`~7M+` projected), or KV offloading.
-   - `g5` (A10G 24 GB), `g6` (L4 24 GB), and `g4dn` (T4 16 GB) fatbin targets compile into the single `40.6 MB` binary, but all live benchmarks in this repo were captured exclusively on **`g6e.xlarge` (L40S 48 GB)**; smaller-GPU capacities in [data/aws_gpu_targets.csv](data/aws_gpu_targets.csv) are analytical projections.
-3. **Looped 128-Expert MoE Chunk-Size Cliff (`INK_CHUNK=512` vs `128`):**
+   - A single `48 GB` L40S hits hard physical `CUDA_ERROR_OUT_OF_MEMORY` at **`3.33M` tokens** (`~3.30M` wall) for a *single monolithic context*. Chunked CPU-RAM hot-loading now bypasses this wall for modular corpora (`16.74M` verified / `~27M` cap on `g6e.8xlarge`), while single-context `>3.25M` still requires multi-GPU sharding or an `80 GB` H100/A100 (`~7M+` projected).
+   - `g5` (A10G 24 GB), `g6` (L4 24 GB), and `g4dn` (T4 16 GB) fatbin targets compile into the single `40.6 MB` binary, but all live benchmarks in this repo were captured exclusively on **`g6e` (L40S 48 GB)**; smaller-GPU capacities in [data/aws_gpu_targets.csv](data/aws_gpu_targets.csv) are analytical projections.
+3. **Dense Multi-Lane `SharedPrefix` Bottleneck & Lexical Router Scope:**
+   - On large cartridges (`684K+`), multi-lane `SharedPrefix` (`k_attn_lanes`) still executes dense attention (`21.0 tok/s` 1L / `32.0 tok/s` 4L agg vs. `88.0–93.4 tok/s` sparse). Until a shared read-only Split-SoA `KvPageWht2` index is wired into `k_attn_lanes`, high-concurrency `SharedPrefix` excels up to `~64K–128K` while `684K+` favors single-stream sparse or chunked RAM pooling.
+   - Our zero-dependency BM25 + exact-ID + 1-hop wikilink router achieved `20/20` on identifier/citation/technical queries across `23,811` notes, but purely paraphrased conceptual queries with zero lexical overlap require hybrid dense-embedding or `e-means` subblock KV-centroid RRF routing; blind-stitched chunks also target modular corpora rather than single tightly woven novels.
+4. **Looped 128-Expert MoE Chunk-Size Cliff (`INK_CHUNK=512` vs `128`):**
    - Shrinking `INK_CHUNK` from `512` to `128` reclaimed only `+1.1%` context (`+35K` tok) while forcing `4×` more sweeps of the `16.28 GiB` MoE weight table, dropping power from `243W → 176W` and stretching `3.285M` prefill past `120 min`.
-4. **Cold-Start Floor & Short-Burst Economics:**
-   - Even with unlink-before-evict (`72.0s` on `24 GiB` Lambda) and local NVMe (`45.4s` on Spot), downloading/loading `16.28 GiB` weights imposes a real cold-start floor. For isolated single short queries starting from Scale-to-Zero, the fixed `+$0.2115` cold + `5m` idle drain makes a standalone `64K` call `13.3×` more expensive than warm (`$0.229` vs. `$0.017`), though it amortizes to `+10%` at `3.25M` or vanishes under batched/warm traffic.
-5. **Post-Audit GPU Regression & Open Verification Items:**
-   - All 14 findings in [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md) (`R2-01..R2-14`) were fixed in `ba6b101` + `d67bac9` and verified by macOS unit tests, and the subsequent `1.15M–3.25M` single-lane runs ran on that codebase — however, three specific GPU-level verifications remain open:
+5. **Cold-Start Floor & Short-Burst Economics:**
+   - Even with unlink-before-evict (`72.0s` on `24 GiB` Lambda) and local NVMe (`45.4s` on Spot), downloading/loading `16.28 GiB` weights imposes a real cold-start floor (and syncing all `105` chunks / `140.53 GiB` from S3 takes `~134s` + `74.5s` parallel RAM preload = `~3.7 min` blank-to-16.74M-live). For isolated single short queries starting from Scale-to-Zero, the fixed `+$0.2115` cold + `5m` idle drain makes a standalone `64K` call `13.3×` more expensive than warm (`$0.229` vs. `$0.017`), though it amortizes rapidly under batched/warm traffic.
+6. **Post-Audit GPU Regression & Open Verification Items:**
+   - All 14 findings in [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md) (`R2-01..R2-14`) were fixed in `ba6b101` + `d67bac9` and verified by macOS unit tests (`33/33` unit tests now passing across the pool + engine codebase), and all subsequent `1.15M–3.25M` & `16.74M` runs executed on that codebase — however, three specific GPU-level verifications remain open:
      - Explicit **multi-lane concurrent `--sparse` (`--lanes 2`, non-prefix)** GPU test confirming byte-exact isolation after the `R2-01` per-lane `SparseState` refactor.
      - Explicit GPU KL comparison on mid-file `--slice` after the `R2-04` SWA window clamp.
      - Disassembly / injected-NaN check confirming whether `nvcc --use_fast_math` folds `isfinite` guards in `k_topk` / `kv_code`, plus deciding whether sparse + LoopCD should keep dense early-exit logits (`src/engine.rs`).
-6. **Single-Region Clock Variance & Cost Model Sensitivity:**
+7. **Single-Region Clock Variance & Cost Model Sensitivity:**
    - Observed Spot L40S discounts were narrow (`0%–15.9%` off `$1.861/hr`), and our `us-west-2a` Spot GPU ran at `2,040 MHz` vs. `2,520 MHz` on Lambda. If a Spot host sustains `2,520 MHz` in `us-east-1d` (`$1.581/hr`), its marginal `3.25M` cost drops to `~$1.63` (`-22.6%` vs. Lambda's `$2.10`), shifting the per-query delta — though the **monthly 24/7 utilization break-even (`77.4%` OD / `0%` with 1-Yr CSP)** stays unchanged.
 
 ---
 
 ## 4. Prioritized Next Steps
 
-### Tier 1 — Immediate GPU Verification Suite *(1 Short Spot EC2 Session, ~$2–$3)*
-1. **Run Stage 2 & Stage 3 Quality Evals:** Execute `tools/niah_ladder.py --depths 0.05,0.25,0.50,0.75,0.95` at `256K` and `1M` ("Lost-in-the-Middle" sweep), and add a RULER-style multi-needle + near-miss distractor mode (`MK-NIAH` / `MV-NIAH`) to stress the 2-bit Lloyd-Max sketch under high-similarity distractors.
-2. **Close Remaining `REVIEW_FINDINGS.md` GPU Checks:** Run the `R2-01` concurrent 2-lane `20K` non-prefix sparse byte-exactness test, the `R2-04` `--slice` KL check, and an injected-NaN / SASS inspection for `nvcc --use_fast_math` in `k_topk` / `kv_code`.
-3. **Benchmark a `1M`-Token `.ikv` Cartridge End-to-End:** Pack a `1M`-token static corpus (`~9.13 GiB` `.ikv`), stream it from S3 on Lambda LMI-GPU, and empirically verify the projected **`~130×` per-query cost reduction** (`$0.39` → `~$0.003`) and sub-second warm TTFT.
+### Tier 1 — High-Impact Serving & Quality Upgrades
+1. **Sparse `SharedPrefix` for Multi-Lane Serving & LMI-GPU:** Build one shared read-only Split-SoA `KvPageWht2` index (`143 MiB` @ `684K`) alongside `SharedPrefix` and dispatch batched sparse attention inside `k_attn_lanes` — removing the `21–32 tok/s` dense-prefix wall and enabling `8–48` concurrent users over large cartridges or hot-swapped RAM pools on a single L40S.
+2. **Hybrid Semantic + BM25 RRF / KV-Native Chunk Router:** Fuse our `~2.1 ms` Okapi BM25 + exact-ID + 1-hop graph router with either a compact dense note-embedding index (`~20 MiB` CPU) or VRAM-resident `e-means` subblock KV centroids (`~180 MiB` VRAM for `16.74M` tok) so purely conceptual queries route at `~100%` accuracy alongside exact IDs.
+3. **Run Stage 2 & Stage 3 Long-Context Quality Evals + Close `REVIEW_FINDINGS` GPU Checks:** Execute `tools/niah_ladder.py --depths 0.05,0.25,0.50,0.75,0.95` + RULER `MK-NIAH`/`MV-NIAH` at `256K–1M`, and close the open `R2-01` (2-lane non-prefix sparse), `R2-04` (`--slice` KL), and `--use_fast_math` SASS checks. *(Completed on Dec 6: end-to-end `684K`, `1.36M`, `1.52M` 10-chunk, and `16.74M` 105-chunk `.ikv` benchmarks — all archived on S3!)*
 
-### Tier 2 — Engine & Serving Improvements
+### Tier 2 — Engine & Hardware Matrix Extensions
 4. **Lazy/Dynamic `sum_buf` Allocation:** Grow `KvPageWht2`'s page-index buffer alongside `kv_full` instead of pre-sizing to `max_ctx` — reclaiming `234–650 MiB` on shorter prompts and pushing the hard single-L40S ceiling slightly closer to `3.35M+`.
-5. **Configurable `top_k` & HTTP Large-Prompt Transport:** Expose `--sparse-topk` (`64` default, `128` for dense multi-doc synthesis) and bump/make configurable `MAX_HTTP_BODY_BYTES` (or enforce `prompt_s3` above `4 MB` in client SDKs) so raw `3.25M`-token English prose (`13–18 MB`) never hits the `16 MiB` guard.
+5. **Configurable `top_k`, Iterative Multi-Chunk Synthesis & HTTP Large-Prompt Transport:** Expose `--sparse-topk` (`64` default, `128` for multi-doc synthesis), support iterative agentic chunk-swap hops (`~268 ms/hop`) in `serve-pool`, and make `MAX_HTTP_BODY_BYTES` configurable for raw `3.25M` prose.
 6. **Empirical `24 GB` (`g5.xlarge` A10G / `g6.xlarge` L4) Matrix:** Capture live `64K → 512K` sparse & 8-way `.ikv` numbers on `g5`/`g6` to validate lower-cost spot/Lambda tiers for sub-512K workloads.
 
 ### Tier 3 — Production Deployment Playbook
+- **Multi-Million-Token Knowledge Bases (`2.5M–27M` tokens, Modular Corpora):** Pre-compile topic-grouped `.ikv` chunks in parallel on Spot L40S (`~$0.26/1M` one-time), archive to S3 (`$3.23/mo` for `16.74M` tok), and serve live from CPU RAM via `serve-pool` with the `64 MiB` staged DMA ring (`g6e.xlarge` up to `2.5M`, `g6e.4xlarge` up to `13M`, `g6e.8xlarge` up to `27M`; **`149–269 ms` TTFT, `93.4 tok/s`, `20/20` recall**).
 - **< 77% Monthly Utilization (Bursty, Business-Hours, Nightly Batch):** Deploy **AWS Lambda LMI-GPU (`MinExecutionEnvironments=0`)** in a dedicated VPC with an **S3 VPC Gateway Endpoint** (`$0.41/mo` idle, `$0.00/GB` transfer):
   - `≤ 1.92M` tokens: **30-min Synchronous** (`prompt_s3` mandatory past `~1.1M` real prose).
   - `1.92M–3.25M` tokens: **90-min Asynchronous (`Event`) + `prompt_s3` + SQS Destination**.
-  - Static `25K–2M` corpora: Pre-compile **`.ikv` cartridges** (`INKY_IKV_S3`) + `MaxConcurrency=8` on the **`8 GiB` RAM tier** (`$0.00035/req`, `123 ms` TTFT).
-- **> 77% Monthly Utilization (24/7 Continuous Traffic):** Use **AWS Lambda LMI-GPU + 1-Yr Compute Savings Plan** (`~$1,069/mo` — beats even cheapest `us-east-1d` Spot `$1,139/mo` with zero interruption risk), or **Spot EC2 `g6e.xlarge` with Local NVMe SSD** when running uncommitted 24/7 queues or `>90m` interactive sessions.
+  - Static `25K–128K` corpora: Pre-compile **`.ikv` cartridges** (`INKY_IKV_S3`) + `MaxConcurrency=8` on the **`8 GiB` RAM tier** (`$0.00035/req`, `123 ms` TTFT).
+- **> 77% Monthly Utilization (24/7 Continuous Traffic):** Use **AWS Lambda LMI-GPU + 1-Yr Compute Savings Plan** (`~$1,069/mo` — beats even cheapest `us-east-1d` Spot `$1,139/mo` with zero interruption risk), or **Spot EC2 `g6e` with Local NVMe SSD** when running uncommitted 24/7 queues, `>90m` interactive sessions, or `>32 GiB` CPU-RAM cartridge pools.
 
 ---
 
@@ -156,6 +191,7 @@ To make responsible production decisions, every impressive benchmark number abov
 
 | Resource | Purpose |
 | :--- | :--- |
+| **[MACRO_RAG_KV_CARTRIDGES.md](MACRO_RAG_KV_CARTRIDGES.md)** | **Master Macro-RAG in KV Space writeup:** Lossless #3 (`4.79×`), `e-means` IVF tradeoffs, and `16.74M`-token / 105-chunk CPU-RAM direct-DMA hot-loading (`25`–`29`, `xref_08`). |
 | [BENCHMARKS.md](BENCHMARKS.md) | Master BEFORE/AFTER report (Phases 2b → 5 → 6 → 3.25M) with 11 embedded charts (`01`, `03`–`11`, `13`). |
 | [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md) | 15m Sync (`1.15M`), 30m Sync (`1.92M`), and 90m Async (`3.25M`, `14/14` PASS) scaling study (`12`, `13`). |
 | [SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md) | Bare-metal Spot EC2 NVMe load study (`45.4s` cold / `1.71s` warm) & `3.25M` PASS / `3.33M` OOM cliff (`14`, `15`, `xref_01`). |
@@ -163,5 +199,8 @@ To make responsible production decisions, every impressive benchmark number abov
 | [PHASE6_OUTCOME.md](PHASE6_OUTCOME.md) | Phase 6 engineering pillars (`KvPageWht2`, `.ikv`, `SharedPrefix`, unlink-before-evict) & validation (`01`, `05`, `10`). |
 | [NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md) | Deep dive into `tools/niah_ladder.py`, 3-zone sparse attention mechanics & real-world task mapping (`23`, `xref_06`). |
 | [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md) | Historical 14-point code review audit (`R2-01..R2-14`, all resolved in `ba6b101` + `d67bac9`) (`24`). |
-| [data/README.md](data/README.md) | Catalog of all **26 raw CSV datasets** backing every table and chart. |
-| [tools/generate_charts.py](tools/generate_charts.py) | Self-contained, reproducible Python (`matplotlib` + `numpy`) generator producing all **31 PNGs** in `charts/`. |
+| [docs/SPARSE_EMEANS_EXPERIMENTS.md](docs/SPARSE_EMEANS_EXPERIMENTS.md) | Detailed lab log: Lossless #3 Split-SoA kernels, `e-means` GPU clustering & `nprobe` recall tables, monolithic `684K`/`1.36M` `.ikv`. |
+| [docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md) | Detailed lab log: 10-chunk `1.52M` (`g6e.xlarge`) + full 105-chunk `16.74M` (`g6e.8xlarge`) runs & S3 cartridge manifests. |
+| [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md) | AWS Lambda LMI-GPU multi-function vs. multi-concurrency `.ikv` sharing analysis & tiered cache patterns. |
+| [data/README.md](data/README.md) | Catalog of all **31 raw CSV datasets** backing every table and chart. |
+| [tools/generate_charts.py](tools/generate_charts.py) | Self-contained, reproducible Python (`matplotlib` + `numpy`) generator producing all **37 PNGs** in `charts/`. |

@@ -2,7 +2,7 @@
 
 A zero-dependency (only `libc = "0.2"`) hand-fused **Rust + CUDA** inference engine for Thinking Machines' **Inkling 2 Mini** (`inkling2_loop`, 26.4B total / 3.4B active looped MoE), ported from [Eriskii/erisinky](https://github.com/Eriskii/erisinky) (Rust + Metal 4) to NVIDIA GPUs with **multi-arch spot EC2 optionality**, **Inkling IKV `WHT-KV4` 3.76× KV compression**, **Sparse Paged `KvPageWht2` 256K–512K+ context**, **position-free `.ikv` context cartridges**, **zero-copy multi-lane SharedPrefix cascade attention**, and **AWS Lambda Managed Instances (GPU)** as the deployment target.
 
-> **Executive Summary & Full Benchmarks (Phases 2b -> 5 -> 6 -> 3.25M, Spot EC2 L40S + Live AWS Lambda Managed Instances GPU):** Start with **[EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md)** for the cohesive narrative, cross-benchmark synthesis charts, limitations & next steps, or dive into **[BENCHMARKS.md](BENCHMARKS.md)**, **[Phase 6 Outcome](PHASE6_OUTCOME.md)**, **[3.25M AWS Lambda Max-Context Report](LAMBDA_MAX_CONTEXT.md)**, **[3.25M Spot EC2 NVMe Max-Context Report](SPOT_MAX_CONTEXT.md)**, **[NIAH Methodology & Real-World Mapping](NIAH_METHODOLOGY.md)**, **[End-to-End AWS Cost Analysis](COST_ANALYSIS.md)**, and raw datasets in **[data/](data/README.md)**.
+> **Executive Summary & Full Benchmarks (Phases 2b -> 5 -> 6 -> 3.25M -> 16.74M, Spot EC2 L40S + `g6e.8xlarge` + Live AWS Lambda Managed Instances GPU):** Start with **[EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md)** for the cohesive narrative, 9 cross-benchmark synthesis findings, limitations & next steps, or dive into **[Macro-RAG in KV Space (16.74M CPU-RAM Hot-Loading + Lossless #3 + `e-means` IVF)](MACRO_RAG_KV_CARTRIDGES.md)**, **[BENCHMARKS.md](BENCHMARKS.md)**, **[Phase 6 Outcome](PHASE6_OUTCOME.md)**, **[3.25M AWS Lambda Max-Context Report](LAMBDA_MAX_CONTEXT.md)**, **[3.25M Spot EC2 NVMe Max-Context Report](SPOT_MAX_CONTEXT.md)**, **[NIAH Methodology & Real-World Mapping](NIAH_METHODOLOGY.md)**, **[End-to-End AWS Cost Analysis](COST_ANALYSIS.md)**, and raw datasets in **[data/](data/README.md)**.
 
 ## Headline Numbers (NVIDIA L40S `g6e.xlarge`)
 
@@ -14,7 +14,8 @@ A zero-dependency (only `libc = "0.2"`) hand-fused **Rust + CUDA** inference eng
 | **256K Sparse `KvPageWht2` (Spot EC2)** | — | *(n/a)* | **`1,847 tok/s`** pf / **`71.25 tok/s`** dec (`2.16 GiB` VRAM) | **NIAH PASS** @ 240K tokens! |
 | **512K Sparse `KvPageWht2` (Spot EC2)** | — | *(n/a)* | **`1,689 tok/s`** pf / **`55.04 tok/s`** dec (`4.25 GiB` VRAM) | **NIAH PASS** @ 476K tokens on 1 GPU! |
 | **1.92M Sync / 3.25M Async (AWS Lambda GPU)** | — | *(n/a)* | **`879 tok/s`** pf / **`17.37 tok/s`** dec (`61.8m` 90m async); **`1,140` / `26.57`** (`1.92M` 30m sync) | **14/14 NIAH PASS** (`12` rungs, `99.4%` VRAM, `99.3 GiB` FP16 equiv.)! |
-| **3.25M Sparse `KvPageWht2` (Spot EC2 L40S)** | — | *(n/a)* | **`774 tok/s`** pf / **`14.73 tok/s`** dec (`27.02 GiB`, **`99.4%` VRAM**) | **9/9 NIAH PASS** (`99.3 GiB` FP16 equiv., `3.33M` OOM cliff)! |
+| **3.25M Sparse `KvPageWht2` (Spot EC2 L40S)** | — | `14.9 tok/s` *(P6 3.2M)* | **`71.4 tok/s`** Lossless #3 / **`85.2 tok/s`** Subblock IVF (`99.4%` VRAM) | **4.79× strictly lossless** (`5.72×` IVF), **9/9 NIAH PASS**! |
+| **16.74M Chunked `.ikv` CPU-RAM Pool (1× L40S)** | — | *(3.25M VRAM wall)* | **`149–269 ms` TTFT** · **`93.4 tok/s`** (`105` chunks, `140.5 GiB` RAM) | **`5.15×` VRAM wall**, **20/20 (100%)** routing & Q&A recall! |
 | **25K Codebase TTFT (`.ikv` Cartridge)** | — | `~10.7s` raw prefill | **`162.8 ms`** EC2 / **`123.4 ms` AWS Lambda** (`8 GiB`) | **65.5×–86.4× faster TTFT**, byte-exact |
 | **8-Way Concurrent over 25K `.ikv` (Lambda)** | — | *(n/a)* | **`207.51 tok/s`** srv, **`102–827 ms` TTFT**, **8/8 PASS** | **`202K` eff. tok**, **8× less prefix KV VRAM** |
 | **8-Way Concurrent Short (AWS Lambda GPU)** | — | `~119 tok/s` srv (`10.23s` wall) | **`253.82 tok/s`** srv (`5.60s` wall, WHT-KV4) | **2.13× server / 1.83× client** |
@@ -155,30 +156,36 @@ src/cuda.rs              Zero-dependency CUDA Driver API (libcuda.so) + Events +
 src/kernels.cu           Fused B=1 decode CUDA kernels (Q4_K/Q6_K/Q8_0/Q5_0/BF16, WHT-KV4, LoopCD, dynamic-pos Graph)
 src/prefill.cu           Batched WMMA Tensor-Core prefill (GM_BN=64 GEMM, k_attn_wmma + SharedPrefix cascade, k_mix_b)
 src/batch.cu             Continuous-batched B=2..16 decode (k_mv_b, k_attn_lanes cascade, zero-spill MoE, k_kv_slice_copy)
-src/sparse.cu            Phase 6 Sparse Paged KvPageWht2 256K-1M+ attention (416 B index cards, radix Top-K, split-K + linear prefill)
+src/sparse.cu            Lossless #3 Split-SoA Sparse KvPageWht2 attention (4.79x @ 3.2M, branchless lm2_deq, 32-split Top-K)
+src/emeans.cu            GPU e-means (arXiv:2611.09501) + e-means-balanced + Lloyd@25 & 2-level IVF kernels
+src/emeans.rs            Rust driver for 64-stream IVF clustering, cluster-folded Pass 3 & bench-emeans
+src/cartridge_pool.rs    Zero-dep Okapi BM25 + exact-ID + 1-hop graph router, 8-thread RAM preload & VRAM prefix reuse
 src/all_kernels.cu       Single nvcc translation unit
 src/ikv.rs               Position-free IKV1 context cartridges (8-tok BOS-strip, save/load, S3 s5cmd download)
-src/engine.rs            VRAM weight streaming, lazy KV growth, Sparse KvPageWht2, .ikv mount/extract, SharedPrefix & Graphs
+src/engine.rs            VRAM weight streaming, 128-row strided direct DMA, Sparse KvPageWht2, .ikv, SharedPrefix & Graphs
 src/lanes.rs             Continuous-batched multi-lane GPU scheduler (up to 48 concurrent lanes, zero-copy prefix, unlink-before-evict)
 src/lambda.rs            Zero-dep AWS Lambda Runtime API (multi-concurrency + INKY_IKV_S3) + OpenAI-compatible HTTP server
 src/gguf.rs              Zero-copy mmapped GGUF parser with cgroup-aware backing release
 src/tokenizer.rs         Byte-level BPE + GPT-4o pre-tokenizer (matches llama-tokenize token-for-token)
 src/sampler.rs           Softcap + top-k + temp + top-p + LoopCD (static & entropy-adaptive) + GPU candidate sampling
 src/session.rs           Session context management, .ikv mounting/hybrid slicing, chunked prefill & decode loop
-src/main.rs              CLI: info, run, chat, pack, bench, bench-lanes, serve, lambda, check, prof, debug
-deploy/Dockerfile.lambda Multi-stage ~40.5 MB compressed CUDA OCI container for AWS Lambda Managed Instances
+src/main.rs              CLI: info, run, chat, pack, bench, bench-lanes, bench-emeans, bench-pool, serve, serve-pool, lambda, check, prof
+deploy/Dockerfile.lambda Multi-stage ~40.6 MB compressed CUDA OCI container for AWS Lambda Managed Instances
 deploy/lambda/           Dedicated-VPC LMI-GPU deploy.sh & destroy.sh (Scale-to-Zero, SigV4 AcceleratorConfig, --ikv-s3, --sparse)
 deploy/ec2/              Dedicated-VPC Spot GPU launch.sh, terminate.sh, vpc.sh, user-data.sh (8h auto-terminate)
-EXECUTIVE_SUMMARY.md     Cohesive narrative, cross-benchmark synthesis charts (xref_01..07), limitations & next steps
+EXECUTIVE_SUMMARY.md     Cohesive narrative, 9 cross-benchmark synthesis charts (xref_01..08), limitations & next steps
+MACRO_RAG_KV_CARTRIDGES.md Lossless #3 (4.79x), e-means IVF tradeoffs & 16.74M-token (105-chunk) CPU-RAM hot-loading report
 BENCHMARKS.md            Complete BEFORE & AFTER (Phases 2b, 5, 6) Spot EC2 and AWS Lambda LMI-GPU benchmark report
 PHASE6_OUTCOME.md        Phase 6 engineering write-up: 512K KvPageWht2, .ikv cartridges & live Lambda SharedPrefix
 LAMBDA_MAX_CONTEXT.md    1.92M (30m sync) & 3.25M (90m async, 99.4% VRAM) AWS Lambda LMI-GPU NIAH ladder & scaling laws
 SPOT_MAX_CONTEXT.md      3.25M Spot EC2 L40S + local NVMe SSD NIAH ladder, 99.41% VRAM saturation & 3.33M OOM cliff
 NIAH_METHODOLOGY.md      Technical guide to tools/niah_ladder.py, sparse KvPageWht2 mechanics & real-world task mapping
 COST_ANALYSIS.md         End-to-end AWS cost model (Lambda LMI-GPU vs Spot EC2, 64K-3.25M, .ikv, S3, SQS & networking)
-data/                    26 canonical CSV datasets backing every table and chart (see data/README.md)
-charts/                  31 reproducible 200-DPI PNG charts (24 per-table + 7 cross-benchmark synthesis charts)
+docs/                    Detailed experiment logs (SPARSE_EMEANS, CHUNKED_RAM_HOTLOAD, LMI_GPU_CARTRIDGE_SHARING)
+data/                    31 canonical CSV datasets backing every table and chart (see data/README.md)
+charts/                  37 reproducible 200-DPI PNG charts (29 per-topic + 8 cross-benchmark synthesis charts)
 tools/generate_charts.py Reproducible Python (matplotlib/numpy) chart generator (`uv run tools/generate_charts.py`)
+tools/chunk_corpus.py    Topic-coherent corpus partitioner & parallel .ikv manifest builder
 tools/niah_ladder.py     Incremental NIAH context-scaling harness (--target lambda|http|cli, auto prompt_s3 staging)
 ```
 

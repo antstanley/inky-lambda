@@ -1,0 +1,9 @@
+context_label,context_tokens,workload_type,baseline_ms,baseline_toks,lossless3_ms,lossless3_toks,lossless3_score_pg_ms,lossless3_attn_ms,lossless3_speedup,emeans_page_p32_ms,emeans_page_p32_toks,emeans_subblock_p32_ms,emeans_subblock_p32_toks,notes
+256K,262144,Synthetic (prof),14.754,67.8,10.758,93.0,0.40,1.90,1.37,,,,,Exact parity
+512K,524288,Synthetic (prof),19.379,51.6,11.176,89.5,0.73,2.00,1.73,,,,,Exact parity
+684K,683959,Real .ikv,22.031,45.39,11.405,88.01,1.092,2.358,1.94,10.919,92.31,11.381,88.89,8/8 byte-identical #3 (nsplit=16)
+1.0M,1048576,Synthetic (prof),28.701,34.8,12.061,82.9,1.40,2.10,2.38,,,,,Exact parity
+1.36M,1362495,Real .ikv,33.967,29.44,11.811,84.81,1.679,2.125,2.88,10.861,93.70,11.588,88.37,787x TTFT vs raw prefill
+2.0M,2097152,Synthetic (prof),47.447,21.1,13.807,72.4,2.63,2.20,3.44,,,,,Exact parity
+3.2M (nsplit=16),3200000,Synthetic (prof),67.153,14.9,15.626,64.0,3.19,3.70,4.30,,,,,nsplit=16 exact radix merge
+3.2M (nsplit=32),3200000,Synthetic (prof/ivf),67.153,14.9,14.009,71.4,3.28,2.74,4.79,10.995,91.0,11.741,85.2,K=512 IVF; slope +17.8 -> +1.1 ms/1M
