@@ -317,13 +317,15 @@ $$\rho(N_{\text{act}}) = \frac{128 \cdot \text{top\_k} + 1{,}024}{N_{\text{act}}
 
 **Rule of thumb:** Keep $N_{\text{act}} \le 320\text{K}$ (`k = 2`, $\rho \ge 2.9\%$) for single-turn factual lookup (`100%` recall). When a task requires simultaneous synthesis across `k = 3..4` chunks (`~500K–650K`), either raise `--sparse-topk` proportionally (`64 → 128`) or execute an iterative multi-hop swap loop (`~268 ms` per hop).
 
-### 6.6 Router Scaling Envelope ($D$ Documents & $V$ Vocabulary Terms)
+### 6.6 Router Scaling Envelope ($D$ Documents & $V$ Vocabulary Terms) — Upgraded via Router v2 (`IRX1`)
 
-In [src/cartridge_pool.rs](src/cartridge_pool.rs#L331-L397), exact filename/ID stem matching runs in **$O(|q|)$** (`< 0.01 ms` regardless of $D$), while Okapi BM25 traverses posting lists in **$O(\sum_{t \in q} \text{df}(t))$** (empirical slope: **`~0.088 ms` route** and **`~14 ms` startup build per `1,000` notes**):
-* **`1,020` notes (`1.52M` tok):** `0.25 ms` route (`0.09%` of TTFT), `22.7 ms` index build.
-* **`23,811` notes (`16.74M` tok):** `2.10 ms` route (`0.78%` of TTFT), `340.6 ms` index build.
-* **`100K` notes (`~70M` tok):** `~8.8 ms` route (`~3.2%` of TTFT), `~1.4 s` build — still negligible.
-* **`250K–1M` notes (`175M–700M` tok):** Raw posting traversal reaches `~22–88 ms`; switching to **Block-Max WAND** or a **2-stage chunk-level → note-level BM25** brings routing right back below `5 ms` even at `1M+` documents.
+In legacy `ChunkRouter` ([src/cartridge_pool.rs](src/cartridge_pool.rs#L331-L397)), exact filename/ID stem matching ran in **$O(|q|)$**, while manifest-excerpt BM25 required rebuilding from `14.6 MiB` JSON (`340–409 ms` at `23,811` notes) and missed deep-body facts past 700 chars. **Router v2 (`src/router_v2.rs` + pure-Rust `src/blake3.rs`, full writeup in [docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md))** replaces cold JSON rebuilds with a **BLAKE3-verified binary `IRX1` index (`router.idx`, `30.77 MiB`, `61,024` char-bounded passages)** and adds symmetric `camelCase` matching, line-level `index.md` hub credit, and `u128` uncovered-term complementary multi-chunk selection:
+* **Cold startup & freshness:** `173.8 ms` zero-JSON binary load + BLAKE3 verification (**`2.35×` faster** than `manifest.json` `409.1 ms`, **`24.2×` faster** than cold `.md` build `4,213 ms`) + **`0.8 ms`** live header-hash check across all `105/105` `.ikv` files.
+* **Complex zero-filename 30-query live L40S evaluation (`eval/pool_queries_17m_complex.json`, `16.74M` tokens):** Lifts live end-to-end Q&A recall from **`18/30` (60.0%, Legacy `k=1`)** and **`25/30` (83.3%, Legacy `k=2`)** to **`28/30` (93.3%; `100%` conditional accuracy on every routed query, including 5/6 two-hop cross-chunk synthesis queries)** while cutting active VRAM context **`-30.2%`** (`280.5K` vs. `402.0K`), cutting average TTFT **`-23.8%`** (`292.2 ms` vs. `383.6 ms`), and keeping `20/20` (`100%`) baseline regression parity at **`0.02 ms`** Tier-0 routing!
+* **Beyond `250K–1M+` notes (`175M–700M` tok):** Raw posting traversal reaches `~22–88 ms`; switching to **Block-Max WAND** or a **2-stage chunk-level → note-level BM25** brings routing back below `5 ms` even at `1M+` documents.
+
+![Router v2 Live 16.74M-Token L40S Benchmark: Complex-30 Ablation & Pareto Frontier](charts/31_router_v2_ablation_and_complex_eval.png)
+*Full experimental design, 9-arm CPU ablations, per-query live L40S matrix (`charts/32_router_v2_boot_and_per_query_30.png`), and failure analysis: [docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md).*
 
 ### 6.7 Concurrency Scaling (Single-Stream Pool Today vs. Sparse `SharedPrefix` Tomorrow)
 
@@ -363,9 +365,8 @@ As detailed in [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARIN
 
 ## 8. Honest Limitations & Next Engineering Steps
 
-1. **Lexical BM25 Router Boundary on Purely Conceptual Queries:** Our `20/20` benchmark validates identifier-rich, citation-heavy, and technical keyword queries across `23,811` notes. Purely paraphrased or conceptual queries sharing zero stems or wikilinks with target notes can miss a lexical-only router.
-   * *Next step:* Add **Reciprocal Rank Fusion (RRF)** combining our `2 ms` BM25/exact-ID/graph score with either a compact dense note-embedding index (`~20 MiB` FP16 on CPU) or VRAM-resident **`e-means` subblock KV centroids** (`~180 MiB` VRAM for `16.74M` tokens) for true KV-native semantic routing.
-2. **Multi-Chunk Cross-Synthesis (`--top-chunks > 1`):** Focused `--top-chunks 1` (`~253K` active context) outperformed `--top-chunks 2` (`~420K`) on both latency and single-hop recall (`13/14` vs `11/14`). Questions synthesizing facts spread across 3–5 unrelated chunks either need `--top-chunks 2..3` paired with `--sparse-topk 128` or an iterative agentic loop that swaps chunks across reasoning turns (`~268 ms` per hop).
+1. **Purely Conceptual Zero-Overlap Queries (After Router v2):** Router v2 ([docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md)) closed deep-body excerpt blind spots (`6/6`), `camelCase`/compound splits, OKF `index.md` gravity wells, and two-hop complementary cross-chunk synthesis (`28/30 = 93.3%` live zero-filename Q&A recall across `16.74M` tokens). Purely paraphrased conceptual queries sharing zero lexical terms with target passages — or multi-entity clauses where shared words dominate IDF (`C21`) — still benefit from a hybrid dense-embedding (`~20 MiB` FP16 CPU) or VRAM-resident **`e-means` subblock KV-centroid** secondary scorer.
+2. **3+ Chunk Cross-Synthesis:** Router v2's `u128` complementary selection cleanly handles 2-chunk blind-stitched synthesis (`5/6` routed, `5/5` live Q&A PASS at `260K–456K` ctx) without inflating single-topic queries. Tasks synthesizing facts across `3–5+` unrelated chunks still benefit from raising `--sparse-topk` (`64 → 128`) or an iterative agentic chunk-swap loop (`~268 ms` per hop).
 3. **Blind-Stitching Coherence Envelope:** Independent BOS-stripped `.ikv` chunks work cleanly for modular corpora (research graphs, documentation wikis, legal filings, multi-file repositories). Tightly interwoven single narratives (e.g., a single 500K-token novel) should stay within one chunk or use overlapping boundary windows.
 4. **Multi-Lane Sparse `SharedPrefix` & Parallel On-Demand NVMe Miss Reads:** Extending `serve-pool` with concurrent multi-lane scheduling + shared Split-SoA `KvPageWht2` indices will unlock `8–16` simultaneous users per L40S, while parallelizing on-demand NVMe miss reads in `RamCartridgePool::load_chunk` (matching `preload`'s 8-thread `1.89 GiB/s` reader) will cut cold NVMe miss TTFT from `2.69 s` toward `~1.0 s`.
 
@@ -377,7 +378,7 @@ All `140.53 GiB` of pre-compiled `.ikv` cartridges, manifests, and evaluation su
 
 | Artifact Set | S3 Prefix (`s3://inky-lambda-models-977033859625-us-east-1/cartridges/...`) | Scale & Size |
 | :--- | :--- | :--- |
-| **Full 105-Chunk Pool (`inkling-research-graph/notes/`)** | `inkling-research-graph/full_105/` (`manifest.json`, `manifest_s3.json`, `pool_queries_17m.json`, 105 `.ikv`) | `23,811` notes · **`16.74M` tok** · `140.53 GiB` |
+| **Full 105-Chunk Pool (`inkling-research-graph/notes/`)** | `inkling-research-graph/full_105/` (`router.idx`, `manifest.json`, `manifest_s3.json`, `pool_queries_17m.json`, `pool_queries_17m_complex.json`, 105 `.ikv`) | `23,811` notes · **`16.74M` tok** · `140.53 GiB` + `30.77 MiB` `IRX1` |
 | **10-Chunk Pool (`g6e.xlarge` 32 GiB RAM)** | `inkling-research-graph/chunks_10/` (`manifest.json`, `manifest_s3.json`, `pool_queries.json`, 10 `.ikv`) | `1,020` notes · `1.52M` tok · `12.77 GiB` |
 | **Monolithic Research Cartridges** | `inkling-research-graph/monolithic/{research_notes_684k,research_notes_1370k}.ikv` | `684K` (`5.59 GiB`) & `1.36M` (`11.10 GiB`) |
 | **300K 3-Needle NIAH Cartridge** | `niah/niah_300k_3needle.ikv` | `300K` tok · `2.48 GiB` |
@@ -401,4 +402,4 @@ aws s3 sync s3://inky-lambda-models-977033859625-us-east-1/cartridges/inkling-re
 ./inky-lambda bench-emeans -m ./Inkling-2-Mini-Q4_K_M.gguf --kv4 --sparse -c 3201024 -n 3200000 --ivf-clusters 512
 ```
 
-*Detailed raw kernel logs and intermediate tables are preserved in [docs/SPARSE_EMEANS_EXPERIMENTS.md](docs/SPARSE_EMEANS_EXPERIMENTS.md), [docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), and [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md).*
+*Detailed raw kernel logs and intermediate tables are preserved in [docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md), [docs/SPARSE_EMEANS_EXPERIMENTS.md](docs/SPARSE_EMEANS_EXPERIMENTS.md), [docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), and [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md).*

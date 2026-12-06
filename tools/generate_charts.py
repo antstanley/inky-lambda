@@ -3168,6 +3168,239 @@ def xref_08_macro_rag_kv_frontier() -> Path:
     return save(fig, "xref_08_macro_rag_kv_frontier.png")
 
 
+# ---------------------------------------------------------------------------
+# 31. Router v2 Live L40S Ablation: Category Q&A Recall & TTFT/Context Pareto
+# ---------------------------------------------------------------------------
+def chart_31_router_v2_ablation_and_complex_eval() -> Path:
+    rows = load_csv("router_v2_ablation.csv")
+    live = {r["arm_id"]: r for r in rows if r["phase"] == "live_l40s" and r["suite"] == "complex30"}
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14.4, 5.7), gridspec_kw={"width_ratios": [1.22, 1.0]})
+
+    # Left panel: Per-category & overall live L40S end-to-end Q&A recall
+    cats = [
+        ("deep_body_qa", 6, "Deep Body\n(6)"),
+        ("camelcase_qa", 6, "camelCase\n(6)"),
+        ("hub_credit_qa", 6, "Hub Credit\n(6)"),
+        ("multi_chunk_qa", 6, "Multi-Chunk\n(6)"),
+        ("adversarial_qa", 6, "Adversarial\n(6)"),
+        ("qa_pass", 30, "Overall\n(30)"),
+    ]
+    arms = [
+        ("live_c30_leg_k1", "Legacy k=1 (60.0%)", C["slate"]),
+        ("live_c30_leg_k2", "Legacy k=2 (83.3%)", C["amber"]),
+        ("live_c30_v2_nocomp", "V2 No-Comp k=2 (90.0%)", C["teal"]),
+        ("live_c30_v2_full", "Full Router v2 IRX1 (93.3%)", C["blue"]),
+    ]
+
+    x = np.arange(len(cats))
+    w = 0.19
+    for idx, (aid, lbl, col) in enumerate(arms):
+        r = live[aid]
+        vals = [100.0 * float(r[k]) / tot for k, tot, _ in cats]
+        bars = ax1.bar(x + (idx - 1.5) * w, vals, w, color=col, alpha=0.93, label=lbl)
+        for j, (rect, v) in enumerate(zip(bars, vals)):
+            show_lbl = (
+                j == len(cats) - 1
+                or (aid == "live_c30_leg_k1" and j in (0, 3))
+                or (aid == "live_c30_leg_k2" and j == 1)
+                or (aid == "live_c30_v2_full" and v < 100.0)
+            )
+            if show_lbl:
+                txt = f"{v:.0f}%" if j < len(cats) - 1 else f"{v:.1f}%"
+                ax1.text(rect.get_x() + rect.get_width() / 2, v + 1.6, txt,
+                         ha="center", va="bottom", fontsize=7.1, fontweight="bold", color=col)
+
+    ax1.annotate("Distractor chunk\ndilutes C10 Q&A\n(route 5/6 -> Q&A 4/6)",
+                 xy=(1 - 0.5 * w, 66.7), xytext=(1.35, 34.0),
+                 fontsize=7.3, fontweight="bold", color=C["orange"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.22", fc="#FFF7ED", ec=C["orange"]),
+                 arrowprops=dict(arrowstyle="->", color=C["orange"], lw=1.0))
+    ax1.annotate("u128 complementary\nmounts 2 chunks ONLY\nwhen needed (5/6!)",
+                 xy=(3 + 1.5 * w, 83.3), xytext=(3.05, 19.0),
+                 fontsize=7.3, fontweight="bold", color=C["blue"], ha="center",
+                 bbox=dict(boxstyle="round,pad=0.22", fc="#EFF6FF", ec=C["blue"]),
+                 arrowprops=dict(arrowstyle="->", color=C["blue"], lw=1.0))
+
+    ax1.set_xticks(x)
+    ax1.set_xticklabels([c[2] for c in cats], fontsize=8.4)
+    ax1.set_ylim(0, 117)
+    ax1.set_ylabel("Live L40S End-to-End Q&A Recall (%)")
+    ax1.set_title("Live L40S Q&A Recall by Query Category (16.74M Corpus)")
+    ax1.legend(loc="upper center", bbox_to_anchor=(0.50, 1.01), ncol=2, fontsize=7.4, framealpha=0.95)
+    style_ax(ax1, "y")
+
+    # Right panel: Accuracy vs TTFT & Active Context Pareto Frontier
+    pts = [
+        ("live_c30_leg_k1", "Legacy k=1", C["slate"], "o", (-10, 16)),
+        ("live_c30_leg_k2", "Legacy k=2", C["amber"], "s", (-108, -42)),
+        ("live_c30_v2_nocomp", "V2 No-Comp k=2", C["teal"], "D", (-68, 18)),
+        ("live_c30_v2_full", "Full Router v2 (IRX1)", C["blue"], "*", (-64, -46)),
+    ]
+    # Draw trajectory arrows Legacy k=1 -> Legacy k=2 -> Full Router v2
+    r_lk1, r_lk2, r_v2 = live["live_c30_leg_k1"], live["live_c30_leg_k2"], live["live_c30_v2_full"]
+    ax2.annotate("", xy=(float(r_lk2["avg_ttft_ms"]), float(r_lk2["qa_pct"])),
+                 xytext=(float(r_lk1["avg_ttft_ms"]), float(r_lk1["qa_pct"])),
+                 arrowprops=dict(arrowstyle="->", color=C["amber"], lw=1.5, ls="--", alpha=0.8))
+    ax2.annotate("", xy=(float(r_v2["avg_ttft_ms"]), float(r_v2["qa_pct"])),
+                 xytext=(float(r_lk2["avg_ttft_ms"]), float(r_lk2["qa_pct"])),
+                 arrowprops=dict(arrowstyle="->", color=C["blue"], lw=2.0, alpha=0.9))
+
+    for aid, name, col, mk, (dx, dy) in pts:
+        r = live[aid]
+        ttft = float(r["avg_ttft_ms"])
+        qa = float(r["qa_pct"])
+        ctx_k = float(r["avg_active_toks"]) / 1024.0
+        dyn = float(r["avg_dyn_chunks"])
+        sz = (ctx_k / 100.0) ** 2 * 22.0
+        if mk == "*":
+            sz *= 1.9
+        ax2.scatter([ttft], [qa], s=sz, color=col, marker=mk, zorder=6,
+                    edgecolors="#0F172A" if mk == "*" else "#FFFFFF", linewidths=1.1)
+        lbl = f"{name}\n{qa:.1f}% Q&A | {ttft:.0f} ms\n{ctx_k:.0f}K ctx ({dyn:.2f} dyn)"
+        ax2.annotate(lbl, xy=(ttft, qa), xytext=(dx, dy), textcoords="offset points",
+                     fontsize=7.5, fontweight="bold", color=col,
+                     bbox=dict(boxstyle="round,pad=0.22", fc="#FFFFFF", ec=col, alpha=0.96))
+
+    ax2.text(335, 102.5, "Full V2 vs Legacy k=2: -91.4 ms (-23.8%) TTFT | -30.2% VRAM | +10.0 pp Q&A",
+             ha="center", va="center", fontsize=7.1, fontweight="bold", color=C["blue"],
+             bbox=dict(boxstyle="round,pad=0.24", fc="#EFF6FF", ec=C["blue"]))
+    ax2.text(240, 52.5, "REG-20 Baseline Regression Gate:\nFull V2 = 20/20 (100%) Q&A @ 225.9 ms TTFT (0.75 dyn)",
+             ha="left", va="bottom", fontsize=7.3, fontweight="bold", color=C["emerald"],
+             bbox=dict(boxstyle="round,pad=0.24", fc="#ECFDF5", ec=C["emerald"]))
+
+    ax2.set_xlim(228, 440)
+    ax2.set_ylim(50, 108.0)
+    ax2.set_xlabel("Average End-to-End TTFT (ms — Lower is Better)")
+    ax2.set_ylabel("Live L40S End-to-End Q&A Recall (% — Higher is Better)")
+    ax2.set_title("Pareto Dominance: Recall vs. TTFT & Active Context (Bubble = Ctx)")
+    style_ax(ax2, "both")
+
+    fig.subplots_adjust(top=0.81, bottom=0.14, wspace=0.20)
+    set_header(
+        fig,
+        "Router v2 Live 16.74M-Token L40S Benchmark: Complex-30 Ablation & Pareto Frontier",
+        "All 105 pre-compiled .ikv chunks (140.53 GiB) pinned in g6e.8xlarge RAM — Full V2 hits 28/30 (93.3%, 100% conditional) at 292 ms TTFT",
+        "data/router_v2_ablation.csv",
+    )
+    return save(fig, "31_router_v2_ablation_and_complex_eval.png")
+
+
+# ---------------------------------------------------------------------------
+# 32. Router v2 Cold Boot Speedup, Adaptive Chunks, & All-30 Complex Heatmap
+# ---------------------------------------------------------------------------
+def chart_32_router_v2_boot_and_per_query_30() -> Path:
+    ab = {r["arm_id"]: r for r in load_csv("router_v2_ablation.csv")}
+    pq = load_csv("router_v2_complex_per_query.csv")
+
+    fig = plt.figure(figsize=(14.8, 7.6))
+    gs = fig.add_gridspec(2, 2, width_ratios=[0.88, 1.38], height_ratios=[1.0, 1.05],
+                          left=0.08, right=0.98, top=0.84, bottom=0.09, wspace=0.26, hspace=0.38)
+    ax_boot = fig.add_subplot(gs[0, 0])
+    ax_dyn = fig.add_subplot(gs[1, 0])
+    ax_pq = fig.add_subplot(gs[:, 1])
+
+    # Top-Left: Cold router boot + .ikv freshness verification (log scale)
+    boot_items = [
+        ("Cold Full-Body Build\n(23,811 .md files)", 4212.9, C["crimson"], "4,213 ms (24.2×)"),
+        ("Legacy JSON Rebuild\n(14.6 MiB manifest)", float(ab["live_c30_leg_k2"]["boot_ms"]), C["amber"], "409.1 ms (2.35×)"),
+        ("IRX1 Binary + BLAKE3\n(30.77 MiB router.idx)", float(ab["live_c30_v2_full"]["boot_ms"]), C["blue"], "173.8 ms (1.0×)"),
+        ("105/105 .ikv Header\nHash Check (Live)", float(ab["live_c30_v2_full"]["ikv_verify_ms"]), C["emerald"], "0.8 ms (105/105)"),
+    ]
+    yb = np.arange(len(boot_items))
+    for yi, (_, val, col, lbl) in enumerate(boot_items):
+        ax_boot.barh(yi, val, 0.56, color=col, alpha=0.92)
+        ax_boot.text(val * 1.18, yi, lbl, va="center", ha="left", fontsize=7.6, fontweight="bold", color=col)
+    ax_boot.set_xscale("log")
+    ax_boot.set_xlim(0.4, 38000)
+    ax_boot.set_yticks(yb)
+    ax_boot.set_yticklabels([b[0] for b in boot_items], fontsize=7.8)
+    ax_boot.invert_yaxis()
+    ax_boot.set_xlabel("Latency (ms, Log Scale — Lower is Better)")
+    ax_boot.set_title("Cold Router Boot & .ikv Freshness (AMD EPYC)")
+    style_ax(ax_boot, "x")
+
+    # Bottom-Left: Adaptive Dynamic Chunks per Category (Legacy k=2 vs Full V2)
+    cat_order = ["deep_body", "camelcase", "hub_credit", "multi_chunk", "adversarial"]
+    cat_lbls = ["Deep\nBody", "camel\nCase", "Hub\nCredit", "Multi-\nChunk", "Adver-\nsarial"]
+    leg_dyn = [np.mean([float(r["leg_k2_dyn"]) for r in pq if r["category"] == c]) for c in cat_order]
+    v2_dyn = [np.mean([float(r["v2_full_dyn"]) for r in pq if r["category"] == c]) for c in cat_order]
+    xd = np.arange(len(cat_order))
+    wd = 0.34
+    b1 = ax_dyn.bar(xd - wd / 2, leg_dyn, wd, color=C["amber"], alpha=0.90, label="Legacy k=2 (blind 2-chunk)")
+    b2 = ax_dyn.bar(xd + wd / 2, v2_dyn, wd, color=C["blue"], alpha=0.94, label="Full Router v2 (u128 adaptive)")
+    for rect, v in zip(b1, leg_dyn):
+        ax_dyn.text(rect.get_x() + rect.get_width() / 2, v + 0.05, f"{v:.2f}", ha="center", va="bottom",
+                    fontsize=7.3, fontweight="bold", color=C["amber"])
+    for rect, v in zip(b2, v2_dyn):
+        ax_dyn.text(rect.get_x() + rect.get_width() / 2, v + 0.05, f"{v:.2f}", ha="center", va="bottom",
+                    fontsize=7.3, fontweight="bold", color=C["blue"])
+    ax_dyn.set_xticks(xd)
+    ax_dyn.set_xticklabels(cat_lbls, fontsize=8.0)
+    ax_dyn.set_ylim(0, 2.55)
+    ax_dyn.set_ylabel("Avg Dynamic Chunks Mounted")
+    ax_dyn.set_title("Adaptive Context: Expands ONLY on Multi-Chunk")
+    ax_dyn.legend(loc="upper right", fontsize=7.2)
+    style_ax(ax_dyn, "y")
+
+    # Right Panel: All 30 complex queries (C01..C30) stacked TTFT (Full V2) + 4-arm PASS/FAIL matrix
+    y = np.arange(len(pq))
+    rt = np.array([float(r["v2_full_route_ms"]) for r in pq])
+    dma = np.array([float(r["v2_full_dma_ms"]) for r in pq])
+    sm = np.array([float(r["v2_full_sum_ms"]) for r in pq])
+    pf = np.array([float(r["v2_full_pf_ms"]) for r in pq])
+    tot = np.array([float(r["v2_full_ttft_ms"]) for r in pq])
+    tail = np.maximum(0.0, tot - (rt + dma + sm + pf))
+
+    ax_pq.barh(y, rt, height=0.66, color=C["purple"], label="Route")
+    ax_pq.barh(y, dma, left=rt, height=0.66, color=C["blue"], label="PCIe DMA")
+    ax_pq.barh(y, sm, left=rt + dma, height=0.66, color=C["teal"], label="Sparse Sum")
+    ax_pq.barh(y, tail, left=rt + dma + sm, height=0.66, color="#94A3B8", label="Tail Restore")
+    ax_pq.barh(y, pf, left=rt + dma + sm + tail, height=0.66, color=C["orange"], label="Query Prefill")
+
+    # Draw subtle horizontal category dividers
+    for split_i in [5.5, 11.5, 17.5, 23.5]:
+        ax_pq.axhline(split_i, color="#CBD5E1", lw=0.8, ls="--")
+
+    # Draw 4-arm live Q&A PASS/FAIL tiles cleanly to the right of all bar labels
+    tile_x = [665, 697, 729, 761]
+    tile_hdr = ["L1", "L2", "NC", "V2"]
+    for tx, th in zip(tile_x, tile_hdr):
+        ax_pq.text(tx, -1.15, th, ha="center", va="center", fontsize=7.6, fontweight="bold", color=C["navy"])
+
+    for yi, r in enumerate(pq):
+        ctx_k = int(r["v2_full_ctx"]) / 1024.0
+        dyn = int(r["v2_full_dyn"])
+        ax_pq.text(tot[yi] + 6, yi, f"{tot[yi]:.0f}ms ({ctx_k:.0f}K, {dyn}d)", va="center", ha="left",
+                   fontsize=6.4, color=C["text"])
+        flags = [int(r["leg_k1_qa"]), int(r["leg_k2_qa"]), int(r["v2_nocomp_qa"]), int(r["v2_full_qa"])]
+        for tx, ok in zip(tile_x, flags):
+            col = C["emerald"] if ok else C["crimson"]
+            sym = "✓" if ok else "✗"
+            ax_pq.text(tx, yi, sym, ha="center", va="center", fontsize=7.0, fontweight="bold", color="#FFFFFF",
+                       bbox=dict(boxstyle="square,pad=0.14", fc=col, ec="none"))
+
+    short_ids = [r["query_id"].replace("_buried_", " ").replace("_cc_", " ").replace("_hub_", " ")
+                 .replace("_multi_", " ").replace("_boiler_", " ").replace("_paraphrase_", " ") for r in pq]
+    ax_pq.set_yticks(y)
+    ax_pq.set_yticklabels(short_ids, fontsize=6.7)
+    ax_pq.invert_yaxis()
+    ax_pq.set_xlim(0, 792)
+    ax_pq.set_ylim(len(pq) - 0.3, -1.8)
+    ax_pq.set_xlabel("Full Router v2 Live L40S TTFT Breakdown (ms)  |  Live Q&A Matrix: L1=Leg k1, L2=Leg k2, NC=V2 NoComp, V2=Full V2")
+    ax_pq.set_title("All 30 Complex Queries (C01..C30): Full Router v2 TTFT & 4-Arm Live Q&A Matrix")
+    ax_pq.legend(loc="lower right", bbox_to_anchor=(0.82, 0.01), ncol=3, fontsize=6.6, framealpha=0.95)
+    style_ax(ax_pq, "x")
+
+    set_header(
+        fig,
+        "Router v2 Persistent IRX1 Boot, Adaptive Context Expansion & All-30 Live L40S Matrix",
+        "BLAKE3-verified IRX1 cuts cold boot 2.35× (+0.8 ms 105-.ikv hash check); Full V2 achieves 28/30 (93.3%) live Q&A on 16.74M tokens",
+        "data/router_v2_ablation.csv, data/router_v2_complex_per_query.csv",
+    )
+    return save(fig, "32_router_v2_boot_and_per_query_30.png")
+
+
 def main() -> None:
     generators = [
         chart_01_headline_gains,
@@ -3200,6 +3433,8 @@ def main() -> None:
         chart_28_pool_17m_per_query_latency_breakdown,
         chart_29_dma_staging_vs_pinned_and_pack_scaling,
         chart_30_chunked_cartridge_scaling_laws,
+        chart_31_router_v2_ablation_and_complex_eval,
+        chart_32_router_v2_boot_and_per_query_30,
         xref_01_lambda_vs_spot_clock_paradox,
         xref_02_linear_scaling_laws,
         xref_03_vram_envelope_multi_gpu,

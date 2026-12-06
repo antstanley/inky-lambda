@@ -1,0 +1,122 @@
+[
+  {
+    "id": "Q01_bench_matrix",
+    "expected_chunk": "core_curated",
+    "prompt": "According to notes/github/benchmark-matrix.md, on the six-requirement Rust editing task, what was the wall time of the fastest cartridge run vs the higher-precision cartridge variant, and what was the lowest cumulative TTFT reported? Reply concisely with the exact numbers.",
+    "must_contain": ["366", "488", "24.9"]
+  },
+  {
+    "id": "Q02_l2norm_W4404",
+    "expected_chunk": "expanded_kv_quant_01",
+    "prompt": "According to notes/expanded/W4404782141.md ('A Simple and Effective L_2 Norm-Based Strategy for KV Cache Compression'), do cached keys with LOWER or HIGHER L2 norms receive higher attention, and what accuracy did Llama-2-7b-80k achieve on needle-in-a-haystack at 50% compression and passkey retrieval at 90% compression? Reply concisely.",
+    "must_contain": ["lower", "99%", "100%"]
+  },
+  {
+    "id": "Q03_xkv_W6910",
+    "expected_chunk": "expanded_kv_quant_01",
+    "prompt": "According to notes/expanded/W6910586635.md ('xKV: Cross-Layer KV-Cache Compression via Aligned Singular Vector Extraction'), what RULER accuracy did xKV achieve on Llama-3.1-8B-Instruct at 8.03-fold compression, and what compression ratio did adding four-bit quantization yield? Reply concisely with exact numbers.",
+    "must_contain": ["88.50", "25.6"]
+  },
+  {
+    "id": "Q04_turboquant",
+    "expected_chunk": "core_curated",
+    "prompt": "According to notes/quantization/turboquant.md, at how many bits per channel do the TurboQuant authors report matching baseline quality on the cache tasks they tested, and at how many bits do they report a small decline? Reply concisely with the exact numbers.",
+    "must_contain": ["3.5", "2.5"]
+  },
+  {
+    "id": "Q05_cacheblend",
+    "expected_chunk": "core_curated",
+    "prompt": "According to notes/papers/cacheblend.md, what TTFT improvement range do the CacheBlend authors report compared with full recomputation, and what is the paper's arXiv identifier? Reply concisely.",
+    "must_contain": ["2.2", "3.3", "2405.16444"]
+  },
+  {
+    "id": "Q06_mooncake",
+    "expected_chunk": "core_curated",
+    "prompt": "According to notes/papers/mooncake.md, what percentage more requests handled on real workloads do the Mooncake authors report, and what is its arXiv identifier? Reply concisely.",
+    "must_contain": ["75%", "2407.00079"]
+  },
+  {
+    "id": "Q07_tokendance",
+    "expected_chunk": "core_curated",
+    "prompt": "According to notes/papers/tokendance.md, what three headline numbers does TokenDance report for active agents within SLO vs vLLM, per-agent cache storage reduction, and prefill speedup? Reply concisely.",
+    "must_contain": ["2.7", "17.5", "1.9"]
+  },
+  {
+    "id": "Q08_routing_xfmr",
+    "expected_chunk": "expanded_sparse_attn_01",
+    "prompt": "According to notes/expanded/W2997517014.md ('Efficient Content-Based Sparse Attention with Routing Transformers'), what test perplexity did the Routing Transformer achieve on PG-19 and on Wikitext-103? Reply concisely with exact numbers.",
+    "must_contain": ["33.2", "15.8"]
+  },
+  {
+    "id": "Q09_sciq_W2738",
+    "expected_chunk": "expanded_sparse_attn_01",
+    "prompt": "According to notes/expanded/W2738674657.md ('Crowdsourcing Multiple Choice Science Questions'), how many multiple-choice science questions did the authors collect for SciQ and on what total dollar budget? Reply concisely.",
+    "must_contain": ["13,679", "10,415"]
+  },
+  {
+    "id": "Q10_relpos_W2789",
+    "expected_chunk": "expanded_serving_sys_01",
+    "prompt": "According to notes/expanded/W2789541106.md ('Self-Attention with Relative Position Representations'), what BLEU gains did the authors report for English-to-German and English-to-French on WMT 2014, and by what percentage did training throughput drop on P100 GPUs? Reply concisely.",
+    "must_contain": ["1.3", "0.3", "7"]
+  },
+  {
+    "id": "Q11_word2vec_W1614",
+    "expected_chunk": "expanded_moe_arch_01",
+    "prompt": "According to notes/expanded/W1614298861.md ('Efficient Estimation of Word Representations in Vector Space'), how many billion words did the authors train on in less than a day, and what are the two architectures proposed? Reply concisely.",
+    "must_contain": ["1.6", "Skip-gram"]
+  },
+  {
+    "id": "Q12_inkling_card",
+    "expected_chunk": "web_01",
+    "prompt": "According to notes/web/inkling-model-card.md, how many total parameters, active parameters before extra passes, and effective active parameters with all three passes does Thinking Machines Lab list for Inkling 2 Mini? Reply concisely.",
+    "must_contain": ["26.4", "3.4", "5.4"]
+  },
+  {
+    "id": "Q13_dfspath_web01",
+    "expected_chunk": "web_01",
+    "prompt": "According to notes/web/depth-first-path.md, how many observed citations through how many distinct reviewed documents did the depth-first traversal follow at its checkpoint? Reply concisely.",
+    "must_contain": ["32", "33"]
+  },
+  {
+    "id": "Q14_swebench_web02",
+    "expected_chunk": "web_02",
+    "prompt": "According to notes/web/sol/source-1506cd2bcc791819.md (SWE-bench_Multilingual dataset at Hugging Face), how many rows does the SWE-bench Multilingual dataset viewer report in its test split? Reply concisely.",
+    "must_contain": ["300"]
+  },
+  {
+    "id": "Q15_steve_agent_c15",
+    "expected_chunk": "expanded_agents_rag_09",
+    "prompt": "According to notes/expanded/source-57c7530e15f02974ed50b3caa5c6ac376b373b3065c73eb0256e5ca566c9ebbe.md ('STEVE: A Step Verification Pipeline for Computer-use Agent Training'), what model size agent outperformed SFT on Windows File Explorer, and what task success rate did their UI grounding model with GPT-4o achieve on WinAgentArena? Reply concisely.",
+    "must_contain": ["7B", "22%"]
+  },
+  {
+    "id": "Q16_optcache_c30",
+    "expected_chunk": "expanded_general_14",
+    "prompt": "According to notes/expanded/W4379538751.md ('On Optimal Caching and Model Multiplexing for Large Model Inference'), what fold improvements in floating-point operations and latency did the authors report on real datasets? Reply concisely.",
+    "must_contain": ["4.3", "1.8"]
+  },
+  {
+    "id": "Q17_swag_c50",
+    "expected_chunk": "expanded_general_34",
+    "prompt": "According to notes/expanded/source-5e94868999d6429eb0e9b11b47c2fafd0e72ac463163cd39207bb3665a676384.md ('SWAG: A Large-Scale Adversarial Dataset for Grounded Commonsense Inference'), what test accuracy did their best model achieve compared with the majority vote of five crowd workers? Reply concisely.",
+    "must_contain": ["59.2", "88"]
+  },
+  {
+    "id": "Q18_openclaw_c85",
+    "expected_chunk": "web_24",
+    "prompt": "According to notes/web/sol/source-5bd20d59b88bd3fb.md ('Visitor Access plugin reference - OpenClaw'), what service's email policy does the Visitor Access plugin use to manage expiring visitor grants? Reply concisely.",
+    "must_contain": ["Cloudflare"]
+  },
+  {
+    "id": "Q19_outlook_c102",
+    "expected_chunk": "web_41",
+    "prompt": "According to notes/web/sol/source-e8c23025d0d52192.md ('Advancing our encryption and transparency efforts'), what protocol does Microsoft report Outlook.com uses to encrypt incoming and outgoing mail in transit? Reply concisely.",
+    "must_contain": ["TLS"]
+  },
+  {
+    "id": "Q20_iso639_c102",
+    "expected_chunk": "web_41",
+    "prompt": "According to notes/web/sol/source-e8c3a9e4d89dc521.md (ISO 639-2 Language Codes, Library of Congress), how many letters are in ISO 639-2 language codes and how does the Library of Congress treat multiple codes for the same language? Reply concisely.",
+    "must_contain": ["three", "synonyms"]
+  }
+]

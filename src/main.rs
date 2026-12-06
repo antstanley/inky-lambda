@@ -1,3 +1,4 @@
+mod blake3;
 mod cartridge_pool;
 mod cuda;
 mod emeans;
@@ -7,16 +8,18 @@ mod ikv;
 mod json;
 mod lambda;
 mod lanes;
+mod router_v2;
 mod sampler;
 mod session;
 mod tokenizer;
 mod unicode_tables;
 
-use cartridge_pool::{ChunkRouter, CorpusManifest, RamCartridgePool};
+use cartridge_pool::{ChunkRouter, CorpusManifest, RamCartridgePool, RouteDecision};
 use cuda::{Event, Gpu};
 use emeans::{IvfAlgo, IvfConfig, IvfMode};
 use engine::{Engine, KvMode, LoopCdConfig, SparseConfig};
 use ikv::{bos_absorber_tokens, ensure_ikv_local, fnv1a64, IkvCartridge, DEFAULT_BOS_STRIP};
+use router_v2::{RoutePlan, RouterConfig, RouterMode, RouterV2};
 use sampler::Sampler;
 use session::{Renderer, Session};
 use std::io::{BufRead, Write};
@@ -41,7 +44,9 @@ commands:
   check --ref P     verify logits position-by-position against tools/ref_logits.cpp
   prof              per-kernel-class GPU timing breakdown (via CUDA Events)
   bench-emeans      benchmark e-means vs balanced vs Lloyd IVF clustering & decode routing
-  bench-pool        benchmark chunked .ikv CPU-RAM pool, BM25 routing & direct-DMA VRAM hot-load
+  build-index       build BLAKE3-verified binary IRX1 router index (router.idx) from notes + manifest
+  bench-router      CPU-only routing & ablation benchmark (no GPU needed; supports --route-explain)
+  bench-pool        benchmark chunked .ikv CPU-RAM pool, routing & direct-DMA VRAM hot-load
   serve-pool        HTTP server (/v1/chat/completions, /pool/stats) with RAM-cached chunk hot-load
   debug             dump intermediate layer tensors for numerical bring-up
 
@@ -77,8 +82,19 @@ options:
   --no-bos-strip          disable 8-token offline BOS-strip during `pack`
   --wrap-prefix           wrap `pack` input in Inkling system/effort tags for zero-copy SharedPrefix
   --slice START:END       optional token slice of last --ikv (EOF = zero-prefill; mid-file = 1K hybrid)
-  --manifest PATH         chunked .ikv corpus manifest JSON (for bench-pool / serve-pool)
-  --queries PATH          JSON array of test queries for bench-pool
+  --manifest PATH         chunked .ikv corpus manifest JSON (for bench-pool / serve-pool / build-index)
+  --router-index PATH     prebuilt BLAKE3-verified IRX1 binary router index (router.idx, zero-JSON boot)
+  --notes-dir PATH        raw markdown notes directory for full-body Router v2 indexing
+  --ikv-dir PATH          directory of .ikv files for header hash verification / path resolution
+  --router-mode M         routing engine: legacy|v2 (default v2 if --router-index/--notes-dir, else legacy)
+  --no-body               ablation: disable full-body region postings (use metadata only)
+  --no-camelcase          ablation: disable camelCase / HTTPServer dual splitting
+  --no-proc-strip         ablation: disable quote-safe procedural prompt-suffix stripping
+  --no-hub-credit         ablation: disable index.md single-link hub credit
+  --no-complementary      ablation: disable u128 uncovered-term complementary multi-chunk selection
+  --no-tier-deferral      ablation: disable web-tier deferral when primary notes match
+  --route-explain         print per-query routing tier, stripped suffixes, hub credits, & complementary trace
+  --queries PATH          JSON array of test queries for bench-pool / bench-router
   --ram-budget-gib F      CPU RAM cache budget in GiB for .ikv chunks (default 20.0)
   --ram-pin               pin cached .ikv kv_full in CUDA pinned RAM for wire-speed DMA
   --preload               preload .ikv chunks into CPU RAM at startup
@@ -118,6 +134,11 @@ struct Opts {
     wrap_prefix: bool,
     slice: Option<(usize, usize)>,
     manifest: Option<String>,
+    router_index: Option<String>,
+    notes_dir: Option<String>,
+    ikv_dir: Option<String>,
+    router_mode: Option<RouterMode>,
+    router_cfg: RouterConfig,
     queries: Option<String>,
     ram_budget_gib: f64,
     ram_pin: bool,
@@ -158,6 +179,11 @@ fn parse() -> (String, Opts) {
         wrap_prefix: false,
         slice: None,
         manifest: None,
+        router_index: None,
+        notes_dir: None,
+        ikv_dir: None,
+        router_mode: None,
+        router_cfg: RouterConfig::default(),
         queries: None,
         ram_budget_gib: 20.0,
         ram_pin: false,
@@ -243,6 +269,22 @@ fn parse() -> (String, Opts) {
                 o.slice = Some((s0.parse().unwrap(), s1.parse().unwrap()));
             }
             "--manifest" => o.manifest = Some(v()),
+            "--router-index" => o.router_index = Some(v()),
+            "--notes-dir" => o.notes_dir = Some(v()),
+            "--ikv-dir" => o.ikv_dir = Some(v()),
+            "--router-mode" => {
+                o.router_mode = Some(RouterMode::parse(&v()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                }));
+            }
+            "--no-body" => o.router_cfg.use_body = false,
+            "--no-camelcase" => o.router_cfg.use_camelcase = false,
+            "--no-proc-strip" => o.router_cfg.use_proc_strip = false,
+            "--no-hub-credit" => o.router_cfg.use_hub_credit = false,
+            "--no-complementary" => o.router_cfg.use_complementary = false,
+            "--no-tier-deferral" => o.router_cfg.use_tier_deferral = false,
+            "--route-explain" => o.router_cfg.explain = true,
             "--queries" => o.queries = Some(v()),
             "--ram-budget-gib" => o.ram_budget_gib = v().parse().unwrap(),
             "--ram-pin" => o.ram_pin = true,
@@ -1207,17 +1249,504 @@ fn pool_header_str(o: &Opts) -> String {
     hdr
 }
 
+enum ActiveRouter {
+    Legacy(ChunkRouter),
+    V2(RouterV2, RouterConfig),
+}
+
+impl ActiveRouter {
+    fn route(
+        &self,
+        prompt: &str,
+        vram_resident: &[String],
+        max_active_toks: usize,
+        top_chunks: usize,
+    ) -> (RouteDecision, Option<RoutePlan>) {
+        match self {
+            Self::Legacy(r) => (
+                r.route(prompt, vram_resident, max_active_toks, top_chunks),
+                None,
+            ),
+            Self::V2(r, cfg) => {
+                let (d, p) = r.route_with_config(prompt, vram_resident, max_active_toks, top_chunks, cfg);
+                (d, Some(p))
+            }
+        }
+    }
+
+    fn summary_str(&self) -> String {
+        match self {
+            Self::Legacy(r) => format!("legacy ({} notes, {} terms)", r.num_notes(), r.num_terms()),
+            Self::V2(r, cfg) => format!(
+                "v2 (body={}, camel={}, proc={}, hub={}, comp={}, tier={} | {} notes, {} regions, {} terms)",
+                cfg.use_body,
+                cfg.use_camelcase,
+                cfg.use_proc_strip,
+                cfg.use_hub_credit,
+                cfg.use_complementary,
+                cfg.use_tier_deferral,
+                r.num_notes(),
+                r.num_regions(),
+                r.num_body_terms(),
+            ),
+        }
+    }
+
+    fn num_notes(&self) -> usize {
+        match self {
+            Self::Legacy(r) => r.num_notes(),
+            Self::V2(r, _) => r.num_notes(),
+        }
+    }
+}
+
+struct LoadedPoolContext {
+    manifest: CorpusManifest,
+    router: ActiveRouter,
+    boot_ms: f64,
+    ikv_verify_ms: f64,
+    ikv_checked: usize,
+    ikv_mismatched: Vec<String>,
+    router_kind: String,
+}
+
+fn load_pool_router(o: &Opts) -> LoadedPoolContext {
+    use std::path::Path;
+    let effective_mode = o.router_mode.unwrap_or_else(|| {
+        if o.router_index.is_some() || o.notes_dir.is_some() {
+            RouterMode::V2
+        } else {
+            RouterMode::Legacy
+        }
+    });
+
+    match effective_mode {
+        RouterMode::Legacy => {
+            let manifest_path = o.manifest.as_deref().unwrap_or_else(|| {
+                eprintln!("legacy router requires --manifest <manifest.json>");
+                std::process::exit(2);
+            });
+            let t0 = Instant::now();
+            let manifest = CorpusManifest::load(manifest_path).unwrap_or_else(|e| panic!("{e}"));
+            let router = ChunkRouter::build(&manifest);
+            let boot_ms = t0.elapsed().as_secs_f64() * 1e3;
+            LoadedPoolContext {
+                manifest,
+                router: ActiveRouter::Legacy(router),
+                boot_ms,
+                ikv_verify_ms: 0.0,
+                ikv_checked: 0,
+                ikv_mismatched: Vec::new(),
+                router_kind: "legacy-json".into(),
+            }
+        }
+        RouterMode::V2 => {
+            let mut cfg = o.router_cfg.clone();
+            cfg.mode = RouterMode::V2;
+            if let Some(ref idx_path) = o.router_index {
+                let p = Path::new(idx_path);
+                let (r, load_ms) = RouterV2::load_binary(p).unwrap_or_else(|e| {
+                    eprintln!("failed to load --router-index '{idx_path}': {e}");
+                    std::process::exit(2);
+                });
+                let base_dir = o
+                    .ikv_dir
+                    .as_deref()
+                    .map(Path::new)
+                    .or_else(|| o.manifest.as_deref().and_then(|m| Path::new(m).parent()))
+                    .or_else(|| p.parent())
+                    .unwrap_or_else(|| Path::new("."));
+                let t_ver = Instant::now();
+                let (checked, bad) = r.verify_ikv_headers(base_dir);
+                let verify_ms = t_ver.elapsed().as_secs_f64() * 1e3;
+                let manifest = r.to_manifest(base_dir);
+                LoadedPoolContext {
+                    manifest,
+                    router: ActiveRouter::V2(r, cfg),
+                    boot_ms: load_ms,
+                    ikv_verify_ms: verify_ms,
+                    ikv_checked: checked,
+                    ikv_mismatched: bad,
+                    router_kind: "v2-irx1".into(),
+                }
+            } else {
+                let manifest_path = o.manifest.as_deref().unwrap_or_else(|| {
+                    eprintln!("Router v2 requires --router-index <router.idx> or --manifest <manifest.json>");
+                    std::process::exit(2);
+                });
+                let t0 = Instant::now();
+                let manifest = CorpusManifest::load(manifest_path).unwrap_or_else(|e| panic!("{e}"));
+                let (r, kind) = if let Some(ref nd) = o.notes_dir {
+                    let ikv_d = o.ikv_dir.as_deref().map(Path::new);
+                    let built = RouterV2::build_from_disk_with_opts(
+                        &manifest,
+                        Path::new(nd),
+                        ikv_d,
+                        cfg.use_camelcase,
+                    )
+                    .unwrap_or_else(|e| panic!("build RouterV2 failed: {e}"));
+                    (built, "v2-live-md")
+                } else {
+                    (RouterV2::build_from_manifest_only(&manifest), "v2-manifest-only")
+                };
+                let boot_ms = t0.elapsed().as_secs_f64() * 1e3;
+                LoadedPoolContext {
+                    manifest,
+                    router: ActiveRouter::V2(r, cfg),
+                    boot_ms,
+                    ikv_verify_ms: 0.0,
+                    ikv_checked: 0,
+                    ikv_mismatched: Vec::new(),
+                    router_kind: kind.into(),
+                }
+            }
+        }
+    }
+}
+
+struct QItem {
+    id: String,
+    category: String,
+    prompt: String,
+    must_contain: Vec<String>,
+    expected_chunks: Vec<String>,
+}
+
+fn load_pool_queries(o: &Opts) -> Vec<QItem> {
+    if let Some(ref qp) = o.queries {
+        let raw = std::fs::read_to_string(qp).expect("read --queries JSON");
+        let jv = json::JsonValue::parse(&raw).expect("parse --queries JSON");
+        jv.as_arr()
+            .expect("--queries must be a JSON array")
+            .iter()
+            .enumerate()
+            .map(|(i, item)| {
+                let mut expected_chunks: Vec<String> = item
+                    .get("expected_chunks")
+                    .and_then(json::JsonValue::as_arr)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(json::JsonValue::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if expected_chunks.is_empty() {
+                    if let Some(ec) = item.get("expected_chunk").and_then(json::JsonValue::as_str) {
+                        expected_chunks.push(ec.to_string());
+                    }
+                }
+                QItem {
+                    id: item
+                        .get("id")
+                        .and_then(json::JsonValue::as_str)
+                        .map(str::to_string)
+                        .unwrap_or_else(|| format!("Q{}", i + 1)),
+                    category: item
+                        .get("category")
+                        .and_then(json::JsonValue::as_str)
+                        .unwrap_or("default")
+                        .to_string(),
+                    prompt: item
+                        .get("prompt")
+                        .and_then(json::JsonValue::as_str)
+                        .expect("query missing 'prompt'")
+                        .to_string(),
+                    must_contain: item
+                        .get("must_contain")
+                        .and_then(json::JsonValue::as_arr)
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(json::JsonValue::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    expected_chunks,
+                }
+            })
+            .collect()
+    } else {
+        vec![
+            QItem {
+                id: "Q1_cold".into(),
+                category: "default".into(),
+                prompt: o.prompt.clone(),
+                must_contain: Vec::new(),
+                expected_chunks: Vec::new(),
+            },
+            QItem {
+                id: "Q2_warm_hit".into(),
+                category: "default".into(),
+                prompt: o.prompt.clone(),
+                must_contain: Vec::new(),
+                expected_chunks: Vec::new(),
+            },
+        ]
+    }
+}
+
+fn build_index(o: &Opts) {
+    use std::path::Path;
+    let manifest_path = o.manifest.as_deref().unwrap_or_else(|| {
+        eprintln!("build-index requires --manifest <manifest.json>");
+        std::process::exit(2);
+    });
+    let notes_dir = o.notes_dir.as_deref().unwrap_or_else(|| {
+        eprintln!("build-index requires --notes-dir <notes_dir>");
+        std::process::exit(2);
+    });
+    let out_path = o.out_path.as_deref().unwrap_or_else(|| {
+        eprintln!("build-index requires -o / --out <router.idx>");
+        std::process::exit(2);
+    });
+    let t0 = Instant::now();
+    let manifest = CorpusManifest::load(manifest_path).unwrap_or_else(|e| panic!("{e}"));
+    let m_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+    let t_b = Instant::now();
+    let ikv_dir = o.ikv_dir.as_deref().map(Path::new);
+    let mut router = RouterV2::build_from_disk_with_opts(
+        &manifest,
+        Path::new(notes_dir),
+        ikv_dir,
+        o.router_cfg.use_camelcase,
+    )
+    .unwrap_or_else(|e| panic!("build-index failed: {e}"));
+    let build_ms = t_b.elapsed().as_secs_f64() * 1e3;
+
+    let t_w = Instant::now();
+    let nbytes = router
+        .save_binary(Path::new(out_path))
+        .unwrap_or_else(|e| panic!("save_binary failed: {e}"));
+    let write_ms = t_w.elapsed().as_secs_f64() * 1e3;
+
+    let bound_ikvs = router.chunks.iter().filter(|c| c.ikv_content_hash != 0).count();
+    println!(
+        "=== build-index: '{}' -> {} ===",
+        router.corpus_name, out_path
+    );
+    println!(
+        "  manifest parse    : {:.1} ms ({} chunks, {} notes)",
+        m_ms,
+        router.chunks.len(),
+        router.num_notes()
+    );
+    println!(
+        "  full-body index   : {:.1} ms ({} regions, {} body terms, {} meta terms, camel={})",
+        build_ms,
+        router.num_regions(),
+        router.num_body_terms(),
+        router.meta_postings.len(),
+        o.router_cfg.use_camelcase,
+    );
+    println!(
+        "  IRX1 binary write : {:.1} ms ({:.2} MiB, BLAKE3={})",
+        write_ms,
+        nbytes as f64 / (1u64 << 20) as f64,
+        blake3::to_hex(&router.index_blake3),
+    );
+    println!(
+        "  .ikv hash binding : {}/{} chunks bound",
+        bound_ikvs,
+        router.chunks.len()
+    );
+
+    // Immediately verify cold binary reload speed!
+    let (_reloaded, reload_ms) =
+        RouterV2::load_binary(Path::new(out_path)).expect("reload verification failed");
+    println!("  IRX1 cold reload  : {:.2} ms (BLAKE3 verified)", reload_ms);
+}
+
+fn bench_router(o: &Opts) {
+    let ctx = load_pool_router(o);
+    let queries = load_pool_queries(o);
+    let total_corpus_toks: usize = ctx.manifest.chunks.iter().map(|c| c.tokens).sum();
+    let pinned_set: std::collections::HashSet<&str> = ctx
+        .manifest
+        .chunks
+        .iter()
+        .filter(|c| c.pinned)
+        .map(|c| c.id.as_str())
+        .collect();
+
+    println!(
+        "=== bench-router: '{}' | {} chunks ({} tok) | {} | boot={:.2} ms (ikv_check={}/{} in {:.2} ms) ===",
+        ctx.manifest.corpus_name,
+        ctx.manifest.chunks.len(),
+        total_corpus_toks,
+        ctx.router.summary_str(),
+        ctx.boot_ms,
+        ctx.ikv_checked,
+        ctx.manifest.chunks.len(),
+        ctx.ikv_verify_ms,
+    );
+    if !ctx.ikv_mismatched.is_empty() {
+        eprintln!(
+            "  [WARN] stale .ikv headers detected: {}",
+            ctx.ikv_mismatched.join(", ")
+        );
+    }
+
+    println!(
+        "\n{:<24} {:<12} {:>7} {:>6} {:>6} {:<6} {}",
+        "query_id", "category", "rt_ms", "ctx_k", "dyn#", "rt_ok", "chunks"
+    );
+
+    let mut vram_sim: Vec<String> = Vec::new();
+    let mut rt_pass = 0usize;
+    let mut rt_total = 0usize;
+    let mut cat_order: Vec<String> = Vec::new();
+    let mut cat_stats: std::collections::HashMap<String, (usize, usize, usize, usize)> =
+        std::collections::HashMap::new(); // (pass, tot, sum_dyn, sum_toks)
+    let mut rt_times: Vec<f64> = Vec::new();
+    let mut sum_dyn = 0usize;
+    let mut sum_toks = 0usize;
+    let mut json_rows: Vec<String> = Vec::new();
+
+    for q in &queries {
+        let (dec, plan) =
+            ctx.router
+                .route(&q.prompt, &vram_sim, o.max_active_toks, o.top_chunks);
+        vram_sim = dec.chunk_ids.clone();
+        let dyn_cnt = dec
+            .chunk_ids
+            .iter()
+            .filter(|id| !pinned_set.contains(id.as_str()))
+            .count();
+        let rt_ok = q.expected_chunks.is_empty()
+            || q.expected_chunks
+                .iter()
+                .all(|ec| dec.chunk_ids.iter().any(|c| c == ec));
+        if !q.expected_chunks.is_empty() {
+            rt_total += 1;
+            if rt_ok {
+                rt_pass += 1;
+            }
+        }
+        if !cat_stats.contains_key(&q.category) {
+            cat_order.push(q.category.clone());
+        }
+        let ce = cat_stats.entry(q.category.clone()).or_insert((0, 0, 0, 0));
+        if !q.expected_chunks.is_empty() {
+            ce.1 += 1;
+            if rt_ok {
+                ce.0 += 1;
+            }
+        }
+        ce.2 += dyn_cnt;
+        ce.3 += dec.total_tokens;
+        rt_times.push(dec.route_ms);
+        sum_dyn += dyn_cnt;
+        sum_toks += dec.total_tokens;
+
+        println!(
+            "{:<24} {:<12} {:>7.3} {:>5.0}K {:>6} {:<6} [{}]",
+            q.id,
+            q.category,
+            dec.route_ms,
+            dec.total_tokens as f64 / 1024.0,
+            dyn_cnt,
+            if rt_ok { "PASS" } else { "MISS" },
+            dec.chunk_ids.join(","),
+        );
+        if !rt_ok {
+            println!("    EXPECTED: [{}]", q.expected_chunks.join(","));
+        }
+        if o.router_cfg.explain {
+            if let Some(ref p) = plan {
+                println!(
+                    "    EXPLAIN tier={} posts={} cov={:.0}% stripped={:?} hubs={:?} comp={:?} terms={:?}",
+                    p.tier,
+                    p.postings_examined,
+                    p.primary_idf_cov * 100.0,
+                    p.stripped_suffixes,
+                    p.hub_credits,
+                    p.complementary_added,
+                    p.query_terms,
+                );
+            }
+        }
+        let tier = plan.as_ref().map_or("legacy", |p| p.tier.as_str());
+        let chunks_j = dec
+            .chunk_ids
+            .iter()
+            .map(|c| json::json_str(c))
+            .collect::<Vec<_>>()
+            .join(",");
+        let exp_j = q
+            .expected_chunks
+            .iter()
+            .map(|c| json::json_str(c))
+            .collect::<Vec<_>>()
+            .join(",");
+        json_rows.push(format!(
+            "{{\"id\":{},\"category\":{},\"tier\":{},\"expected_chunks\":[{exp_j}],\"chunks\":[{chunks_j}],\"dyn_chunks\":{dyn_cnt},\"active_toks\":{},\"route_ms\":{:.3},\"rt_ok\":{rt_ok}}}",
+            json::json_str(&q.id),
+            json::json_str(&q.category),
+            json::json_str(tier),
+            dec.total_tokens,
+            dec.route_ms,
+        ));
+    }
+
+    rt_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let avg_rt = rt_times.iter().sum::<f64>() / rt_times.len().max(1) as f64;
+    let p95_rt = rt_times
+        .get(((rt_times.len() as f64 * 0.95) as usize).min(rt_times.len().saturating_sub(1)))
+        .copied()
+        .unwrap_or(0.0);
+    let nq = queries.len().max(1) as f64;
+    println!("\n=== bench-router summary ===");
+    println!(
+        "  Overall routing   : {rt_pass}/{rt_total} ({:.1}%) | avg_dyn={:.2} | avg_ctx={:.1}K | route avg={avg_rt:.3} ms p95={p95_rt:.3} ms | boot={:.2} ms",
+        100.0 * rt_pass as f64 / rt_total.max(1) as f64,
+        sum_dyn as f64 / nq,
+        (sum_toks as f64 / nq) / 1024.0,
+        ctx.boot_ms,
+    );
+    if cat_order.len() > 1 {
+        for cat in &cat_order {
+            let (p, t, d, tk) = cat_stats[cat];
+            println!(
+                "    {:<14} : {p}/{t} ({:5.1}%) | avg_dyn={:.2} | avg_ctx={:.1}K",
+                cat,
+                100.0 * p as f64 / t.max(1) as f64,
+                d as f64 / t.max(1) as f64,
+                (tk as f64 / t.max(1) as f64) / 1024.0,
+            );
+        }
+    }
+    if let Some(ref outp) = o.out_path {
+        let body = format!(
+            "{{\"corpus\":{},\"router_kind\":{},\"boot_ms\":{:.2},\"ikv_verify_ms\":{:.2},\"ikv_checked\":{},\"rt_pass\":{rt_pass},\"rt_total\":{rt_total},\"avg_dyn_chunks\":{:.3},\"avg_active_toks\":{:.1},\"avg_route_ms\":{:.3},\"p95_route_ms\":{:.3},\"results\":[{}]}}\n",
+            json::json_str(&ctx.manifest.corpus_name),
+            json::json_str(&ctx.router_kind),
+            ctx.boot_ms,
+            ctx.ikv_verify_ms,
+            ctx.ikv_checked,
+            sum_dyn as f64 / nq,
+            sum_toks as f64 / nq,
+            avg_rt,
+            p95_rt,
+            json_rows.join(",")
+        );
+        std::fs::write(outp, body).expect("write --out JSON");
+        println!("  Saved JSON report -> {outp}");
+    }
+}
+
 fn run_pool_query(
     eng: &Engine,
     tk: &Tokenizer,
-    router: &ChunkRouter,
+    router: &ActiveRouter,
     pool: &mut RamCartridgePool,
     hdr: &str,
     prompt: &str,
     o: &Opts,
     max_toks: usize,
-) -> Result<(String, cartridge_pool::RouteDecision, cartridge_pool::MountStats, f64, f64, usize), String> {
-    let decision = router.route(prompt, pool.vram_resident_ids(), o.max_active_toks, o.top_chunks);
+) -> Result<(String, RouteDecision, Option<RoutePlan>, cartridge_pool::MountStats, f64, f64, usize), String> {
+    let (decision, plan) = router.route(prompt, pool.vram_resident_ids(), o.max_active_toks, o.top_chunks);
     let mstats = pool.mount_chunks(eng, tk, hdr, &decision.chunk_ids)?;
 
     let mut qtoks = tk.encode("\n\n", false);
@@ -1238,19 +1767,19 @@ fn run_pool_query(
     r.end(&mut out_bytes);
     let text = String::from_utf8_lossy(&out_bytes).into_owned();
     let dec_tok_s = sess.stats.gen_tokens as f64 / sess.stats.gen_time.as_secs_f64().max(1e-9);
-    Ok((text, decision, mstats, pf_ms, dec_tok_s, sess.stats.gen_tokens))
+    Ok((text, decision, plan, mstats, pf_ms, dec_tok_s, sess.stats.gen_tokens))
 }
 
 fn bench_pool(o: &Opts) {
-    let manifest_path = o.manifest.as_deref().unwrap_or_else(|| {
-        eprintln!("bench-pool requires --manifest <manifest.json>");
-        std::process::exit(2);
-    });
-    let manifest = CorpusManifest::load(manifest_path).unwrap_or_else(|e| panic!("{e}"));
-    let t_idx = Instant::now();
-    let router = ChunkRouter::build(&manifest);
-    let idx_ms = t_idx.elapsed().as_secs_f64() * 1e3;
+    let ctx = load_pool_router(o);
+    let manifest = &ctx.manifest;
     let total_corpus_toks: usize = manifest.chunks.iter().map(|c| c.tokens).sum();
+    let pinned_set: std::collections::HashSet<&str> = manifest
+        .chunks
+        .iter()
+        .filter(|c| c.pinned)
+        .map(|c| c.id.as_str())
+        .collect();
 
     engine::set_kv_mode(KvMode::Kv4);
     let mut sp = o.sparse;
@@ -1263,18 +1792,26 @@ fn bench_pool(o: &Opts) {
     let tk = Tokenizer::load(&eng.g);
 
     let ram_budget_bytes = (o.ram_budget_gib * (1u64 << 30) as f64) as usize;
-    let mut pool = RamCartridgePool::new(&manifest, ram_budget_bytes, o.ram_pin);
+    let mut pool = RamCartridgePool::new(manifest, ram_budget_bytes, o.ram_pin);
     println!(
-        "=== bench-pool: '{}' | {} chunks ({} total tok) | {} notes ({} terms) indexed in {:.1} ms | RAM budget {:.1} GiB (pin={}) ===",
+        "=== bench-pool: '{}' | {} chunks ({} total tok) | {} | boot={:.1} ms (ikv_check={}/{} in {:.1} ms) | RAM budget {:.1} GiB (pin={}) ===",
         manifest.corpus_name,
         manifest.chunks.len(),
         total_corpus_toks,
-        router.num_notes(),
-        router.num_terms(),
-        idx_ms,
+        ctx.router.summary_str(),
+        ctx.boot_ms,
+        ctx.ikv_checked,
+        manifest.chunks.len(),
+        ctx.ikv_verify_ms,
         o.ram_budget_gib,
         o.ram_pin,
     );
+    if !ctx.ikv_mismatched.is_empty() {
+        eprintln!(
+            "  [WARN] stale .ikv headers detected: {}",
+            ctx.ikv_mismatched.join(", ")
+        );
+    }
     if o.preload {
         let (loaded, ms) = pool.preload(&eng).unwrap_or_else(|e| panic!("preload failed: {e}"));
         let gib = pool.ram_used_bytes() as f64 / (1u64 << 30) as f64;
@@ -1288,63 +1825,7 @@ fn bench_pool(o: &Opts) {
         );
     }
 
-    struct QItem {
-        id: String,
-        prompt: String,
-        must_contain: Vec<String>,
-        expected_chunk: Option<String>,
-    }
-    let queries: Vec<QItem> = if let Some(ref qp) = o.queries {
-        let raw = std::fs::read_to_string(qp).expect("read --queries JSON");
-        let jv = json::JsonValue::parse(&raw).expect("parse --queries JSON");
-        jv.as_arr()
-            .expect("--queries must be a JSON array")
-            .iter()
-            .enumerate()
-            .map(|(i, item)| QItem {
-                id: item
-                    .get("id")
-                    .and_then(json::JsonValue::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("Q{}", i + 1)),
-                prompt: item
-                    .get("prompt")
-                    .and_then(json::JsonValue::as_str)
-                    .expect("query missing 'prompt'")
-                    .to_string(),
-                must_contain: item
-                    .get("must_contain")
-                    .and_then(json::JsonValue::as_arr)
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(json::JsonValue::as_str)
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                expected_chunk: item
-                    .get("expected_chunk")
-                    .and_then(json::JsonValue::as_str)
-                    .map(str::to_string),
-            })
-            .collect()
-    } else {
-        vec![
-            QItem {
-                id: "Q1_cold".into(),
-                prompt: o.prompt.clone(),
-                must_contain: Vec::new(),
-                expected_chunk: None,
-            },
-            QItem {
-                id: "Q2_warm_hit".into(),
-                prompt: o.prompt.clone(),
-                must_contain: Vec::new(),
-                expected_chunk: None,
-            },
-        ]
-    };
-
+    let queries = load_pool_queries(o);
     let hdr = pool_header_str(o);
     let max_toks = if o.n_set { o.n } else { 384 };
     println!(
@@ -1356,17 +1837,28 @@ fn bench_pool(o: &Opts) {
     let mut qa_total = 0usize;
     let mut rt_pass = 0usize;
     let mut rt_total = 0usize;
+    let mut cat_order: Vec<String> = Vec::new();
+    let mut cat_stats: std::collections::HashMap<String, (usize, usize, usize, usize, usize)> =
+        std::collections::HashMap::new(); // (rt_ok, rt_tot, qa_ok, qa_tot, dyn_sum)
     let mut json_rows: Vec<String> = Vec::new();
     let mut dec_speeds: Vec<f64> = Vec::new();
     let mut cold_dma_gbps: Vec<f64> = Vec::new();
     let mut partial_ttfts: Vec<f64> = Vec::new();
     let mut full_ttfts: Vec<f64> = Vec::new();
+    let mut all_ttfts: Vec<f64> = Vec::new();
+    let mut sum_dyn = 0usize;
+    let mut sum_active_toks = 0usize;
 
     for q in &queries {
-        let (text, dec, ms, pf_ms, dec_tps, gen_n) =
-            run_pool_query(&eng, &tk, &router, &mut pool, &hdr, &q.prompt, o, max_toks)
+        let (text, dec, plan, ms, pf_ms, dec_tps, gen_n) =
+            run_pool_query(&eng, &tk, &ctx.router, &mut pool, &hdr, &q.prompt, o, max_toks)
                 .unwrap_or_else(|e| panic!("query {} failed: {e}", q.id));
         let ttft_ms = dec.route_ms + ms.total_mount_ms + pf_ms;
+        let dyn_cnt = dec
+            .chunk_ids
+            .iter()
+            .filter(|id| !pinned_set.contains(id.as_str()))
+            .count();
         let low = text.to_ascii_lowercase();
         let hits = q
             .must_contain
@@ -1380,16 +1872,36 @@ fn bench_pool(o: &Opts) {
                 qa_pass += 1;
             }
         }
-        let rt_ok = q
-            .expected_chunk
-            .as_ref()
-            .is_none_or(|ec| dec.chunk_ids.iter().any(|c| c == ec));
-        if q.expected_chunk.is_some() {
+        let rt_ok = q.expected_chunks.is_empty()
+            || q.expected_chunks
+                .iter()
+                .all(|ec| dec.chunk_ids.iter().any(|c| c == ec));
+        if !q.expected_chunks.is_empty() {
             rt_total += 1;
             if rt_ok {
                 rt_pass += 1;
             }
         }
+        if !cat_stats.contains_key(&q.category) {
+            cat_order.push(q.category.clone());
+        }
+        let ce = cat_stats.entry(q.category.clone()).or_insert((0, 0, 0, 0, 0));
+        if !q.expected_chunks.is_empty() {
+            ce.1 += 1;
+            if rt_ok {
+                ce.0 += 1;
+            }
+        }
+        if !q.must_contain.is_empty() {
+            ce.3 += 1;
+            if qa_ok {
+                ce.2 += 1;
+            }
+        }
+        ce.4 += dyn_cnt;
+        sum_dyn += dyn_cnt;
+        sum_active_toks += ms.end_pos;
+
         let res_tag = if q.must_contain.is_empty() {
             "OK".to_string()
         } else if qa_ok {
@@ -1398,6 +1910,7 @@ fn bench_pool(o: &Opts) {
             format!("FAIL({hits}/{})", q.must_contain.len())
         };
         dec_speeds.push(dec_tps);
+        all_ttfts.push(ttft_ms);
         if ms.dma_bytes > 0 {
             cold_dma_gbps.push(ms.dma_gib_s());
         }
@@ -1421,19 +1934,41 @@ fn bench_pool(o: &Opts) {
             res_tag,
             dec.chunk_ids.join(","),
         );
+        if o.router_cfg.explain {
+            if let Some(ref p) = plan {
+                println!(
+                    "    EXPLAIN tier={} posts={} cov={:.0}% stripped={:?} hubs={:?} comp={:?}",
+                    p.tier,
+                    p.postings_examined,
+                    p.primary_idf_cov * 100.0,
+                    p.stripped_suffixes,
+                    p.hub_credits,
+                    p.complementary_added,
+                );
+            }
+        }
         if !qa_ok {
             let snip: String = text.replace('\n', " ").chars().take(180).collect();
-            println!("    MISS {}: {snip}", q.id);
+            println!("    MISS {} (rt_ok={rt_ok}): {snip}", q.id);
         }
+        let tier = plan.as_ref().map_or("legacy", |p| p.tier.as_str());
         let chunks_j = dec
             .chunk_ids
             .iter()
             .map(|c| json::json_str(c))
             .collect::<Vec<_>>()
             .join(",");
+        let exp_j = q
+            .expected_chunks
+            .iter()
+            .map(|c| json::json_str(c))
+            .collect::<Vec<_>>()
+            .join(",");
         json_rows.push(format!(
-            "{{\"id\":{},\"vram_hit\":{},\"chunks\":[{chunks_j}],\"route_ms\":{:.3},\"disk_ms\":{:.2},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"tail_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2},\"gen_tokens\":{gen_n},\"active_toks\":{},\"qa_ok\":{qa_ok},\"rt_ok\":{rt_ok},\"output\":{}}}",
+            "{{\"id\":{},\"category\":{},\"tier\":{},\"expected_chunks\":[{exp_j}],\"vram_hit\":{},\"chunks\":[{chunks_j}],\"dyn_chunks\":{dyn_cnt},\"route_ms\":{:.3},\"disk_ms\":{:.2},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"tail_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2},\"gen_tokens\":{gen_n},\"active_toks\":{},\"qa_ok\":{qa_ok},\"rt_ok\":{rt_ok},\"output\":{}}}",
             json::json_str(&q.id),
+            json::json_str(&q.category),
+            json::json_str(tier),
             json::json_str(ms.vram_hit_kind),
             dec.route_ms,
             ms.disk_load_ms,
@@ -1450,10 +1985,27 @@ fn bench_pool(o: &Opts) {
     }
 
     let avg = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
+    let nq = queries.len().max(1) as f64;
     println!("\n=== bench-pool summary ===");
     println!(
-        "  Q&A recall        : {qa_pass}/{qa_total} | Routing hit: {rt_pass}/{rt_total}"
+        "  Q&A recall        : {qa_pass}/{qa_total} ({:.1}%) | Routing hit: {rt_pass}/{rt_total} ({:.1}%) | avg_dyn={:.2} | avg_ctx={:.1}K",
+        100.0 * qa_pass as f64 / qa_total.max(1) as f64,
+        100.0 * rt_pass as f64 / rt_total.max(1) as f64,
+        sum_dyn as f64 / nq,
+        (sum_active_toks as f64 / nq) / 1024.0,
     );
+    if cat_order.len() > 1 {
+        for cat in &cat_order {
+            let (rp, rt, qp, qt, dc) = cat_stats[cat];
+            println!(
+                "    {:<14} : route {rp}/{rt} ({:5.1}%) | Q&A {qp}/{qt} ({:5.1}%) | avg_dyn={:.2}",
+                cat,
+                100.0 * rp as f64 / rt.max(1) as f64,
+                100.0 * qp as f64 / qt.max(1) as f64,
+                dc as f64 / rt.max(1) as f64,
+            );
+        }
+    }
     println!(
         "  RAM pool          : {}/{} chunks cached ({:.2} GiB / {:.1} GiB, pin={}) | hits={} misses={} evictions={}",
         pool.ram_cached_count(),
@@ -1466,20 +2018,29 @@ fn bench_pool(o: &Opts) {
         pool.total_ram_evictions,
     );
     println!(
-        "  VRAM reuse        : full_hits={} partial_hits={} cold_swaps={} | avg DMA {:.2} GiB/s | avg partial TTFT {:.1} ms | avg full-hit TTFT {:.1} ms | avg decode {:.1} tok/s",
+        "  VRAM reuse        : full_hits={} partial_hits={} cold_swaps={} | avg DMA {:.2} GiB/s | avg overall TTFT {:.1} ms | avg partial TTFT {:.1} ms | avg full-hit TTFT {:.1} ms | avg decode {:.1} tok/s",
         pool.total_vram_full_hits,
         pool.total_vram_partial_hits,
         pool.total_vram_cold_swaps,
         avg(&cold_dma_gbps),
+        avg(&all_ttfts),
         avg(&partial_ttfts),
         avg(&full_ttfts),
         avg(&dec_speeds),
     );
     if let Some(ref outp) = o.out_path {
         let body = format!(
-            "{{\"corpus\":{},\"pin_ram\":{},\"qa_pass\":{qa_pass},\"qa_total\":{qa_total},\"rt_pass\":{rt_pass},\"rt_total\":{rt_total},\"results\":[{}]}}\n",
+            "{{\"corpus\":{},\"router_kind\":{},\"boot_ms\":{:.2},\"ikv_verify_ms\":{:.2},\"ikv_checked\":{},\"pin_ram\":{},\"qa_pass\":{qa_pass},\"qa_total\":{qa_total},\"rt_pass\":{rt_pass},\"rt_total\":{rt_total},\"avg_dyn_chunks\":{:.3},\"avg_active_toks\":{:.1},\"avg_ttft_ms\":{:.2},\"avg_decode_tok_s\":{:.2},\"results\":[{}]}}\n",
             json::json_str(&manifest.corpus_name),
+            json::json_str(&ctx.router_kind),
+            ctx.boot_ms,
+            ctx.ikv_verify_ms,
+            ctx.ikv_checked,
             o.ram_pin,
+            sum_dyn as f64 / nq,
+            sum_active_toks as f64 / nq,
+            avg(&all_ttfts),
+            avg(&dec_speeds),
             json_rows.join(",")
         );
         std::fs::write(outp, body).expect("write --out JSON");
@@ -1491,12 +2052,8 @@ fn serve_pool(o: &Opts) {
     use std::io::Read;
     use std::net::TcpListener;
 
-    let manifest_path = o.manifest.as_deref().unwrap_or_else(|| {
-        eprintln!("serve-pool requires --manifest <manifest.json>");
-        std::process::exit(2);
-    });
-    let manifest = CorpusManifest::load(manifest_path).unwrap_or_else(|e| panic!("{e}"));
-    let router = ChunkRouter::build(&manifest);
+    let ctx = load_pool_router(o);
+    let manifest = &ctx.manifest;
 
     engine::set_kv_mode(KvMode::Kv4);
     let mut sp = o.sparse;
@@ -1509,7 +2066,7 @@ fn serve_pool(o: &Opts) {
     let tk = Tokenizer::load(&eng.g);
 
     let ram_budget_bytes = (o.ram_budget_gib * (1u64 << 30) as f64) as usize;
-    let mut pool = RamCartridgePool::new(&manifest, ram_budget_bytes, o.ram_pin);
+    let mut pool = RamCartridgePool::new(manifest, ram_budget_bytes, o.ram_pin);
     if o.preload {
         let (loaded, ms) = pool.preload(&eng).unwrap_or_else(|e| panic!("preload failed: {e}"));
         eprintln!(
@@ -1523,10 +2080,12 @@ fn serve_pool(o: &Opts) {
     let hdr = pool_header_str(o);
     let listener = TcpListener::bind(&o.bind).unwrap_or_else(|e| panic!("bind {}: {e}", o.bind));
     eprintln!(
-        "[serve-pool] listening on http://{} ({} chunks, {} notes, max_active_toks={}, pin={})",
+        "[serve-pool] listening on http://{} ({} chunks, {} notes, router={}, boot={:.1} ms, max_active_toks={}, pin={})",
         o.bind,
         manifest.chunks.len(),
-        router.num_notes(),
+        ctx.router.num_notes(),
+        ctx.router_kind,
+        ctx.boot_ms,
         o.max_active_toks,
         o.ram_pin,
     );
@@ -1575,8 +2134,10 @@ fn serve_pool(o: &Opts) {
                     .collect::<Vec<_>>()
                     .join(",");
                 let s = format!(
-                    "{{\"status\":\"ok\",\"corpus\":{},\"chunks_total\":{},\"ram_cached\":{},\"ram_used_mib\":{:.1},\"pin_ram\":{},\"vram_chunks\":[{vram_j}],\"ram_hits\":{},\"ram_misses\":{},\"vram_full_hits\":{},\"vram_partial_hits\":{},\"vram_cold_swaps\":{}}}",
+                    "{{\"status\":\"ok\",\"corpus\":{},\"router_kind\":{},\"boot_ms\":{:.2},\"chunks_total\":{},\"ram_cached\":{},\"ram_used_mib\":{:.1},\"pin_ram\":{},\"vram_chunks\":[{vram_j}],\"ram_hits\":{},\"ram_misses\":{},\"vram_full_hits\":{},\"vram_partial_hits\":{},\"vram_cold_swaps\":{}}}",
                     json::json_str(&manifest.corpus_name),
+                    json::json_str(&ctx.router_kind),
+                    ctx.boot_ms,
                     manifest.chunks.len(),
                     pool.ram_cached_count(),
                     pool.ram_used_bytes() as f64 / (1u64 << 20) as f64,
@@ -1617,9 +2178,10 @@ fn serve_pool(o: &Opts) {
                         continue;
                     }
                 };
-                match run_pool_query(&eng, &tk, &router, &mut pool, &hdr, &prompt, o, max_toks) {
-                    Ok((text, dec, ms, pf_ms, dec_tps, gen_n)) => {
+                match run_pool_query(&eng, &tk, &ctx.router, &mut pool, &hdr, &prompt, o, max_toks) {
+                    Ok((text, dec, plan, ms, pf_ms, dec_tps, gen_n)) => {
                         let ttft = dec.route_ms + ms.total_mount_ms + pf_ms;
+                        let tier = plan.as_ref().map_or("legacy", |p| p.tier.as_str());
                         let chunks_j = dec
                             .chunk_ids
                             .iter()
@@ -1627,9 +2189,10 @@ fn serve_pool(o: &Opts) {
                             .collect::<Vec<_>>()
                             .join(",");
                         let resp = format!(
-                            "{{\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{gen_n}}},\"pool\":{{\"chunks\":[{chunks_j}],\"vram_hit\":{},\"route_ms\":{:.3},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2}}}}}",
+                            "{{\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{gen_n}}},\"pool\":{{\"tier\":{},\"chunks\":[{chunks_j}],\"vram_hit\":{},\"route_ms\":{:.3},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2}}}}}",
                             json::json_str(&text),
                             ms.end_pos,
+                            json::json_str(tier),
                             json::json_str(ms.vram_hit_kind),
                             dec.route_ms,
                             ms.dma_ms,
@@ -1767,6 +2330,8 @@ fn main() {
         "debug" => debug(&o),
         "prof" => prof(&o),
         "bench-emeans" => bench_emeans(&o),
+        "build-index" => build_index(&o),
+        "bench-router" => bench_router(&o),
         "bench-pool" => bench_pool(&o),
         "serve-pool" => serve_pool(&o),
         "help" | "-h" | "--help" => println!("{USAGE}"),

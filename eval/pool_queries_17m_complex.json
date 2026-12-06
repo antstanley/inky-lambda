@@ -1,0 +1,212 @@
+[
+  {
+    "id": "C01_buried_helm_contrast",
+    "category": "deep_body",
+    "expected_chunks": ["expanded_general_12"],
+    "prompt": "In the Holistic Evaluation of Language Models (HELM), what happened to GLM accuracy on the IMDB contrast set when examples changed meaning, and which model led CivilComments toxicity detection at what accuracy? Reply concisely with exact numbers.",
+    "must_contain": ["95.6", "86.9", "66.8"]
+  },
+  {
+    "id": "C02_buried_sparks_presidio",
+    "category": "deep_body",
+    "expected_chunks": ["expanded_general_13"],
+    "prompt": "In the early GPT-4 evaluation on personally identifiable information detection, what percentage of sentences did GPT-4 match the reference count compared with Presidio, and how often did GPT-4 acting as a judge prefer its own answer? Reply concisely with exact numbers.",
+    "must_contain": ["77.4", "40.8", "87.76"]
+  },
+  {
+    "id": "C03_buried_nllb_toxicity",
+    "category": "deep_body",
+    "expected_chunks": ["expanded_general_11"],
+    "prompt": "In the No Language Left Behind machine translation study, what average percentages of translations out of English and into English were flagged by the detector for potential added toxicity? Reply concisely with exact numbers.",
+    "must_contain": ["0.80", "0.27"]
+  },
+  {
+    "id": "C04_buried_regents_science",
+    "category": "deep_body",
+    "expected_chunks": ["expanded_general_08"],
+    "prompt": "On the New York Regents eighth-grade science exam cited in the foundation models opportunities and risks report, what scores were reported for the best 2018 system versus the adapted 2019 foundation model? Reply concisely with exact numbers.",
+    "must_contain": ["73.1", "91.6"]
+  },
+  {
+    "id": "C05_buried_sglang_compiler",
+    "category": "deep_body",
+    "expected_chunks": ["expanded_serving_sys_01"],
+    "prompt": "In the compiler optimization case study for SGLang structured language model programs, in how many of 15 templates did GPT-4 graph reordering preserve semantics, and by how many tokens did it increase the shareable prefix on average? Reply concisely with exact numbers.",
+    "must_contain": ["12", "60"]
+  },
+  {
+    "id": "C06_buried_cachegen_slo",
+    "category": "deep_body",
+    "expected_chunks": ["expanded_kv_quant_01"],
+    "prompt": "On LongChat bandwidth traces, how much did CacheGen adaptive KV streaming reduce the 1-second time-to-first-token SLO violation rate? Reply concisely with exact percentages.",
+    "must_contain": ["81", "8"]
+  },
+  {
+    "id": "C07_cc_tinyclick_screenspot",
+    "category": "camelcase",
+    "expected_chunks": ["expanded_general_23"],
+    "prompt": "What parameter count (in billions) and Screen Spot benchmark accuracy are reported for the compact tiny click vision-language GUI grounding model? Reply concisely with exact numbers.",
+    "must_contain": ["0.27", "73"]
+  },
+  {
+    "id": "C08_cc_scalesim_agentsociety",
+    "category": "camelcase",
+    "expected_chunks": ["expanded_agents_rag_05"],
+    "prompt": "In the agent society simulation benchmark, by what percentage range did invocation-distance prefetching cut first-token latency compared with hi cache under high concurrency? Reply concisely with exact numbers.",
+    "must_contain": ["48", "68"]
+  },
+  {
+    "id": "C09_cc_ddp_nccl",
+    "category": "camelcase",
+    "expected_chunks": ["expanded_serving_sys_01"],
+    "prompt": "In the PyTorch distributed data parallel study overlapping computation and all reduce communication on 32 GPUs with NCCL, by what percentages were ResNet 50 and BERT sped up? Reply concisely with exact numbers.",
+    "must_contain": ["38.0", "35.2"]
+  },
+  {
+    "id": "C10_cc_longlora_65k",
+    "category": "camelcase",
+    "expected_chunks": ["expanded_sparse_attn_01"],
+    "prompt": "At a context length of 65,536 tokens, what percentage of plain LoRA training time did long lora require? Reply concisely with the exact percentage.",
+    "must_contain": ["56.6"]
+  },
+  {
+    "id": "C11_cc_toolalpaca_unseen",
+    "category": "camelcase",
+    "expected_chunks": ["expanded_agents_rag_02"],
+    "prompt": "On 10 unseen simulated tools evaluated by a human reviewer, what human acceptance rates did tool alpaca 7B and 13B achieve? Reply concisely with exact percentages.",
+    "must_contain": ["73", "75"]
+  },
+  {
+    "id": "C12_cc_agents2_androidworld",
+    "category": "camelcase",
+    "expected_chunks": ["expanded_agents_rag_10"],
+    "prompt": "On the android world smartphone benchmark, what success rate and relative improvement over the previous best did Agent S2 report? Reply concisely with exact percentages.",
+    "must_contain": ["54.3", "16.5"]
+  },
+  {
+    "id": "C13_hub_vgg_ilsvrc",
+    "category": "hub_credit",
+    "expected_chunks": ["expanded_general_01"],
+    "prompt": "In Very Deep Convolutional Networks for Large-Scale Image Recognition, what top-five test error won the ILSVRC 2014 localisation challenge, and what VOC 2012 action classification mAP did combined VGG models reach using whole images? Reply concisely.",
+    "must_contain": ["25.3", "79.2"]
+  },
+  {
+    "id": "C14_hub_faiss_gpu",
+    "category": "hub_credit",
+    "expected_chunks": ["expanded_general_03"],
+    "prompt": "In Billion-Scale Similarity Search with GPUs, what percentage of theoretical peak performance did the GPU k-selection design reach, and how many times faster was nearest-neighbor search than the prior GPU state of the art? Reply concisely.",
+    "must_contain": ["55", "8.5"]
+  },
+  {
+    "id": "C15_hub_decanlp_mqan",
+    "category": "hub_credit",
+    "expected_chunks": ["expanded_general_04"],
+    "prompt": "In The Natural Language Decathlon: Multitask Learning as Question Answering, what logical form exact match and database execution accuracy did MQAN reach on the WikiSQL test set? Reply concisely.",
+    "must_contain": ["72.4", "80.4"]
+  },
+  {
+    "id": "C16_hub_cayley_stiefel",
+    "category": "hub_credit",
+    "expected_chunks": ["expanded_general_06"],
+    "prompt": "In Efficient Riemannian Optimization on the Stiefel Manifold via the Cayley Transform, what lowest classification error rates did Cayley ADAM with WRN-28-10 achieve on CIFAR10 and CIFAR100? Reply concisely.",
+    "must_contain": ["3.57", "18.10"]
+  },
+  {
+    "id": "C17_hub_pymt5_codesearchnet",
+    "category": "hub_credit",
+    "expected_chunks": ["expanded_general_07"],
+    "prompt": "In PyMT5: multi-mode translation of natural language and Python code with transformers, what percentage of method bodies generated by their best model on the CodeSearchNet test set were syntactically correct? Reply concisely.",
+    "must_contain": ["92.1"]
+  },
+  {
+    "id": "C18_hub_ordered_prompts",
+    "category": "hub_credit",
+    "expected_chunks": ["expanded_general_08"],
+    "prompt": "In Fantastically Ordered Prompts and Where to Find Them: Overcoming Few-Shot Prompt Order Sensitivity, what average relative improvements across eleven classification tasks were reported for Global Entropy and Local Entropy? Reply concisely.",
+    "must_contain": ["13", "9.6"]
+  },
+  {
+    "id": "C19_multi_lserve_vs_longlora",
+    "category": "multi_chunk",
+    "expected_chunks": ["expanded_sparse_attn_02", "expanded_sparse_attn_01"],
+    "prompt": "Compare LServe's LongBench score on Llama-3-8B against the percentage of plain LoRA training time used by LongLoRA at 65,536 tokens. Reply concisely with both exact numbers.",
+    "must_contain": ["38.6", "56.6"]
+  },
+  {
+    "id": "C20_multi_kvcomm_vs_pagedattn",
+    "category": "multi_chunk",
+    "expected_chunks": ["expanded_kv_quant_01", "expanded_serving_sys_01"],
+    "prompt": "Compare KVComm's four-agent MMLU accuracy after adding embedding distance against PagedAttention's KV-block sharing memory savings on Alpaca with beam search. Reply concisely with exact numbers for both.",
+    "must_contain": ["68.0", "37.6", "55.2"]
+  },
+  {
+    "id": "C21_multi_ponderpress_vs_agents2",
+    "category": "multi_chunk",
+    "expected_chunks": ["expanded_agents_rag_08", "expanded_agents_rag_10"],
+    "prompt": "Compare AndroidWorld benchmark success rates between Ponder & Press (with its own visual locator) and Agent S2. Reply concisely with both exact percentages.",
+    "must_contain": ["34.5", "54.3"]
+  },
+  {
+    "id": "C22_multi_xkv_vs_swag",
+    "category": "multi_chunk",
+    "expected_chunks": ["expanded_kv_quant_01", "expanded_general_34"],
+    "prompt": "Compare xKV's RULER accuracy on Llama-3.1-8B-Instruct at 8.03-fold compression with the SWAG best-model test accuracy on grounded commonsense inference. Reply concisely with both exact numbers.",
+    "must_contain": ["88.50", "59.2"]
+  },
+  {
+    "id": "C23_multi_r1onevision_vs_agentq",
+    "category": "multi_chunk",
+    "expected_chunks": ["expanded_agents_rag_06", "expanded_agents_rag_04"],
+    "prompt": "Compare R1-Onevision-7B's score on MathVista against base xLAM's exact product match success rate on held-out WebShop tasks in Agent Q. Reply concisely with both exact percentages.",
+    "must_contain": ["64.1", "28.6"]
+  },
+  {
+    "id": "C24_multi_cacheblend_vs_scalesim",
+    "category": "multi_chunk",
+    "expected_chunks": ["expanded_serving_sys_01", "expanded_agents_rag_05"],
+    "prompt": "Compare CacheBlend's Yi-34B TTFT speedup range when recomputing 5-18% of tokens against ScaleSim's first-token latency reduction versus HiCache in AgentSociety. Reply concisely with exact numbers for both.",
+    "must_contain": ["4.1", "6.6", "48", "68"]
+  },
+  {
+    "id": "C25_boiler_anchor_mooncake",
+    "category": "adversarial",
+    "expected_chunks": ["core_curated"],
+    "prompt": "According to notes/papers/mooncake.md, what percentage more requests handled on real workloads are reported, and what is its arXiv identifier? Cite the relevant source and explain the execution path. Do not modify files.",
+    "must_contain": ["75%", "2407.00079"]
+  },
+  {
+    "id": "C26_boiler_dynamic_optcache",
+    "category": "adversarial",
+    "expected_chunks": ["expanded_general_14"],
+    "prompt": "In the study on optimal caching and model multiplexing for large model inference, what fold improvements in floating-point operations and latency were achieved on real datasets? Reply concisely with exact numbers. Cite the relevant source and explain the execution path. Include file paths and line numbers. Do not edit the repository.",
+    "must_contain": ["4.3", "1.8"]
+  },
+  {
+    "id": "C27_boiler_quoted_hotpotqa",
+    "category": "adversarial",
+    "expected_chunks": ["expanded_agents_rag_01"],
+    "prompt": "In the manual review of 100 HotpotQA development and test examples, what percentage were \"chain reasoning\" and what percentage were judged unanswerable? Distinguish observed behavior from assumptions. Do not modify files.",
+    "must_contain": ["42", "2"]
+  },
+  {
+    "id": "C28_paraphrase_weinet",
+    "category": "adversarial",
+    "expected_chunks": ["expanded_moe_arch_01"],
+    "prompt": "What reading comprehension development-set exact match and F1 scores were reported for the WeiNet auto-associative recurrent memory model? Reply concisely with exact percentages.",
+    "must_contain": ["67.4", "76.8"]
+  },
+  {
+    "id": "C29_paraphrase_moa_alpacaeval",
+    "category": "adversarial",
+    "expected_chunks": ["expanded_moe_arch_02"],
+    "prompt": "What length-controlled win rate did Mixture-of-Agents reach on AlpacaEval 2.0? Reply concisely.",
+    "must_contain": ["65"]
+  },
+  {
+    "id": "C30_paraphrase_outlook_tls",
+    "category": "adversarial",
+    "expected_chunks": ["web_41"],
+    "prompt": "What encryption protocol does Microsoft report Outlook.com uses to protect incoming and outgoing email in transit when the other email provider also supports it? Reply concisely.",
+    "must_contain": ["TLS"]
+  }
+]
