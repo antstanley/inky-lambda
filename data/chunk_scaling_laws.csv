@@ -1,0 +1,20 @@
+section,label,param_value,secondary_value,metric_a,metric_b,metric_c,metric_d,source_type,notes
+chunk_granularity,4K,4000,79.4,58.15,19.38,2.8,0.0,Analytical (IKV1),Severe SWA+conv bloat
+chunk_granularity,16K,16000,179.0,25.78,10.93,11.4,0.0,Analytical (IKV1),High fixed overhead
+chunk_granularity,32K,32000,311.9,14.80,9.52,22.8,0.0,Analytical (IKV1),Moderate overhead
+chunk_granularity,64K,64000,577.7,7.99,8.81,45.5,0.0,Analytical (IKV1),Sub-50 ms swap
+chunk_granularity,128K,128000,1109.1,4.16,8.46,91.0,0.0,Analytical (IKV1),Sweet spot lower bound
+chunk_granularity,160K,160000,1374.9,3.36,8.39,113.8,0.0,Measured+Exact,Design point (105-chunk avg 159.5K; 114.2 ms obs)
+chunk_granularity,200K,200000,1707.1,2.70,8.34,142.2,0.0,Analytical (IKV1),Sweet spot upper bound
+chunk_granularity,256K,256000,2172.1,2.13,8.29,182.0,0.0,Analytical (IKV1),Near-200 ms swap
+chunk_granularity,512K,512000,4298.1,1.07,8.20,364.1,0.0,Analytical (IKV1),Distractor + pack drag starts
+chunk_granularity,1024K,1024000,8550.1,0.54,8.15,728.1,0.0,Analytical (IKV1),Monolithic territory
+corpus_scale,1.52M (10 chunks),1.519,1020,2.20,152.2,292.7,92.8,Measured L40S,route=0.25ms; ram=12.77GiB; pack1=14.1m
+corpus_scale,16.74M (105 chunks),16.745,23811,2.20,149.1,268.7,93.4,Measured L40S,route=2.10ms; ram=140.53GiB; pack1=150.8m
+corpus_scale,27.4M (g6e.8xl cap),27.400,39000,2.20,149.1,268.7,93.4,Projected (RAM),route=3.4ms; ram=230.0GiB; pack1=247m
+corpus_scale,56.0M (g6e.16xl cap),56.000,80000,2.20,149.1,268.7,93.4,Projected (RAM),route=7.0ms; ram=470.0GiB; pack1=504m
+corpus_scale,100M (NVMe/4x node),100.000,142000,2.20,149.1,268.7,93.4,Projected (Sharded),route=12.5ms; ram=839.3GiB; pack1=900m
+active_k,k=1 (Anchor 91K),91000,1,10.13,100.0,131.5,93.5,Measured L40S,Q04-Q06 anchor-only (0.8 GiB KV)
+active_k,k=2 (Focused 253K),253000,2,3.64,100.0,268.7,93.4,Measured L40S,105-chunk top-chunks=1 (2.2 GiB KV; 20/20 PASS)
+active_k,k=3 (Wide 420K),420000,3,2.19,78.6,347.6,90.6,Measured L40S,10-chunk top-chunks=2 (3.6 GiB KV; 11/14 PASS)
+active_k,Mono 1.36M (~9 ch),1362495,9,0.68,71.4,1283.4,84.8,Measured L40S,Monolithic 1.36M (12.1 GiB KV; 5/7 PASS)

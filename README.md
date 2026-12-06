@@ -182,8 +182,8 @@ SPOT_MAX_CONTEXT.md      3.25M Spot EC2 L40S + local NVMe SSD NIAH ladder, 99.41
 NIAH_METHODOLOGY.md      Technical guide to tools/niah_ladder.py, sparse KvPageWht2 mechanics & real-world task mapping
 COST_ANALYSIS.md         End-to-end AWS cost model (Lambda LMI-GPU vs Spot EC2, 64K-3.25M, .ikv, S3, SQS & networking)
 docs/                    Detailed experiment logs (SPARSE_EMEANS, CHUNKED_RAM_HOTLOAD, LMI_GPU_CARTRIDGE_SHARING)
-data/                    31 canonical CSV datasets backing every table and chart (see data/README.md)
-charts/                  37 reproducible 200-DPI PNG charts (29 per-topic + 8 cross-benchmark synthesis charts)
+data/                    32 canonical CSV datasets backing every table and chart (see data/README.md)
+charts/                  38 reproducible 200-DPI PNG charts (30 per-topic + 8 cross-benchmark synthesis charts)
 tools/generate_charts.py Reproducible Python (matplotlib/numpy) chart generator (`uv run tools/generate_charts.py`)
 tools/chunk_corpus.py    Topic-coherent corpus partitioner & parallel .ikv manifest builder
 tools/niah_ladder.py     Incremental NIAH context-scaling harness (--target lambda|http|cli, auto prompt_s3 staging)

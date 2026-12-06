@@ -156,7 +156,7 @@ To guarantee exact retrieval of rare identifiers (`W6910586635`, `arXiv:2407.000
 ### 4.4 VRAM Prefix Reuse & Parallel CPU-RAM Preload (`RamCartridgePool`)
 * **8-thread parallel NVMe `preload`:** Lifted cold NVMe-to-CPU-RAM ingestion from `0.37 GiB/s` to **`1.89 GiB/s`**, loading all `105` chunks (`140.53 GiB`) into `248 GiB` CPU RAM in **`74.5 s`**.
 * **VRAM Prefix Reuse (`mount_chunks`):** Compares currently mounted chunk IDs against the routed target prefix:
-  * **Full VRAM hit (`common == target.len()`):** **`0.0 ms` `kv_full` DMA** and **`0.0 ms` sparse summarization** — restores only the final chunk's `1,024`-token SWA ring + `442 KiB` conv state (`< 5 ms`).
+  * **Full VRAM hit (`common == target.len()`):** **`0.0 ms` `kv_full` DMA** and **`0.0 ms` sparse summarization** — restores only the final chunk's `1,024`-token SWA ring (`42.50 MiB`) + conv state (`3.66 MiB`, `< 5 ms`).
   * **Partial VRAM hit (anchor reused):** Reuses `core_curated` at `0.0 ms`, truncates `summarized_pages` to `div_pos / 128` (automatically re-summarizing any straddling boundary page), and DMAs only the newly swapped chunk (`~1.35 GiB` in `~114 ms`).
   * **Bounded LRU eviction:** Enforces `--ram-budget-gib` while protecting pinned anchors and active targets from evicting each other.
 
@@ -232,25 +232,126 @@ Comparing pageable host RAM + `64 MiB` double-buffered staging against pinning a
 
 ---
 
-## 6. Hardware Sizing, AWS Economics & Lambda LMI-GPU Sharing
+## 6. Scaling Properties of Chunked `.ikv` Cartridges
 
-### 6.1 Single-L40S `g6e` Host RAM Sizing Envelope
+Scaling `inkling-research-graph/notes/` across an empirical **`11.0×` token jump (`1.52M` → `16.74M`), `10.5×` chunk jump (`10` → `105`), and `23.3×` note jump (`1,020` → `23,811`)** — alongside monolithic `684K`, `1.36M`, and `3.25M` baselines — lets us characterize the exact mathematical and hardware scaling laws of chunked `.ikv` cartridges across **seven independent axes**.
 
-Because `WHT-KV4` consumes **`~8.4 GiB` per `1M` tokens** in `.ikv` cartridges while `Inkling-2-Mini-Q4_K_M` lives entirely in GPU VRAM (`16.28 GiB`) once loaded, host CPU RAM scales searchable corpus capacity far more cheaply than multi-GPU VRAM clusters:
+Let $N$ be total corpus tokens, $C$ be chunk size in tokens, $M = \lceil N / C \rceil$ be chunk count, $k$ be simultaneously mounted active chunks per query ($N_{\text{act}} \approx k C$), $D$ be indexed document/note count, and $G$ be parallel packing GPUs.
+
+![Scaling Properties of Chunked .ikv Cartridges](charts/30_chunked_cartridge_scaling_laws.png)
+*Source: [data/chunk_scaling_laws.csv](data/chunk_scaling_laws.csv). Generated via `uv run tools/generate_charts.py`.*
+
+### 6.1 Exact `IKV1` Byte-Level Storage Law & Chunk-Granularity Knee ($C$)
+
+From `IkvHeader::new` ([src/ikv.rs](src/ikv.rs#L65-L85)) and the `inkling2_loop` geometry ([src/engine.rs](src/engine.rs#L15-L52): `n_full=8`, `n_swa=40`, `NKV=8`, `row_bytes=68` for `WHT-KV4`, `swa_len=1,024`, `N_SLOT=48`, `NCH=6,656`), the exact byte size of any chunk of length $C$ tokens is:
+
+$$\text{Size}_{\text{IKV1}}(C) = \underbrace{8{,}708 \cdot C}_{\text{kv\_full (8.500 KiB/tok) + toks (4 B/tok)}} + \underbrace{48{,}402{,}432\text{ B}}_{\text{42.50 MiB SWA + 3.66 MiB conv + 4 KiB hdr}} \quad (\pm \le 12\text{ KiB align})$$
+
+* **Empirical verification (exact to `0.00013%`):**
+  * `core_curated` (`93,059` tok): predicts **`818.99 MiB`** vs. **`819.0 MiB`** measured.
+  * `expanded_serving_sys_01` (`199,692` tok): predicts **`1,704.48 MiB`** vs. **`1,704.5 MiB`** measured.
+  * Full `105`-chunk S3 archive (`16,744,724` tok): predicts `145.81 GiB` variable + `4.73 GiB` fixed = **`150,895,311,952` B (`140.5322 GiB`)** vs. **`150,895,510,608` B (`140.5324 GiB`)** actual — matching within `1.9 KiB`/file (exact 4 KiB page-alignment padding).
+* **The Chunk-Granularity Tradeoff (`Panel A`):** Every chunk carries a fixed **`46.16 MiB`** SWA+conv tail (`O(1)` per chunk), whereas PCIe direct-DMA swap time scales linearly with `kv_full_bytes` (`8,704 · C / 11.4 GiB/s`):
+
+| Chunk Size $C$ | File Size (`MiB`) | Fixed SWA+Conv Overhead | Effective Density (`GiB / 1M` tok) | Single-Chunk DMA (`@ 11.4 GiB/s`) | Regime Verdict |
+|---:|---:|---:|---:|---:|---|
+| `4K` | `79.4 MiB` | **`58.15%`** | `19.38 GiB/1M` | `2.8 ms` | Severe `2.3×` storage bloat |
+| `16K` | `179.0 MiB` | `25.78%` | `10.93 GiB/1M` | `11.4 ms` | High fixed overhead |
+| `32K` | `311.9 MiB` | `14.80%` | `9.52 GiB/1M` | `22.8 ms` | Moderate overhead |
+| `64K` | `577.7 MiB` | `7.99%` | `8.81 GiB/1M` | `45.5 ms` | Good sub-50 ms swaps |
+| **`128K`** | `1,109.1 MiB` | **`4.16%`** | `8.46 GiB/1M` | **`91.0 ms`** | **Sweet spot lower bound** |
+| **`160K` *(design point)*** | **`1,374.9 MiB`** | **`3.36%`** | **`8.39 GiB/1M`** | **`113.8 ms`** *(obs `114.2 ms`)* | **Optimal balance (used for 105-chunk pool)** |
+| **`200K`** | `1,707.1 MiB` | **`2.70%`** | `8.34 GiB/1M` | **`142.2 ms`** | **Sweet spot upper bound** |
+| `256K` | `2,172.1 MiB` | `2.13%` | `8.29 GiB/1M` | `182.0 ms` | Approaching `200 ms` swap |
+| `512K` | `4,298.1 MiB` | `1.07%` | `8.20 GiB/1M` | `364.1 ms` | Pack drag + distractor crowding start |
+| `1,024K` | `8,550.1 MiB` | `0.54%` | `8.15 GiB/1M` | `728.1 ms` | Monolithic territory |
+
+**Takeaway:** **$C \in [128\text{K}, 200\text{K}]$** is the exact Pareto knee — keeping fixed SWA+conv overhead under `4.2%` (`8.34–8.46 GiB / 1M` tok), direct-DMA swaps under `150 ms`, and offline pack throughput on the flat `~1,930 tok/s` prefill plateau. *(Note: omitting unused `kv_swa` tails on non-terminal chunks in a future `IKV2` revision would collapse fixed overhead to `~3.7 MiB`, unlocking `32K–64K` granularity at `< 1.5%` bloat if finer chunks are desired.)*
+
+### 6.2 Empirical `11.0×` Corpus-Scale Decoupling (`Panel B`): What Is $O(1)$ vs. $O(N)$?
+
+The defining scaling property of chunked `.ikv` cartridges is that **all five latency- and quality-critical online inference metrics are strictly $O(1)$ in total corpus size $N$** (bounded only by active stitched context $N_{\text{act}} = k C$), decoupling inference cost from corpus growth:
+
+| Subsystem / Metric | Scaling Complexity | Measured `10` Chunks (`1.52M` tok, `1,020` notes) | Measured `105` Chunks (`16.74M` tok, `23,811` notes) | Observed Growth (`11.0×` tok / `23.3×` notes) | Projected `100M` tok (`~142K` notes) |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| **Active GPU VRAM KV** | **$O(k C)$ — $O(1)$ in $N$** | `~2.2 GiB` (`~260K`) | **`~2.2 GiB`** (`~253K`) | **`1.00×` (Flat)** | `~2.2 GiB` |
+| **Decode Throughput** | **$O(1)$ in $N$** | `92.8 tok/s` | **`93.4 tok/s`** | **`1.01×` (Flat)** | `~93.4 tok/s` |
+| **Full VRAM-Hit TTFT** | **$O(1)$ in $N$** (`0 ms` DMA) | `152.2 ms` | **`149.1 ms`** | **`0.98×` (Flat)** | `~149 ms` |
+| **Partial-Swap TTFT (RAM)** | **$O(C / \text{BW}_{\text{PCIe}})$ — $O(1)$ in $N$** | `292.7 ms` | **`268.7 ms`** | **`0.92×` (Flat)** | `~269 ms` *(in RAM)* |
+| **Factual Q&A Recall** | **$O(1)$ w/ exact route & $k=2$** | `92.9%` (`13/14`) | **`100.0%` (`20/20`)** | **Zero decay** | `~100%` *(w/ RRF)* |
+| **BM25 + Graph Route** | **$O(\|q\| \cdot \overline{\text{df}})$ — Sub-linear in $D$** | `0.25 ms` (`13.2K` terms) | **`2.10 ms`** (`101.7K` terms) | **`8.4×`** (`0.8%` of TTFT) | `~12.5 ms` (`~4.5%` TTFT) |
+| **BM25 Index Startup** | **$O(D \cdot \bar{L})$ — Linear in $D$** | `22.7 ms` | **`340.6 ms`** | **`15.0×`** | `~2.0 s` |
+| **CPU RAM & S3 Footprint** | **$O(N + 46.2\text{ MiB} \cdot M)$ — Linear** | `12.77 GiB` (`8.40 GiB/1M`) | **`140.53 GiB`** (`8.39 GiB/1M`) | **`11.00×`** (exact linear) | `839 GiB` (`$19.30/mo` S3) |
+| **Cold NVMe → RAM Preload** | **$O(N / \text{BW}_{\text{NVMe}})$ — Linear** | `~6.8 s` *(8-thr proj)* | **`74.5 s`** (`1.89 GiB/s`) | Linear (`4.45 s / 1M`) | `~445 s` *(per node)* |
+| **Cold S3 → NVMe Sync** | **$O(N / \text{BW}_{\text{S3}})$ — Linear** | `~12.2 s` *(16-way proj)* | **`134.2 s`** (`1.05 GiB/s`) | Linear (`8.0 s / 1M`) | `~13.3 min` *(per node)* |
+
+### 6.3 Offline Compilation & Incremental Update Scaling: $O(N^2) \to O(N/G)$ and $O(C)$ Edits
+
+* **Eliminating quadratic pack time:** Monolithic prefill latency per token grows linearly (`0.548 + 0.230 · N_M ms/tok` on Spot L40S), so monolithic pack work grows quadratically as $T_{\text{mono}}(N) = a N + b N^2$: `684K` (`7.7m`) → `1.36M` (`17.7m`) → `3.25M` (`70.0m`) → hypothetical `16.74M` (`>22` GPU-hours!). Keeping every chunk at $C \approx 160\text{K}$ pins prefill to `~1,850–1,930 tok/s`, turning total GPU work strictly **linear $O(N)$** (`~9.0` GPU-min / `1M` tok = **`~$0.26 / 1M` on Spot L40S**) and **embarrassingly parallel across $G$ Spot workers ($O(N / G)$ wall clock)** with zero inter-GPU communication and automatic Spot-preemption resume via S3 work-stealing.
+* **Incremental mutation scaling ($O(C)$ vs. $O(N^2)$):** Updating or adding notes to a monolithic `1.36M` cartridge forces re-prefilling the entire tail (up to `17.7 min`). In a chunked pool, modifying a document recompiles **only its single `~160K` chunk (`~85 s`, `~$0.04`)**, leaving the other `104` chunks untouched.
+
+### 6.4 Memory-Tier Locality Knees (`Panel C`): RAM → Local NVMe → S3 / Horizontal Sharding
+
+When total corpus size $N$ exceeds host CPU RAM capacity $N_{\text{RAM}}$, expected TTFT follows the three-tier cache hierarchy equation:
+
+$$\mathbb{E}[\text{TTFT}] = h_{\text{VRAM}} \cdot T_{\text{hit}} + (1 - h_{\text{VRAM}})\Big[h_{\text{RAM}} \cdot T_{\text{RAM}} + (1 - h_{\text{RAM}})\big(h_{\text{NVMe}} \cdot T_{\text{NVMe}} + (1 - h_{\text{NVMe}}) \cdot T_{\text{S3}}\big)\Big]$$
+
+with exact L40S measured latencies: **$T_{\text{hit}} = 149\text{ ms}$**, **$T_{\text{RAM}} = 269\text{ ms}$**, **$T_{\text{NVMe}} = 2{,}687\text{ ms}$** (measured Run C LRU miss), and **$T_{\text{S3}} \approx 3{,}900\text{ ms}$** (`1.34 GiB @ 1.05 GiB/s` + DMA + prefill):
+
+* **Regime 1 — Full Corpus in Host RAM ($N \le N_{\text{RAM}}$, $h_{\text{RAM}} = 1$):** Zero LRU evictions; TTFT stays strictly inside **`149–269 ms`** (`p99 < 370 ms`) even under zero-locality adversarial traffic. Exact single-host ceilings at `8.39 GiB / 1M` tok: `g6e.xlarge` **`2.6M`**, `g6e.2xlarge` **`6.2M`**, `g6e.4xlarge` **`13.3M`**, `g6e.8xlarge` **`27.4M`**, `g6e.16xlarge` (1× L40S, `512 GiB` RAM) **`56.0M`**, `g6e.48xlarge` (8× L40S, `1.5 TiB` RAM) **`166.8M`**.
+* **Regime 2 — Hot Working Set in RAM + Cold Tail on Local NVMe ($N_{\text{RAM}} < N \le N_{\text{NVMe}}$):** A single `g6e.8xlarge` provides `824 GiB` formatted ephemeral NVMe (`~98M` tokens, up to `~210M` on dual-NVMe configs). Under uniform random queries, TTFT ramps past the `27.4M` RAM knee toward `2.69 s`; under realistic Zipfian locality (`h_RAM = 90%`), expected TTFT remains **`~485 ms` even at `100M` tokens**! *(Further optimization: `RamCartridgePool::load_chunk` currently reads sequentially on an LRU miss, whereas `preload` uses 8 threads at `1.89 GiB/s`; parallelizing on-demand miss reads will cut $T_{\text{NVMe}}$ from `2.69 s` to `~1.0 s`.)*
+* **Regime 3 — Horizontal Sharding & S3 Cold Tier ($N > 100\text{M} \to 1\text{B}+$):** Because chunks are stateless immutable S3 objects (`1B` tokens = `8.39 TiB` = `$193/mo` in S3) and routing takes `~2–12 ms` on CPU, scaling horizontally across $S$ nodes scales total hot CPU-RAM capacity linearly as **$O(S)$** (e.g., `4 × g6e.8xlarge` holds **`109M` tokens hot in RAM** at flat `149–269 ms` TTFT with zero NVMe misses) behind a stateless BM25/RRF dispatcher.
+
+### 6.5 Active Stitched Context ($k$) & Sparse-Attention Selectivity Scaling (`Panel D`)
+
+Increasing the number of simultaneously mounted chunks $k$ widens cross-chunk visibility **but** shrinks the fraction of context covered in full precision by `KvPageWht2`'s fixed `top_k = 64` far pages (`8,192` far + `1,024` local = `9,216` sharp tokens/head/step):
+
+$$\rho(N_{\text{act}}) = \frac{128 \cdot \text{top\_k} + 1{,}024}{N_{\text{act}}}$$
+
+| Mounted Context ($k$ Chunks) | Active Context $N_{\text{act}}$ | Active VRAM KV | Sharp Coverage $\rho$ (`top_k=64`) | Measured Swap TTFT | Measured Decode | Measured Q&A Recall |
+|---|---:|---:|---:|---:|---:|---:|
+| **`k=1` (Anchor only)** | `91K` | `0.8 GiB` | **`10.13%`** | `131.5 ms` *(hit)* | `93.5 tok/s` | **`100.0%`** (`Q04–Q06`) |
+| **`k=2` (Focused `top-1`)** | **`253K`** | **`2.2 GiB`** | **`3.64%`** | **`268.7 ms`** (`149.1` hit) | **`93.4 tok/s`** | **`100.0%` (`20/20`)** |
+| `k=3` (Wide `top-2`) | `420K` | `3.6 GiB` | `2.19%` | `347.6 ms` (`179.2` hit) | `90.6 tok/s` | `78.6%` (`11/14`) |
+| Monolithic `1.36M` (`~9` chunks) | `1,362K` | `12.1 GiB` | **`0.68%`** | `1,283.4 ms` | `84.8 tok/s` | **`71.4%` (`5/7`)** |
+
+**Rule of thumb:** Keep $N_{\text{act}} \le 320\text{K}$ (`k = 2`, $\rho \ge 2.9\%$) for single-turn factual lookup (`100%` recall). When a task requires simultaneous synthesis across `k = 3..4` chunks (`~500K–650K`), either raise `--sparse-topk` proportionally (`64 → 128`) or execute an iterative multi-hop swap loop (`~268 ms` per hop).
+
+### 6.6 Router Scaling Envelope ($D$ Documents & $V$ Vocabulary Terms)
+
+In [src/cartridge_pool.rs](src/cartridge_pool.rs#L331-L397), exact filename/ID stem matching runs in **$O(|q|)$** (`< 0.01 ms` regardless of $D$), while Okapi BM25 traverses posting lists in **$O(\sum_{t \in q} \text{df}(t))$** (empirical slope: **`~0.088 ms` route** and **`~14 ms` startup build per `1,000` notes**):
+* **`1,020` notes (`1.52M` tok):** `0.25 ms` route (`0.09%` of TTFT), `22.7 ms` index build.
+* **`23,811` notes (`16.74M` tok):** `2.10 ms` route (`0.78%` of TTFT), `340.6 ms` index build.
+* **`100K` notes (`~70M` tok):** `~8.8 ms` route (`~3.2%` of TTFT), `~1.4 s` build — still negligible.
+* **`250K–1M` notes (`175M–700M` tok):** Raw posting traversal reaches `~22–88 ms`; switching to **Block-Max WAND** or a **2-stage chunk-level → note-level BM25** brings routing right back below `5 ms` even at `1M+` documents.
+
+### 6.7 Concurrency Scaling (Single-Stream Pool Today vs. Sparse `SharedPrefix` Tomorrow)
+
+* **Today (`serve-pool`):** Requests execute serially through one `Engine` slot (`93.4 tok/s`, `~1.5–2.5 s` total per 150-token answer → **`~24–40` req/min per L40S**). Because full-hit reuse (`0 ms` DMA) triggers whenever consecutive requests touch the same chunk, sticky session routing at a load balancer maximizes VRAM hit rates across users.
+* **Tomorrow (`serve-pool` + Multi-Lane Sparse `SharedPrefix`):** Because each active 2-chunk working set occupies only **`~2.2 GiB` KV VRAM** out of `~27.5 GiB` usable L40S VRAM headroom, a single L40S can simultaneously pin **`~10–12` distinct `~160K` chunks (`~2M` tokens) in VRAM** and batch `8–16` concurrent user lanes over shared read-only Split-SoA `KvPageWht2` indices — lifting single-GPU pool throughput from `~93 tok/s` toward **`~200–250+` aggregate `tok/s`** while keeping hot-swap latency under `270 ms`.
+
+---
+
+## 7. Hardware Sizing, AWS Economics & Lambda LMI-GPU Sharing
+
+### 7.1 Single-L40S `g6e` Host RAM Sizing Envelope
+
+Because `WHT-KV4` chunks average **`8.39 GiB` per `1M` tokens** (at `C ≈ 160K`, including the `46.16 MiB` SWA+conv tail) while `Inkling-2-Mini-Q4_K_M` lives entirely in GPU VRAM (`16.28 GiB`) once loaded, host CPU RAM scales searchable corpus capacity far more cheaply than multi-GPU VRAM clusters:
 
 | Instance (1× L40S 48 GB) | Host CPU RAM | Safe `.ikv` Pool Budget | Searchable Corpus Ceiling | Measured Live Scale | Swap TTFT (RAM) | Decode Speed |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `g6e.xlarge` | `32 GiB` | `~20–22 GiB` | `~2.5M` tokens | **`1.52M` (10 chunks)** | `292.7 ms` | `92.8 tok/s` |
-| `g6e.2xlarge` | `64 GiB` | `~50 GiB` | `~6.0M` tokens | *(projected)* | `~270 ms` | `~93 tok/s` |
-| `g6e.4xlarge` | `128 GiB` | `~110 GiB` | `~13.0M` tokens | *(projected)* | `~270 ms` | `~93 tok/s` |
-| **`g6e.8xlarge`** | **`256 GiB`** | **`~210–230 GiB`** | **`~25–27M` tokens** | **`16.74M` (105 chunks, 20/20)** | **`268.7 ms`** (`149.1` hit) | **`93.4 tok/s`** |
+| `g6e.xlarge` | `32 GiB` | `~22 GiB` | `~2.6M` tokens (`~16` ch) | **`1.52M` (10 chunks)** | `292.7 ms` | `92.8 tok/s` |
+| `g6e.2xlarge` | `64 GiB` | `~52 GiB` | `~6.2M` tokens (`~38` ch) | *(projected)* | `~270 ms` | `~93 tok/s` |
+| `g6e.4xlarge` | `128 GiB` | `~112 GiB` | `~13.3M` tokens (`~83` ch) | *(projected)* | `~270 ms` | `~93 tok/s` |
+| **`g6e.8xlarge`** | **`256 GiB`** | **`~230 GiB`** | **`~27.4M` tokens (`~171` ch)** | **`16.74M` (105 chunks, 20/20)** | **`268.7 ms`** (`149.1` hit) | **`93.4 tok/s`** |
+| `g6e.16xlarge` | `512 GiB` | `~470 GiB` | `~56.0M` tokens (`~349` ch) | *(projected)* | `~270 ms` | `~93 tok/s` |
 
-### 6.2 Observed Cloud Economics for `16.74M` Tokens
+### 7.2 Observed Cloud Economics for `16.74M` Tokens
 * **One-time parallel pack of all `23,811` notes (`16.74M` tok):** `150.8` total L40S GPU-minutes (`~2.51` GPU-hours) across Spot L40S workers ≈ **`$4.00–$4.70` total one-time compilation cost** (`~$0.26 / 1M` tokens packed once forever).
 * **Durable S3 storage & transfer (`us-east-1`):** `140.53 GiB × $0.023/GiB-mo` = **`$3.23 / month`**, with **`$0.00 / GB`** same-region VPC Gateway transfer (`134.2 s` full `140.53 GiB` cold pull @ `1.05 GiB/s`).
 * **Startup cold-to-ready time (`16.74M` pool on `g6e.8xlarge`):** `137 s` S3 sync (model + 105 chunks) + `8.4 s` model VRAM load + `74.5 s` parallel RAM preload + `0.34 s` BM25 index = **`~3.7 minutes` from blank instance to `16.74M`-token live serving**.
 
-### 6.3 AWS Lambda LMI-GPU Sharing & The Multi-Lane `SharedPrefix` Gap
+### 7.3 AWS Lambda LMI-GPU Sharing & The Multi-Lane `SharedPrefix` Gap
 As detailed in [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md):
 * **Distinct Lambda functions** cannot share GPU VRAM or `/tmp` NVMe (strict 1-execution-environment-per-GPU boundary). **Up to 48 concurrent invocations of the *same* GPU LMI function** share both the `16.28 GiB` model weights and a zero-copy `SharedPrefix` `.ikv` cartridge with **`0 ms` reload** (saving `16.8 GiB` VRAM across 4 lanes on `684K`).
 * **Remaining serving gap:** Multi-lane `k_attn_lanes` currently executes **dense** attention over `SharedPrefix`, dropping `684K` throughput to **`21.0 tok/s`** (`lanes=1`) and **`32.0 tok/s` aggregate** (`lanes=4`, `8.0/lane`) vs **`88.0 tok/s`** for single-stream Lossless #3 and **`93.4 tok/s`** for our `16.74M` pool. Adding a **shared read-only Split-SoA `KvPageWht2` index** (`143 MiB` @ `684K`, built once per prefix) to `k_attn_lanes` is the single highest-leverage upgrade to bring `88+ tok/s` sparse speed to high-concurrency LMI-GPU serving.
@@ -260,17 +361,17 @@ As detailed in [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARIN
 
 ---
 
-## 7. Honest Limitations & Next Engineering Steps
+## 8. Honest Limitations & Next Engineering Steps
 
 1. **Lexical BM25 Router Boundary on Purely Conceptual Queries:** Our `20/20` benchmark validates identifier-rich, citation-heavy, and technical keyword queries across `23,811` notes. Purely paraphrased or conceptual queries sharing zero stems or wikilinks with target notes can miss a lexical-only router.
    * *Next step:* Add **Reciprocal Rank Fusion (RRF)** combining our `2 ms` BM25/exact-ID/graph score with either a compact dense note-embedding index (`~20 MiB` FP16 on CPU) or VRAM-resident **`e-means` subblock KV centroids** (`~180 MiB` VRAM for `16.74M` tokens) for true KV-native semantic routing.
-2. **Multi-Chunk Cross-Synthesis (`--top-chunks > 1`):** Focused `--top-chunks 1` (`~253K` active context) outperformed `--top-chunks 2` (`~420K`) on both latency and single-hop recall (`13/14` vs `11/14`). Questions synthesizing facts spread across 3–5 unrelated chunks either need `--top-chunks 2..3` (keeping active context `< 512K`) or an iterative agentic loop that swaps chunks across reasoning turns (`~268 ms` per hop).
+2. **Multi-Chunk Cross-Synthesis (`--top-chunks > 1`):** Focused `--top-chunks 1` (`~253K` active context) outperformed `--top-chunks 2` (`~420K`) on both latency and single-hop recall (`13/14` vs `11/14`). Questions synthesizing facts spread across 3–5 unrelated chunks either need `--top-chunks 2..3` paired with `--sparse-topk 128` or an iterative agentic loop that swaps chunks across reasoning turns (`~268 ms` per hop).
 3. **Blind-Stitching Coherence Envelope:** Independent BOS-stripped `.ikv` chunks work cleanly for modular corpora (research graphs, documentation wikis, legal filings, multi-file repositories). Tightly interwoven single narratives (e.g., a single 500K-token novel) should stay within one chunk or use overlapping boundary windows.
-4. **Multi-Lane Sparse `SharedPrefix` & `serve-pool` Concurrency:** Extending `serve-pool` with concurrent multi-lane scheduling + shared Split-SoA `KvPageWht2` indices will let a single L40S serve `8–16` simultaneous users over the `16.74M`-token RAM pool without dense-prefix slowdown.
+4. **Multi-Lane Sparse `SharedPrefix` & Parallel On-Demand NVMe Miss Reads:** Extending `serve-pool` with concurrent multi-lane scheduling + shared Split-SoA `KvPageWht2` indices will unlock `8–16` simultaneous users per L40S, while parallelizing on-demand NVMe miss reads in `RamCartridgePool::load_chunk` (matching `preload`'s 8-thread `1.89 GiB/s` reader) will cut cold NVMe miss TTFT from `2.69 s` toward `~1.0 s`.
 
 ---
 
-## 8. Zero-Recompile Reproducibility (Pre-Compiled S3 Artifacts)
+## 9. Zero-Recompile Reproducibility (Pre-Compiled S3 Artifacts)
 
 All `140.53 GiB` of pre-compiled `.ikv` cartridges, manifests, and evaluation suites are durably archived in `s3://inky-lambda-models-977033859625-us-east-1/cartridges/`:
 

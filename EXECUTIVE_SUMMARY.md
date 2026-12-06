@@ -7,7 +7,7 @@
 > - **`$0.28–$0.65 / 1M` input tokens** (3×–15× below commercial frontier APIs), **`$0.41 / month` idle**, and **67%–99.4% monthly TCO savings** vs. 24/7 Spot EC2 below **`77.4%` utilization**.
 
 ![inky-lambda Headline Gains Across Phases](charts/01_headline_gains.png)
-*All 37 charts in this repository are reproducibly generated from 31 canonical CSV datasets in [data/](data/README.md) via `uv run tools/generate_charts.py`.*
+*All 38 charts in this repository are reproducibly generated from 32 canonical CSV datasets in [data/](data/README.md) via `uv run tools/generate_charts.py`.*
 
 ---
 
@@ -129,11 +129,13 @@ Exploiting Inkling 2 Mini's NoPE global layers to partition the **entire `23,811
 - **`5.15×` beyond physical VRAM with `5.5×` less active KV:** All `105/105` chunks stay live in CPU RAM (`~27M` cap on `g6e.8xlarge`), while only `~253K` stitched tokens (`~2.2 GiB` KV) occupy L40S VRAM per query.
 - **Sub-300 ms hot-swap & `100%` recall:** Across 20 queries spanning Chunk `#0` through Chunk `#104`, routing hit **`20/20` (`~2.1 ms`)** and factual Q&A recall recovered to **`20/20` (100.0%)** at **`149.1 ms` full-hit TTFT (`0.0 ms` DMA)**, **`268.7 ms` partial-swap TTFT (`11.08–11.82 GiB/s`, `9.2×` faster than NVMe LRU misses)**, and a flat **`93.4 tok/s`** decode.
 - **`64 MiB` staging ring beats full `--ram-pin`:** Achieves **`99.4%` of full `140.5 GiB` `--ram-pin` peak wire speed** (`0.9 ms` TTFT delta) while cold-preloading **`1.64×` faster** (`74.5 s` vs `122.0 s`) with zero cgroup page-lock OOM risk.
+- **Exact chunked scaling laws ([MACRO_RAG_KV_CARTRIDGES.md §6](MACRO_RAG_KV_CARTRIDGES.md#6-scaling-properties-of-chunked-ikv-cartridges)):** Across the empirical **`11.0×` token / `23.3×` note jump** (`1.52M` → `16.74M`), **active VRAM KV (`2.2 GiB`), decode speed (`93.4 tok/s`), full-hit TTFT (`149 ms`), partial-swap TTFT (`269 ms`), and recall (`100%`) are strictly $O(1)$ in total corpus size $N$**, while storage obeys the exact `IKV1` law `8,708 · C + 46.16 MiB` (`0.00013%` match to S3 bytes — pinning the optimal chunk sweet spot to **$C \in [128\text{K}, 200\text{K}]$**, `3.4%` fixed overhead, `8.39 GiB/1M`, `~114 ms` swap), offline packing drops from monolithic $O(N^2)$ to parallel $O(N/G)$ (with $O(C)$ single-chunk edits), and host-RAM / NVMe locality knees scale cleanly from `2.6M` (`g6e.xlarge`) → `27.4M` (`g6e.8xlarge`) → `56M` (`g6e.16xlarge`) → `100M+` (NVMe working set / horizontal sharding).
 - **Clear next serving frontier:** Multi-lane `SharedPrefix` (`k_attn_lanes`) still runs dense prefix attention, throttling `684K` serving to `21.0 tok/s` (`1L`) / `32.0 tok/s` (`4L` agg) vs `88.0–93.4 tok/s` sparse — making **Sparse `SharedPrefix`** (1 shared `143 MiB` `KvPageWht2` index across 8–48 lanes) the highest-leverage next engine upgrade.
 
 ![Monolithic 684K/1.36M to 16.74M CPU-RAM Hot-Loading Evolution](charts/27_monolithic_vs_chunked_pool_evolution.png)
+![Scaling Properties of Chunked .ikv Cartridges](charts/30_chunked_cartridge_scaling_laws.png)
 ![Cross-Ref #8: Macro-RAG in KV Space Frontier & Serving Gap](charts/xref_08_macro_rag_kv_frontier.png)
-*Sources: [data/monolithic_vs_chunked_pool.csv](data/monolithic_vs_chunked_pool.csv), [data/pool_17m_per_query.csv](data/pool_17m_per_query.csv), [data/spot_niah_ladder.csv](data/spot_niah_ladder.csv).*
+*Sources: [data/monolithic_vs_chunked_pool.csv](data/monolithic_vs_chunked_pool.csv), [data/pool_17m_per_query.csv](data/pool_17m_per_query.csv), [data/chunk_scaling_laws.csv](data/chunk_scaling_laws.csv), [data/spot_niah_ladder.csv](data/spot_niah_ladder.csv).*
 
 ---
 
@@ -191,7 +193,7 @@ To make responsible production decisions, every impressive benchmark number abov
 
 | Resource | Purpose |
 | :--- | :--- |
-| **[MACRO_RAG_KV_CARTRIDGES.md](MACRO_RAG_KV_CARTRIDGES.md)** | **Master Macro-RAG in KV Space writeup:** Lossless #3 (`4.79×`), `e-means` IVF tradeoffs, and `16.74M`-token / 105-chunk CPU-RAM direct-DMA hot-loading (`25`–`29`, `xref_08`). |
+| **[MACRO_RAG_KV_CARTRIDGES.md](MACRO_RAG_KV_CARTRIDGES.md)** | **Master Macro-RAG in KV Space writeup:** Lossless #3 (`4.79×`), `e-means` IVF tradeoffs, `16.74M`-token / 105-chunk CPU-RAM direct-DMA hot-loading, and exact chunked cartridge scaling laws (`25`–`30`, `xref_08`). |
 | [BENCHMARKS.md](BENCHMARKS.md) | Master BEFORE/AFTER report (Phases 2b → 5 → 6 → 3.25M) with 11 embedded charts (`01`, `03`–`11`, `13`). |
 | [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md) | 15m Sync (`1.15M`), 30m Sync (`1.92M`), and 90m Async (`3.25M`, `14/14` PASS) scaling study (`12`, `13`). |
 | [SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md) | Bare-metal Spot EC2 NVMe load study (`45.4s` cold / `1.71s` warm) & `3.25M` PASS / `3.33M` OOM cliff (`14`, `15`, `xref_01`). |
@@ -202,5 +204,5 @@ To make responsible production decisions, every impressive benchmark number abov
 | [docs/SPARSE_EMEANS_EXPERIMENTS.md](docs/SPARSE_EMEANS_EXPERIMENTS.md) | Detailed lab log: Lossless #3 Split-SoA kernels, `e-means` GPU clustering & `nprobe` recall tables, monolithic `684K`/`1.36M` `.ikv`. |
 | [docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md) | Detailed lab log: 10-chunk `1.52M` (`g6e.xlarge`) + full 105-chunk `16.74M` (`g6e.8xlarge`) runs & S3 cartridge manifests. |
 | [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md) | AWS Lambda LMI-GPU multi-function vs. multi-concurrency `.ikv` sharing analysis & tiered cache patterns. |
-| [data/README.md](data/README.md) | Catalog of all **31 raw CSV datasets** backing every table and chart. |
-| [tools/generate_charts.py](tools/generate_charts.py) | Self-contained, reproducible Python (`matplotlib` + `numpy`) generator producing all **37 PNGs** in `charts/`. |
+| [data/README.md](data/README.md) | Catalog of all **32 raw CSV datasets** backing every table and chart. |
+| [tools/generate_charts.py](tools/generate_charts.py) | Self-contained, reproducible Python (`matplotlib` + `numpy`) generator producing all **38 PNGs** in `charts/`. |

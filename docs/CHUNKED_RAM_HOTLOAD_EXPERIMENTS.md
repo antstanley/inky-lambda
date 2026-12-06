@@ -40,7 +40,7 @@ We replaced this with **128-row strided direct-DMA** straight from CPU RAM into 
 ### 1.2 Zero-Dependency BM25 + 1-Hop Graph Router & VRAM Prefix Reuse (`src/cartridge_pool.rs`)
 * **`ChunkRouter`:** Indexes note paths, titles, chunk tags, and excerpts using Okapi BM25 (`k1=1.5, b=0.75`), adding an exact filename/OpenAlex/arXiv stem match boost (`+12..15`), 1-hop wikilink graph propagation (`0.25×`), and a `1.05×` VRAM-residency hysteresis bonus. Indexes `1,020` notes (`13,238` terms) in **`22.7 ms`** and routes queries in **`0.19–0.37 ms`**.
 * **VRAM Prefix Reuse (`RamCartridgePool::mount_chunks`):** Tracks currently mounted chunk IDs and offsets in `kv_full` right after the position-0 BOS/effort header:
-  * **Full VRAM hit (`common == target.len()`):** **`0.0 ms` `kv_full` DMA** and **`0.0 ms` sparse summarization** — restores only the final chunk's 1,024-token SWA ring + `442 KiB` conv state (`< 5 ms`).
+  * **Full VRAM hit (`common == target.len()`):** **`0.0 ms` `kv_full` DMA** and **`0.0 ms` sparse summarization** — restores only the final chunk's 1,024-token SWA ring (`42.50 MiB`) + `3.66 MiB` conv state (`< 5 ms`).
   * **Partial VRAM hit (e.g., pinned `core_curated` reused):** Truncates `summarized_pages` to `div_pos / page_toks` (automatically re-summarizing any straddling boundary page) and DMAs **only** the newly swapped dynamic chunk(s).
   * **CPU-RAM LRU Eviction:** Bounds host RAM usage to `--ram-budget-gib` while protecting pinned anchors and active target chunks from evicting each other.
 
