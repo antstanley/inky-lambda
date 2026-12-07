@@ -13,7 +13,7 @@ python3 tools/generate_charts.py
 | CSV File | Source Document & Table | Generated Chart(s) |
 | :--- | :--- | :--- |
 | `headline_gains.csv` | [README.md](../README.md), [BENCHMARKS.md](../BENCHMARKS.md), [PHASE6_OUTCOME.md](../PHASE6_OUTCOME.md) Executive Summaries | `charts/01_headline_gains.png` |
-| `aws_gpu_targets.csv` | [README.md](../README.md) Supported AWS EC2 / LMI GPU Targets | `charts/02_aws_gpu_targets.png`, `charts/xref_03_vram_envelope_multi_gpu.png` |
+| `aws_gpu_targets.csv` | [INSTALLATION.md](../INSTALLATION.md#1-supported-aws-ec2--lambda-gpu-targets) Supported AWS EC2 / Lambda GPU Targets | `charts/02_aws_gpu_targets.png`, `charts/xref_03_vram_envelope_multi_gpu.png` |
 | `ec2_single_decode.csv` | [BENCHMARKS.md](../BENCHMARKS.md) §1.1 Single-Stream Decode Progression | `charts/03_ec2_single_decode.png` |
 | `ec2_prefill_kv_short.csv` | [BENCHMARKS.md](../BENCHMARKS.md) §1.2 Prefill Throughput & Short/Med KV VRAM | `charts/04_ec2_prefill_kv_short.png`, `charts/xref_02_linear_scaling_laws.png` |
 | `ec2_sparse_32k_512k.csv` | [BENCHMARKS.md](../BENCHMARKS.md) §1.3 & [PHASE6_OUTCOME.md](../PHASE6_OUTCOME.md) §3A Sparse 32K–512K | `charts/05_ec2_sparse_32k_512k.png`, `charts/xref_02_linear_scaling_laws.png` |
