@@ -3401,6 +3401,346 @@ def chart_32_router_v2_boot_and_per_query_30() -> Path:
     return save(fig, "32_router_v2_boot_and_per_query_30.png")
 
 
+# ---------------------------------------------------------------------------
+# 33. Stacked Macro-RAG + MFlashKV: 3.19M prof, VRAM Pareto, Basin-Lock Cliff & TTFT
+# ---------------------------------------------------------------------------
+def chart_33_stacked_mflashkv_pareto_and_scaling() -> Path:
+    rows = load_csv("stacked_mflashkv_ablation.csv")
+    by_id = {r["arm_id"]: r for r in rows}
+
+    fig, axes = plt.subplots(2, 2, figsize=(15.0, 9.6))
+    fig.subplots_adjust(top=0.875, bottom=0.075, left=0.065, right=0.975, hspace=0.36, wspace=0.25)
+
+    # --- Panel A: 3.19M Synthetic prof Breakdown (8L vs 4L-basin vs 4L-xpass vs 4L-nocent) ---
+    ax = axes[0, 0]
+    prof_ids = ["prof_3190k_8l", "prof_3190k_4l_basin", "prof_3190k_4l_xpass", "prof_3190k_4l_nocent"]
+    prof_lbl = ["8L Full\n(Centroids)", "4L Basin\n(Centroids)", "4L XPass\n(Centroids)", "4L Basin\n(No Cent.)"]
+    x = np.arange(len(prof_ids))
+    sc_v = np.array([float(by_id[k]["score_pg_ms"]) for k in prof_ids])
+    at_v = np.array([float(by_id[k]["attn_ms"]) for k in prof_ids])
+    tot_v = np.array([float(by_id[k]["step_ms"]) for k in prof_ids])
+    oth_v = np.maximum(0.0, tot_v - sc_v - at_v)
+    tps_v = [float(by_id[k]["avg_decode_tok_s"]) for k in prof_ids]
+    idx_v = [float(by_id[k]["avg_vram_kv_idx_mib"]) for k in prof_ids]
+
+    ax.bar(x, sc_v, width=0.56, color=C["orange"], label="score_pg (2-bit WHT)")
+    ax.bar(x, at_v, bottom=sc_v, width=0.56, color=C["blue"], label="Sparse Attn (+Pass 3)")
+    ax.bar(x, oth_v, bottom=sc_v + at_v, width=0.56, color="#CBD5E1", label="MoE + QKV + Other")
+    for xi, tot, tps, sc, at, idxm in zip(x, tot_v, tps_v, sc_v, at_v, idx_v):
+        ax.text(xi, tot + 0.32, f"{tot:.2f} ms\n({tps:.1f} tok/s)", ha="center", va="bottom",
+                fontsize=8.0, fontweight="bold", color=C["text"])
+        ax.text(xi, sc * 0.5, f"{sc:.2f}ms", ha="center", va="center",
+                fontsize=7.3, fontweight="bold", color="#FFFFFF")
+        ax.text(xi, sc + at + (tot - sc - at) * 0.5, f"idx {idxm:.0f}M", ha="center", va="center",
+                fontsize=7.0, color=C["navy"],
+                bbox=dict(boxstyle="round,pad=0.14", fc="#FFFFFF", ec="#CBD5E1", alpha=0.92))
+
+    ax.annotate("score_pg 2.05× faster\n(+12.9% tok/s, -32.7% idx)",
+                xy=(1, 12.41), xytext=(1.58, 16.4), fontsize=7.5, fontweight="bold", color=C["teal"],
+                arrowprops=dict(arrowstyle="->", color=C["teal"], lw=1.1),
+                bbox=dict(boxstyle="round,pad=0.22", fc="#F0FDFA", ec=C["teal"]))
+    ax.set_xticks(x)
+    ax.set_xticklabels(prof_lbl, fontsize=8.5)
+    ax.set_ylabel("Decode Step Time at 3.19M Tokens (ms)")
+    ax.set_ylim(0, 19.6)
+    ax.set_title("A. 3.19M Synthetic prof: 4-Leader Sharing & Centroids")
+    ax.legend(loc="upper left", fontsize=7.2, framealpha=0.95)
+    style_ax(ax, "y")
+
+    # --- Panel B: Active KV+Index VRAM vs Live Complex-30 Q&A Recall (Pareto) ---
+    ax = axes[0, 1]
+    pts = [
+        ("arm1_bulk_8l_k2_c30",            "Bulk 8L k=2\n(3,710 MiB, 92.7 t/s)",       C["slate"],       "s", 85,  (-95,  8)),
+        ("arm2_bulk_4l_basin_k2_c30",      "Bulk 4L k=2 (96.0 t/s)",                   C["light_slate"], "s", 65,  (-118, -4)),
+        ("arm4_bulk_4l_nocent_k2_c30",     "Bulk 4L NoCent (97.6 t/s)",                "#94A3B8",        "s", 55,  (-122, -18)),
+        ("arm15_stacked_8l_k2_p256_c30",   "HERO Stacked 8L k=2\n455 MiB (8.16× less!) · 28/30\n190 ms TTFT · 84.4 t/s", C["emerald"], "*", 240, (24, 2)),
+        ("arm16_stacked_8l_k2_p256_u3_c30","Stacked 8L k=2 u3\n(26/30, 85.3 t/s)",     C["teal"],        "D", 75,  (22, -26)),
+        ("arm5_stacked_4l_k2_p256_c30",    "Stacked 4L k=2\n(423 MiB, 24/30)",         C["amber"],       "o", 70,  (18, -22)),
+        ("arm7_stacked_8l_k4_p256_c30",    "Stacked 8L k=4 p256\n(721K in 547 MiB, 27/30)", C["blue"],    "^", 85,  (38, -24)),
+        ("arm17_stacked_8l_k4_p512_c30",   "Stacked 8L k=4 p512\n(819 MiB, 27/30)",    C["purple"],      "^", 80,  (18, -8)),
+        ("arm11_stacked_8l_k12_p512_c30",  "Stacked 8L k=12\n(1.98M, 16/30)",          C["crimson"],     "v", 75,  (14,  2)),
+    ]
+    for aid, lbl, col, mk, sz, (dx, dy) in pts:
+        r = by_id[aid]
+        vx = float(r["avg_vram_kv_idx_mib"])
+        vy = float(r["qa_pct"])
+        ax.scatter(vx, vy, color=col, marker=mk, s=sz, zorder=5, edgecolors="#0F172A", linewidths=0.7)
+        ax.annotate(lbl, xy=(vx, vy), xytext=(dx, dy), textcoords="offset points",
+                    fontsize=6.9, fontweight="bold" if aid == "arm15_stacked_8l_k2_p256_c30" else "normal",
+                    color=C["emerald"] if aid == "arm15_stacked_8l_k2_p256_c30" else C["text"],
+                    arrowprops=dict(arrowstyle="-", color=col, lw=0.85))
+
+    ax.axvspan(320, 1250, color="#ECFDF5", alpha=0.45, zorder=0)
+    ax.text(555, 50.2, "Host-RAM Paged-KV Zone\n(<1.2 GiB KV+idx -> fits 24 GB\nL4/A10G with 5+ GiB headroom!)",
+            ha="center", va="bottom", fontsize=7.1, color=C["teal"], fontweight="bold")
+    ax.set_xscale("log")
+    ax.set_xlim(330, 4800)
+    ax.set_xticks([400, 600, 1000, 2000, 4000])
+    ax.xaxis.set_major_formatter(mticker.ScalarFormatter())
+    ax.xaxis.set_minor_formatter(mticker.NullFormatter())
+    ax.set_ylim(47, 104)
+    ax.set_xlabel("Active GPU KV + Sparse Index VRAM (MiB, log scale)")
+    ax.set_ylabel("Live Complex-30 Q&A Recall (%)")
+    ax.set_title("B. 16.74M Corpus Pareto: Active VRAM vs. Live Q&A Recall")
+    style_ax(ax, "both")
+
+    # --- Panel C: The Basin-Lock & Distractor-Crowding Cliff (k=2 -> k=12, 287K -> 1.98M) ---
+    ax = axes[1, 0]
+    k_ctxs_4l = [
+        float(by_id["arm5_stacked_4l_k2_p256_c30"]["avg_active_toks"]) / 1e6,
+        float(by_id["arm6_stacked_4l_k4_p256_c30"]["avg_active_toks"]) / 1e6,
+        float(by_id["arm9_stacked_4l_k6_p256_c30"]["avg_active_toks"]) / 1e6,
+        float(by_id["arm10_stacked_4l_k12_p512_c30"]["avg_active_toks"]) / 1e6,
+    ]
+    qa_4l = [
+        float(by_id["arm5_stacked_4l_k2_p256_c30"]["qa_pct"]),
+        float(by_id["arm6_stacked_4l_k4_p256_c30"]["qa_pct"]),
+        float(by_id["arm9_stacked_4l_k6_p256_c30"]["qa_pct"]),
+        float(by_id["arm10_stacked_4l_k12_p512_c30"]["qa_pct"]),
+    ]
+    rt_line = [
+        100.0 * int(by_id["arm5_stacked_4l_k2_p256_c30"]["rt_pass"]) / 30.0,
+        100.0 * int(by_id["arm6_stacked_4l_k4_p256_c30"]["rt_pass"]) / 30.0,
+        100.0 * int(by_id["arm9_stacked_4l_k6_p256_c30"]["rt_pass"]) / 30.0,
+        100.0 * int(by_id["arm10_stacked_4l_k12_p512_c30"]["rt_pass"]) / 30.0,
+    ]
+    k_ctxs_8l = [
+        float(by_id["arm15_stacked_8l_k2_p256_c30"]["avg_active_toks"]) / 1e6,
+        float(by_id["arm7_stacked_8l_k4_p256_c30"]["avg_active_toks"]) / 1e6,
+        float(by_id["arm11_stacked_8l_k12_p512_c30"]["avg_active_toks"]) / 1e6,
+    ]
+    qa_8l = [
+        float(by_id["arm15_stacked_8l_k2_p256_c30"]["qa_pct"]),
+        float(by_id["arm7_stacked_8l_k4_p256_c30"]["qa_pct"]),
+        float(by_id["arm11_stacked_8l_k12_p512_c30"]["qa_pct"]),
+    ]
+
+    ax.plot(k_ctxs_4l, rt_line, "--^", color=C["teal"], lw=1.9, ms=6.5, label="Tier-1 Routing Hit % (28 -> 30/30)")
+    ax.plot(k_ctxs_8l, qa_8l, "-o", color=C["blue"], lw=2.5, ms=8.0, label="Stacked 8L Full Scoring (Q&A %)")
+    ax.plot(k_ctxs_4l, qa_4l, "-s", color=C["crimson"], lw=2.3, ms=7.2, label="Stacked 4L-Basin Sharing (Q&A %)")
+
+    ax.text(k_ctxs_8l[0], qa_8l[0] + 3.2, "28/30\n(93.3%)", ha="center", va="bottom", fontsize=7.6, fontweight="bold", color=C["blue"])
+    ax.text(k_ctxs_8l[1] - 0.04, qa_8l[1] - 4.0, "27/30\n(90.0%)", ha="right", va="top", fontsize=7.6, fontweight="bold", color=C["blue"])
+    ax.text(k_ctxs_8l[2], qa_8l[2] + 3.2, "16/30\n(53.3%)", ha="center", va="bottom", fontsize=7.6, fontweight="bold", color=C["blue"])
+    for cx, yv, txt in zip(k_ctxs_4l, qa_4l, ["24/30", "16/30", "10/30", "11/30"]):
+        ax.text(cx, yv - 4.2, txt, ha="center", va="top", fontsize=7.6, fontweight="bold", color=C["crimson"])
+
+    ax.annotate("+36.7 pp 8L recovery\n(4L L11p2 locks onto\ndistractors at 720K!)",
+                xy=(0.72, 71.0), xytext=(0.98, 74.5), fontsize=7.4, fontweight="bold", color=C["navy"],
+                arrowprops=dict(arrowstyle="->", color=C["navy"], lw=1.0),
+                bbox=dict(boxstyle="round,pad=0.2", fc="#EFF6FF", ec=C["blue"]))
+    ax.annotate("30/30 routing yet 53.3% Q&A:\ntop_k=64 covers 0.41% of 1.98M\n-> Tier-1 precision is mandatory!",
+                xy=(1.98, 53.3), xytext=(1.12, 22.0), fontsize=7.2, color=C["text"],
+                arrowprops=dict(arrowstyle="->", color=C["crimson"], lw=1.0),
+                bbox=dict(boxstyle="round,pad=0.2", fc="#FEF2F2", ec=C["crimson"]))
+
+    ax.set_xlim(0.15, 2.18)
+    ax.set_ylim(14, 110)
+    ax.set_xlabel("Active Logical Context Mounted in Tier-2 (Millions of Tokens: k=2, 4, 6, 12)")
+    ax.set_ylabel("Complex-30 Accuracy (%)")
+    ax.set_title("C. Basin-Lock Collapse (4L) & Distractor Crowding (k=2 -> k=12)")
+    ax.legend(loc="lower left", fontsize=7.5, framealpha=0.95)
+    style_ax(ax, "both")
+
+    # --- Panel D: Cold-Swap TTFT Breakdown & Decode Throughput ---
+    ax = axes[1, 1]
+    t_arms = [
+        ("arm1_bulk_8l_k2_c30",            "Bulk 8L\nk=2 (28/30)"),
+        ("arm2_bulk_4l_basin_k2_c30",      "Bulk 4L\nk=2 (27/30)"),
+        ("arm15_stacked_8l_k2_p256_c30",   "HERO 8L\nk=2 p256\n(28/30)"),
+        ("arm16_stacked_8l_k2_p256_u3_c30","Stacked 8L\nk=2 u3\n(26/30)"),
+        ("arm5_stacked_4l_k2_p256_c30",    "Stacked 4L\nk=2 p256\n(24/30)"),
+        ("arm17_stacked_8l_k4_p512_c30",   "Stacked 8L\nk=4 p512\n(27/30)"),
+    ]
+    tx = np.arange(len(t_arms))
+    rt_m = np.array([float(by_id[k]["avg_route_ms"]) for k, _ in t_arms])
+    dm_m = np.array([float(by_id[k]["avg_dma_ms"]) for k, _ in t_arms])
+    sm_m = np.array([float(by_id[k]["avg_sum_ms"]) + float(by_id[k]["avg_tail_ms"]) for k, _ in t_arms])
+    pf_m = np.array([float(by_id[k]["avg_prefill_ms"]) for k, _ in t_arms])
+    tt_m = np.array([float(by_id[k]["avg_ttft_ms"]) for k, _ in t_arms])
+    dc_s = [float(by_id[k]["avg_decode_tok_s"]) for k, _ in t_arms]
+
+    ax.bar(tx, rt_m, width=0.56, color=C["purple"], label="Route")
+    ax.bar(tx, dm_m, bottom=rt_m, width=0.56, color=C["blue"], label="Bulk KV / Summary DMA")
+    ax.bar(tx, sm_m, bottom=rt_m + dm_m, width=0.56, color=C["teal"], label="Sum + Tail Restore")
+    ax.bar(tx, pf_m, bottom=rt_m + dm_m + sm_m, width=0.56, color=C["orange"], label="Query Prefill (+Slab Warm)")
+    for xi, tt, dm in zip(tx, tt_m, dm_m):
+        ax.text(xi, tt + 4.5, f"{tt:.0f} ms", ha="center", va="bottom", fontsize=7.8, fontweight="bold", color=C["text"])
+        if dm >= 100:
+            ax.text(xi, dm * 0.5, f"DMA\n{dm:.0f}ms", ha="center", va="center", fontsize=7.0, fontweight="bold", color="#FFFFFF")
+
+    ax2 = ax.twinx()
+    ax2.spines["top"].set_visible(False)
+    ax2.plot(tx, dc_s, "-D", color=C["navy"], lw=2.0, ms=6.2, label="Decode tok/s")
+    for xi, ds in zip(tx, dc_s):
+        yoff = 2.6 if xi in (0, 1, 2, 3, 4) else 3.2
+        ax2.text(xi, ds + yoff, f"{ds:.1f} t/s", ha="center", va="bottom", fontsize=7.2, fontweight="bold", color=C["navy"],
+                 bbox=dict(boxstyle="round,pad=0.12", fc="#FFFFFF", ec="none", alpha=0.82))
+    ax2.set_ylabel("Decode Throughput (tok/s)", color=C["navy"])
+    ax2.set_ylim(20, 114)
+    ax2.tick_params(axis="y", colors=C["navy"])
+
+    ax.set_xticks(tx)
+    ax.set_xticklabels([lbl for _, lbl in t_arms], fontsize=7.7)
+    ax.set_ylabel("Average Cold-Swap TTFT (ms)")
+    ax.set_ylim(0, 420)
+    ax.set_title("D. Cold-Swap TTFT Breakdown (28× Less DMA) & Decode Speed")
+    ax.legend(loc="upper left", fontsize=6.8, ncol=2, framealpha=0.95)
+    style_ax(ax, "y")
+
+    set_header(
+        fig,
+        "Stacked Macro-RAG + MFlashKV-Style Host-RAM Paged-KV on 16.74M Tokens (NVIDIA L40S)",
+        "Hero Stacked 8L k=2 Pool=256 matches all-VRAM Bulk 8L (28/30 = 93.3%, 30/30 parity) with 8.16× less VRAM (455 MiB) & 1.53× faster TTFT (190 ms)",
+        "data/stacked_mflashkv_ablation.csv",
+    )
+    return save(fig, "33_stacked_mflashkv_pareto_and_scaling.png")
+
+
+# ---------------------------------------------------------------------------
+# 34. Tier-2 LRU Slab Dynamics & All-30 Live Complex-30 Matrix
+# ---------------------------------------------------------------------------
+def chart_34_stacked_mflashkv_slab_and_per_query_30() -> Path:
+    ab = {r["arm_id"]: r for r in load_csv("stacked_mflashkv_ablation.csv")}
+    pq = load_csv("stacked_mflashkv_per_query_30.csv")
+
+    fig = plt.figure(figsize=(16.6, 10.0))
+    gs = fig.add_gridspec(2, 2, width_ratios=[1.0, 1.48], height_ratios=[1.0, 1.0],
+                          top=0.875, bottom=0.095, left=0.055, right=0.985, hspace=0.36, wspace=0.42)
+    ax_slab = fig.add_subplot(gs[0, 0])
+    ax_vram = fig.add_subplot(gs[1, 0])
+    ax_pq   = fig.add_subplot(gs[:, 1])
+
+    # --- Panel A (Top-Left): Tier-2 GPU LRU Slab Hit % & Fault PCIe DMA ---
+    s_arms = [
+        ("arm18_stacked_8l_k2_p256_reg20", "8L REG-20\np256 (219K)"),
+        ("arm15_stacked_8l_k2_p256_c30",   "HERO 8L k=2\np256 (287K)"),
+        ("arm16_stacked_8l_k2_p256_u3_c30","8L k=2 u3\np256 (287K)"),
+        ("arm7_stacked_8l_k4_p256_c30",    "8L k=4\np256 (721K)"),
+        ("arm17_stacked_8l_k4_p512_c30",   "8L k=4\np512 (721K)"),
+        ("arm11_stacked_8l_k12_p512_c30",  "8L k=12\np512 (1.98M)"),
+    ]
+    sx = np.arange(len(s_arms))
+    hits = [float(ab[k]["decode_slab_hit_pct"]) for k, _ in s_arms]
+    flt_mb = [float(ab[k]["dec_fault_kib_per_tok"]) / 1024.0 for k, _ in s_arms]
+
+    ax_slab.bar(sx - 0.19, hits, width=0.36, color=C["teal"], label="Decode Slab Warm Hit (%)")
+    for xi, hv in zip(sx, hits):
+        ax_slab.text(xi - 0.19, hv + 1.5, f"{hv:.1f}%", ha="center", va="bottom",
+                     fontsize=7.0, fontweight="bold", color=C["teal"])
+    ax_slab.set_ylim(0, 110)
+    ax_slab.set_ylabel("Decode Warm Slab Hit Rate (%)", color=C["teal"])
+    ax_slab.set_xticks(sx)
+    ax_slab.set_xticklabels([lbl for _, lbl in s_arms], fontsize=7.3)
+    ax_slab.set_title("A. In-Graph GPU LRU Slab Hit Rate & Fault PCIe Traffic")
+    style_ax(ax_slab, "y")
+
+    ax_f = ax_slab.twinx()
+    ax_f.spines["top"].set_visible(False)
+    ax_f.bar(sx + 0.19, flt_mb, width=0.36, color=C["orange"], alpha=0.88, label="Fault DMA (MiB/tok)")
+    for xi, fv in zip(sx, flt_mb):
+        ax_f.text(xi + 0.19, fv + 0.45, f"{fv:.1f}", ha="center", va="bottom",
+                  fontsize=7.0, fontweight="bold", color=C["orange"])
+    ax_f.set_ylim(0, 23.5)
+    ax_f.set_ylabel("PCIe Fault Gather (MiB/tok)", color=C["orange"])
+    ax_f.tick_params(axis="y", colors=C["orange"])
+
+    h1, l1 = ax_slab.get_legend_handles_labels()
+    h2, l2 = ax_f.get_legend_handles_labels()
+    ax_slab.legend(h1 + h2, l1 + l2, loc="upper left", fontsize=7.1, framealpha=0.95)
+
+    # --- Panel B (Bottom-Left): Bulk-DMA vs Stacked Host-RAM Paged-KV VRAM Scaling ---
+    ctx_pts = ["219K\n(REG-20)", "287K\n(k=2 C30)", "721K\n(k=4 C30)", "1.04M\n(k=6 C30)", "1.98M\n(k=12 C30)"]
+    bx = np.arange(len(ctx_pts))
+    bulk_gib = [
+        (218612 * 8.703 / 1024.0 + 80.0) / 1024.0,
+        float(ab["arm1_bulk_8l_k2_c30"]["avg_vram_kv_idx_mib"]) / 1024.0,
+        (720839 * 8.703 / 1024.0 + 80.0) / 1024.0,
+        (1036442 * 8.703 / 1024.0 + 80.0) / 1024.0,
+        (1982908 * 8.703 / 1024.0 + 80.0) / 1024.0,
+    ]
+    paged_gib = [
+        float(ab["arm18_stacked_8l_k2_p256_reg20"]["avg_vram_kv_idx_mib"]) / 1024.0,
+        float(ab["arm15_stacked_8l_k2_p256_c30"]["avg_vram_kv_idx_mib"]) / 1024.0,
+        float(ab["arm7_stacked_8l_k4_p256_c30"]["avg_vram_kv_idx_mib"]) / 1024.0,
+        float(ab["arm9_stacked_4l_k6_p256_c30"]["avg_vram_kv_idx_mib"]) / 1024.0,
+        float(ab["arm11_stacked_8l_k12_p512_c30"]["avg_vram_kv_idx_mib"]) / 1024.0,
+    ]
+    ax_vram.bar(bx - 0.19, bulk_gib, width=0.36, color="#94A3B8", label="All-VRAM Bulk-DMA (GiB)")
+    ax_vram.bar(bx + 0.19, paged_gib, width=0.36, color=C["emerald"], label="Stacked Host-RAM Paged-KV (GiB)")
+    ax_vram.axhline(5.4, color=C["crimson"], ls="--", lw=1.2, label="24 GB L4/A10G Free KV Budget (~5.4 GiB)")
+    for xi, bg, pg in zip(bx, bulk_gib, paged_gib):
+        ratio = bg / pg
+        ax_vram.text(xi - 0.19, bg + 0.35, f"{bg:.1f}G", ha="center", va="bottom", fontsize=7.0, color=C["subtext"])
+        ax_vram.text(xi + 0.19, pg + 0.35, f"{pg:.2f}G\n({ratio:.1f}×)", ha="center", va="bottom",
+                     fontsize=7.0, fontweight="bold", color=C["emerald"])
+    ax_vram.set_xticks(bx)
+    ax_vram.set_xticklabels(ctx_pts, fontsize=7.6)
+    ax_vram.set_ylim(0, 19.8)
+    ax_vram.set_ylabel("Active GPU KV + Index VRAM (GiB)")
+    ax_vram.set_title("B. Active VRAM (8.2×–16.7× Less) Unlocks 24 GB GPUs")
+    ax_vram.legend(loc="upper left", fontsize=7.1, framealpha=0.95)
+    style_ax(ax_vram, "y")
+
+    # --- Panel C (Right): All 30 Complex Queries (C01..C30) Hero Stacked 8L k=2 TTFT & 6-Arm Matrix ---
+    y = np.arange(len(pq))
+    rt = np.array([float(r["s8_k2_rt_ms"]) for r in pq])
+    dm = np.array([float(r["s8_k2_dma_ms"]) for r in pq])
+    tl = np.array([float(r["s8_k2_tail_ms"]) for r in pq])
+    pf = np.array([float(r["s8_k2_pf_ms"]) for r in pq])
+    tot = np.array([float(r["s8_k2_ttft_ms"]) for r in pq])
+    ovh = np.maximum(0.0, tot - (rt + dm + tl + pf))
+
+    ax_pq.barh(y, rt, height=0.66, color=C["purple"], label="Route")
+    ax_pq.barh(y, dm, left=rt, height=0.66, color=C["blue"], label="Summary DMA (~5 ms)")
+    ax_pq.barh(y, tl, left=rt + dm, height=0.66, color=C["teal"], label="Tail Restore (~6 ms)")
+    ax_pq.barh(y, pf, left=rt + dm + tl, height=0.66, color=C["orange"], label="Query Prefill (+Slab Warm)")
+    ax_pq.barh(y, ovh, left=rt + dm + tl + pf, height=0.66, color="#94A3B8", label="1st-Query Alloc/Graph")
+
+    for split_i in [5.5, 11.5, 17.5, 23.5]:
+        ax_pq.axhline(split_i, color="#CBD5E1", lw=0.8, ls="--")
+
+    tile_x = [368, 394, 420, 446, 472, 498]
+    tile_hdr = ["B8", "S8", "U3", "S4", "K4", "4K"]
+    for tx_i, th in zip(tile_x, tile_hdr):
+        ax_pq.text(tx_i, -1.15, th, ha="center", va="center", fontsize=7.5, fontweight="bold",
+                   color=C["emerald"] if th == "S8" else C["navy"])
+
+    for yi, r in enumerate(pq):
+        hit = float(r["s8_k2_slab_hit_pct"])
+        ax_pq.text(tot[yi] + 5, yi, f"{tot[yi]:.0f}ms ({hit:.0f}% hit)", va="center", ha="left",
+                   fontsize=6.4, color=C["text"])
+        flags = [
+            int(r["b8_k2_qa"]), int(r["s8_k2_qa"]), int(r["s8_u3_qa"]),
+            int(r["s4_k2_qa"]), int(r["s8_k4_qa"]), int(r["s4_k4_qa"]),
+        ]
+        for tx_i, ok in zip(tile_x, flags):
+            col = C["emerald"] if ok else C["crimson"]
+            sym = "✓" if ok else "✗"
+            ax_pq.text(tx_i, yi, sym, ha="center", va="center", fontsize=6.9, fontweight="bold", color="#FFFFFF",
+                       bbox=dict(boxstyle="square,pad=0.14", fc=col, ec="none"))
+
+    short_ids = [r["query_id"].replace("_buried_", " ").replace("_cc_", " ").replace("_hub_", " ")
+                 .replace("_multi_", " ").replace("_boiler_", " ").replace("_paraphrase_", " ") for r in pq]
+    ax_pq.set_yticks(y)
+    ax_pq.set_yticklabels(short_ids, fontsize=6.8)
+    ax_pq.invert_yaxis()
+    ax_pq.set_xlim(0, 522)
+    ax_pq.set_ylim(len(pq) - 0.3, -1.8)
+    ax_pq.set_xlabel("Hero Stacked 8L k=2 TTFT (ms) | Matrix: B8=Bulk8L, S8=Stacked8L, U3=+u3, S4=Stacked4L, K4=8L k=4, 4K=4L k=4")
+    ax_pq.set_title("C. All 30 Complex Queries (C01..C30): Stacked 8L TTFT & 6-Arm Q&A Matrix")
+    ax_pq.legend(loc="upper center", bbox_to_anchor=(0.48, -0.065), ncol=5, fontsize=6.8, framealpha=0.95)
+    style_ax(ax_pq, "x")
+
+    set_header(
+        fig,
+        "Tier-2 GPU LRU Slab Dynamics & Per-Query Parity Across All 30 Complex Queries (16.74M Corpus)",
+        "30/30 exact pass/fail parity between Bulk 8L (3,710 MiB) and Hero Stacked 8L (455 MiB, 84.7% warm hit, 190 ms TTFT); 0 .ikv recompilation",
+        "data/stacked_mflashkv_ablation.csv, data/stacked_mflashkv_per_query_30.csv",
+    )
+    return save(fig, "34_stacked_mflashkv_slab_and_per_query_30.png")
+
+
 def main() -> None:
     generators = [
         chart_01_headline_gains,
@@ -3435,6 +3775,8 @@ def main() -> None:
         chart_30_chunked_cartridge_scaling_laws,
         chart_31_router_v2_ablation_and_complex_eval,
         chart_32_router_v2_boot_and_per_query_30,
+        chart_33_stacked_mflashkv_pareto_and_scaling,
+        chart_34_stacked_mflashkv_slab_and_per_query_30,
         xref_01_lambda_vs_spot_clock_paradox,
         xref_02_linear_scaling_laws,
         xref_03_vram_envelope_multi_gpu,

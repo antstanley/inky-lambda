@@ -166,10 +166,15 @@ pub const SPARSE_KERNELS: &[&str] = &[
     "k_attn_sparse_wht2",
     "k_score_chunk_pages_wht2",
     "k_attn_sparse_wht2_chunk",
+    "k_slab_plan",
+    "k_slab_gather_wht4",
+    "k_attn_sparse_wht2_paged",
+    "k_attn_sparse_wht2_chunk_paged",
 ];
 
 pub const PAGE_SK_WHT2_BYTES: usize = 272;
 pub const PAGE_MEAN_WHT4_BYTES: usize = 144;
+#[allow(dead_code)]
 pub const KV_PAGE_WHT2_BYTES: usize = PAGE_SK_WHT2_BYTES + PAGE_MEAN_WHT4_BYTES; // 416 B
 pub const CHUNK_SCORE_SUB: usize = 16;
 const MAX_SCORE_SPLITS: usize = 32;
@@ -838,6 +843,210 @@ struct SparseChunkAttnArgs {
     pad0: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct PagedChunkDesc {
+    kv_base_ptr: u64,
+    v_u3_base_ptr: u64,
+    n_tokens: u32,
+    n_pages: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SlabMetaHdr {
+    page_to_slab_off: u32,
+    slab_to_page_off: u32,
+    slab_stamp_off: u32,
+    slab_clock_off: u32,
+    resolved_slab_off: u32,
+    miss_lp_off: u32,
+    miss_slab_off: u32,
+    miss_cnt_off: u32,
+    stats_off: u32,
+    pad: [u32; 7],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SlabPlanArgs {
+    slab_meta_ptr: u64,
+    aux_ptr: u64,
+    slot_idx: u32,
+    max_pages: u32,
+    slab_pages: u32,
+    topk_off: u32,
+    topk_cnt_off: u32,
+    sub_idx: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SlabGatherArgs {
+    slab_kv_ptr: u64,
+    slab_meta_ptr: u64,
+    chunk_descs_ptr: u64,
+    page_meta_ptr: u64,
+    slot_idx: u32,
+    slab_pages: u32,
+    page_toks: u32,
+    far_v_u3: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SparseAttnPagedArgs {
+    mean_ptr: u64,
+    aux_ptr: u64,
+    slab_kv_ptr: u64,
+    slab_meta_ptr: u64,
+    page_meta_ptr: u64,
+    pos: u32,
+    cap: u32,
+    slot_idx: u32,
+    page_toks: u32,
+    nfar: u32,
+    max_pages: u32,
+    mask_words: u32,
+    nsplit: u32,
+    slab_pages: u32,
+    local_pos_base: u32,
+    hdr_len: u32,
+    use_centroids: u32,
+    q_off: u32,
+    r_off: u32,
+    sink_off: u32,
+    part_off: u32,
+    relbias_w: u32,
+    topk_off: u32,
+    topk_cnt_off: u32,
+    ret_mask_off: u32,
+    pad0: u32,
+    pad1: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SparseChunkAttnPagedArgs {
+    mean_ptr: u64,
+    aux_ptr: u64,
+    slab_kv_ptr: u64,
+    slab_meta_ptr: u64,
+    page_meta_ptr: u64,
+    t_off: u32,
+    t_cnt: u32,
+    p0: u32,
+    cap: u32,
+    slot_idx: u32,
+    page_toks: u32,
+    nfar: u32,
+    max_pages: u32,
+    mask_words: u32,
+    slab_pages: u32,
+    local_pos_base: u32,
+    hdr_len: u32,
+    sub_idx: u32,
+    qp_off: u32,
+    rp_off: u32,
+    sink_off: u32,
+    gate_off: u32,
+    out_off: u32,
+    relbias_w: u32,
+    topk_off: u32,
+    topk_cnt_off: u32,
+    ret_mask_off: u32,
+    use_centroids: u32,
+    pad0: u32,
+}
+
+/// Cross-pass sparse page-scoring leader strategy across Inkling-2-Mini's 8 Global-NoPE slots:
+///   `full_idx`: 0=L5(Pre), 1=L11p1, 2=L17p1, 3=L23(Coda), 4=L11p2, 5=L17p2, 6=L11p3, 7=L17p3.
+///   Execution order: L5(0) -> L11p1(1) -> L17p1(2) -> L11p2(4) -> L17p2(5) -> L11p3(6) -> L17p3(7) -> L23(3).
+/// Inspired by Zack Frank's MFlashKV v2 P3a 4-leader discovery (inkling-llama-hive, Dec 2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparseLeaderMode {
+    /// All 8 Global-NoPE slots maintain independent `PageSkWht2` indexes and score independently.
+    Full8 = 8,
+    /// 4 cross-pass basin-lock leaders: {L5, L11p1, L17p1, L11p2} lead;
+    /// {L17p2, L11p3, L17p3, L23} follow L11p2's locked attention basin.
+    Basin4 = 4,
+    /// 4 depth-paired cross-pass leaders: {L5}, {L11p1->L17p1}, {L11p2->L11p3,L23}, {L17p2->L17p3}.
+    CrossPass4 = 5,
+}
+
+impl SparseLeaderMode {
+    #[inline]
+    pub fn n_sk_slots(self) -> usize {
+        match self {
+            SparseLeaderMode::Full8 => 8,
+            SparseLeaderMode::Basin4 | SparseLeaderMode::CrossPass4 => 4,
+        }
+    }
+
+    #[inline]
+    pub fn is_leader(self, full_idx: usize) -> bool {
+        match self {
+            SparseLeaderMode::Full8 => true,
+            SparseLeaderMode::Basin4 => matches!(full_idx, 0 | 1 | 2 | 4),
+            SparseLeaderMode::CrossPass4 => matches!(full_idx, 0 | 1 | 4 | 5),
+        }
+    }
+
+    #[inline]
+    pub fn sk_idx(self, full_idx: usize) -> usize {
+        match self {
+            SparseLeaderMode::Full8 => full_idx,
+            SparseLeaderMode::Basin4 => match full_idx {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                _ => 3, // L11p2 (4) and followers {5, 6, 7, 3}
+            },
+            SparseLeaderMode::CrossPass4 => match full_idx {
+                0 => 0,
+                1 | 2 => 1,
+                4 | 6 | 3 => 2,
+                5 | 7 => 3,
+                _ => 0,
+            },
+        }
+    }
+
+    /// Which `SparseAux` slot (`0` or `1`) this global slot reads/writes so leaders never overwrite
+    /// results still needed by downstream followers in execution order.
+    #[inline]
+    pub fn aux_slot(self, full_idx: usize) -> usize {
+        match self {
+            SparseLeaderMode::Full8 | SparseLeaderMode::Basin4 => 0,
+            SparseLeaderMode::CrossPass4 => match full_idx {
+                5 | 7 => 1,
+                _ => 0,
+            },
+        }
+    }
+
+    /// Packed 4-bit-per-full-slot map for `k_page_summarize_wht2` (`pad0`):
+    /// nibble `s` gives compact `PageSkWht2` index (0..7) or `0xF` to skip sketch write.
+    #[inline]
+    pub fn sk_slot_map(self) -> u32 {
+        match self {
+            SparseLeaderMode::Full8 => 0, // 0 => backwards-compatible identity
+            SparseLeaderMode::Basin4 => 0xFFF3_F210,
+            SparseLeaderMode::CrossPass4 => 0xFF32_FF10,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SparseLeaderMode::Full8 => "8L",
+            SparseLeaderMode::Basin4 => "4L-basin",
+            SparseLeaderMode::CrossPass4 => "4L-xpass",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct SparseConfig {
     pub enabled: bool,
@@ -846,6 +1055,7 @@ pub struct SparseConfig {
     pub pin_pages: usize,
     pub local_window: usize,
     pub use_centroids: bool,
+    pub leaders: SparseLeaderMode,
 }
 
 impl Default for SparseConfig {
@@ -857,30 +1067,34 @@ impl Default for SparseConfig {
             pin_pages: 2,
             local_window: EXT,
             use_centroids: true,
+            leaders: SparseLeaderMode::Full8,
         }
     }
 }
 
 /// Engine-wide scratch buffers for sparse Top-K scoring (overwritten on every step/chunk).
+/// Keeps 2 `(topk, topk_cnt, ret_mask)` slots so `CrossPass4` leaders never clobber each other.
 struct SparseAux {
     aux_buf: Buf,
     page_toks: usize,
     max_pages: usize,
     mask_words: usize,
     scores_off: u32,
-    topk_off: u32,
-    topk_cnt_off: u32,
-    ret_mask_off: u32,
+    topk_off: [u32; 2],
+    topk_cnt_off: [u32; 2],
+    ret_mask_off: [u32; 2],
     cand_val_off: u32,
     cand_idx_off: u32,
     cand_cnt_off: u32,
 }
 
-/// Per-sequence / per-lane sparse Split-SoA (`PageSkWht2` + `PageMeanWht4`) index cards (R2-01).
-/// Allocated lazily once a sequence approaches the sparse threshold and swapped with `LaneState`.
+/// Per-sequence / per-lane sparse Split-SoA (`PageSkWht2` + optional `PageMeanWht4`) index cards.
 struct LaneSparseSum {
     sum_buf: Buf,
     mean_byte_off: usize,
+    has_mean: bool,
+    n_sk_slots: usize,
+    leaders: SparseLeaderMode,
     page_toks: usize,
     max_pages: usize,
     summarized_pages: usize,
@@ -893,7 +1107,87 @@ impl LaneSparseSum {
     }
     #[inline]
     fn mean_ptr(&self) -> u64 {
-        self.sum_buf.ptr + self.mean_byte_off as u64
+        if self.has_mean {
+            self.sum_buf.ptr + self.mean_byte_off as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// Telemetry from the GPU Tier-2 Host-RAM Paged-KV LRU slab cache.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HostPagedSlabStats {
+    pub slab_hits: u64,
+    pub slab_misses: u64,
+    pub gather_toks: u64,
+    pub gather_bytes: u64,
+}
+
+impl HostPagedSlabStats {
+    pub fn hit_rate_pct(&self) -> f64 {
+        let tot = self.slab_hits + self.slab_misses;
+        if tot == 0 {
+            0.0
+        } else {
+            100.0 * self.slab_hits as f64 / tot as f64
+        }
+    }
+}
+
+/// Descriptor for one pre-compiled host-RAM `.ikv` chunk mounted into Tier-2 Host-RAM Paged-KV.
+pub struct HostPagedMountSpec<'a> {
+    pub kv_dev_ptr: u64,
+    pub v_u3_dev_ptr: u64,
+    pub n_tokens: usize,
+    pub n_pages_total: usize,
+    pub n_pages_far: usize,
+    pub sk_pinned: &'a PinnedBuf,
+    pub mean_pinned: Option<&'a PinnedBuf>,
+}
+
+/// Active GPU state for Tier-2 Host-RAM Paged-KV (MFlashKV-style compact VRAM slab + GPU summaries).
+/// When active, `Engine.kv_full` serves exclusively as `local_kv` (cap ~4K = 34 MiB VRAM) holding
+/// `[pinned hdr_toks | last_chunk_tail | query | generated]`, while all far chunks live in host RAM
+/// and only LRU-active far pages are lazily gathered over PCIe into `vram_slab`.
+struct HostPagedState {
+    vram_slab: Buf,
+    sum_buf: Buf,
+    mean_byte_off: usize,
+    has_mean: bool,
+    leaders: SparseLeaderMode,
+    slab_meta: Buf,
+    slab_meta_hdr: SlabMetaHdr,
+    chunk_descs: Buf,
+    page_meta: Buf,
+    max_pages: usize,
+    nfar: usize,
+    slab_pages: usize,
+    page_toks: usize,
+    local_pos_base: usize,
+    hdr_len: usize,
+    far_v_u3: bool,
+}
+
+impl HostPagedState {
+    #[inline]
+    fn sk_ptr(&self) -> u64 {
+        self.sum_buf.ptr
+    }
+    #[inline]
+    fn mean_ptr(&self) -> u64 {
+        if self.has_mean {
+            self.sum_buf.ptr + self.mean_byte_off as u64
+        } else {
+            0
+        }
+    }
+    fn total_vram_bytes(&self) -> usize {
+        self.vram_slab.len()
+            + self.sum_buf.len()
+            + self.slab_meta.len()
+            + self.chunk_descs.len()
+            + self.page_meta.len()
     }
 }
 
@@ -1260,6 +1554,16 @@ struct GraphKey {
     sparse_top_k: usize,
     sparse_pin_pages: usize,
     sparse_use_centroids: bool,
+    sparse_leaders: u8,
+    host_paged_active: bool,
+    host_paged_slab_ptr: u64,
+    host_paged_sum_ptr: u64,
+    host_paged_meta_ptr: u64,
+    host_paged_nfar: usize,
+    host_paged_slab_pages: usize,
+    host_paged_local_base: usize,
+    host_paged_hdr_len: usize,
+    host_paged_far_v_u3: bool,
     ivf_cl_ptr: u64,
     ivf_nprobe: usize,
     ivf_nfar_built: usize,
@@ -1334,6 +1638,7 @@ pub struct Engine {
     ivf_cfg: Cell<IvfConfig>,
     ivf_aux: RefCell<Option<IvfAux>>,
     sparse_ivf: RefCell<Option<LaneSparseIvf>>,
+    host_paged: RefCell<Option<HostPagedState>>,
     shared_prefix: RefCell<Option<SharedPrefix>>,
     decode_graph: RefCell<Option<(GraphKey, CudaGraph)>>,
     batch_graphs: RefCell<HashMap<BatchGraphKey, CudaGraph>>,
@@ -1632,6 +1937,7 @@ impl Engine {
             ivf_cfg: Cell::new(IvfConfig::default()),
             ivf_aux: RefCell::new(None),
             sparse_ivf: RefCell::new(None),
+            host_paged: RefCell::new(None),
             shared_prefix: RefCell::new(None),
             decode_graph: RefCell::new(None),
             batch_graphs: RefCell::new(HashMap::new()),
@@ -1736,11 +2042,32 @@ impl Engine {
     }
 
     pub fn kv_capacity(&self) -> usize {
-        if self.swa_cap.get() >= EXT {
+        let local_cap = if self.swa_cap.get() >= EXT {
             self.full_cap.get()
         } else {
             self.swa_cap.get().min(self.full_cap.get())
+        };
+        if let Some(ref hp) = *self.host_paged.borrow() {
+            hp.local_pos_base + local_cap
+        } else {
+            local_cap
         }
+    }
+
+    pub fn host_paged_active(&self) -> bool {
+        self.host_paged.borrow().is_some()
+    }
+
+    pub fn host_paged_vram_bytes(&self) -> usize {
+        self.host_paged
+            .borrow()
+            .as_ref()
+            .map(|h| h.total_vram_bytes())
+            .unwrap_or(0)
+    }
+
+    pub fn active_kv_and_index_vram_bytes(&self) -> usize {
+        self.kv_bytes() + self.sparse_bytes() + self.host_paged_vram_bytes()
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -1801,16 +2128,17 @@ impl Engine {
 
     pub fn mem(&self) -> (usize, usize) {
         (
-            self.kv_bytes() + self.sparse_bytes() + self.shared_prefix_bytes(),
+            self.kv_bytes()
+                + self.sparse_bytes()
+                + self.host_paged_vram_bytes()
+                + self.shared_prefix_bytes(),
             self.act.borrow().len(),
         )
     }
 
     /// Enable or configure Phase 6 Sparse Paged `KvPageWht2` attention (256K-1M+ context).
-    /// Requires `KvMode::Kv4` (`--kv4`). Per-sequence index cards (`sparse_sum`) are allocated
-    /// lazily per lane when a sequence approaches the sparse threshold (R2-01, R2-12).
+    /// Supports both 8 independent leaders (`Full8`) and 4 cross-pass leaders (`Basin4`/`CrossPass4`).
     pub fn set_sparse(&self, cfg: SparseConfig) {
-        // Invalidate any cached decode graph before modifying sparse buffers or config (R2-12)
         if self.decode_graph.borrow().is_some() {
             self.gpu.sync();
             self.decode_graph.borrow_mut().take();
@@ -1837,29 +2165,41 @@ impl Engine {
                 .unwrap_or(true);
             if need_alloc {
                 let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+                let n_sk = cfg.leaders.n_sk_slots();
                 let max_pages = self.max_ctx.div_ceil(cfg.page_toks).max(1);
                 let mask_words = max_pages.div_ceil(32).max(1);
                 let max_nsub = self.chunk.div_ceil(CHUNK_SCORE_SUB).max(1);
                 let bg_count = max_nsub * NKV;
                 let align64 = |x: usize| x.div_ceil(64) * 64;
                 let scores_off = 0usize;
-                let topk_off = align64(scores_off + bg_count * max_pages);
-                let topk_cnt_off = align64(topk_off + bg_count * 128);
-                let ret_mask_off = align64(topk_cnt_off + bg_count);
-                let cand_val_off = align64(ret_mask_off + bg_count * mask_words);
+                let topk_off0 = align64(scores_off + bg_count * max_pages);
+                let topk_cnt_off0 = align64(topk_off0 + bg_count * 128);
+                let ret_mask_off0 = align64(topk_cnt_off0 + bg_count);
+                let topk_off1 = align64(ret_mask_off0 + bg_count * mask_words);
+                let topk_cnt_off1 = align64(topk_off1 + bg_count * 128);
+                let ret_mask_off1 = align64(topk_cnt_off1 + bg_count);
+                let cand_val_off = align64(ret_mask_off1 + bg_count * mask_words);
                 let cand_idx_off = align64(cand_val_off + NKV * MAX_SCORE_SPLITS * 128);
                 let cand_cnt_off = align64(cand_idx_off + NKV * MAX_SCORE_SPLITS * 128);
                 let total_u32 = align64(cand_cnt_off + NKV * MAX_SCORE_SPLITS);
 
-                let sum_bytes = n_full * max_pages * NKV * KV_PAGE_WHT2_BYTES;
+                let sk_bytes = n_sk * max_pages * NKV * PAGE_SK_WHT2_BYTES;
+                let mean_bytes = if cfg.use_centroids {
+                    n_full * max_pages * NKV * PAGE_MEAN_WHT4_BYTES
+                } else {
+                    0
+                };
+                let sum_bytes = sk_bytes + mean_bytes;
                 let aux_buf = self.gpu.buffer_zeroed(total_u32 * 4);
                 eprintln!(
-                    "[inky-lambda] sparse KvPageWht2 enabled: page_toks={}, top_k={} ({} far tok), local={}, pin={}, index={:.1} MiB/lane (lazy, Split-SoA) + aux={:.1} MiB (max_pages={})",
+                    "[inky-lambda] sparse KvPageWht2 enabled: page_toks={}, top_k={} ({} far tok), local={}, pin={}, leaders={}, centroids={}, index={:.1} MiB/lane (lazy, Split-SoA) + aux={:.1} MiB (max_pages={})",
                     cfg.page_toks,
                     cfg.top_k,
                     cfg.top_k * cfg.page_toks,
                     cfg.local_window,
                     cfg.pin_pages,
+                    cfg.leaders.name(),
+                    cfg.use_centroids,
                     sum_bytes as f64 / (1u64 << 20) as f64,
                     (total_u32 * 4) as f64 / (1u64 << 20) as f64,
                     max_pages
@@ -1870,22 +2210,24 @@ impl Engine {
                     max_pages,
                     mask_words,
                     scores_off: scores_off as u32,
-                    topk_off: topk_off as u32,
-                    topk_cnt_off: topk_cnt_off as u32,
-                    ret_mask_off: ret_mask_off as u32,
+                    topk_off: [topk_off0 as u32, topk_off1 as u32],
+                    topk_cnt_off: [topk_cnt_off0 as u32, topk_cnt_off1 as u32],
+                    ret_mask_off: [ret_mask_off0 as u32, ret_mask_off1 as u32],
                     cand_val_off: cand_val_off as u32,
                     cand_idx_off: cand_idx_off as u32,
                     cand_cnt_off: cand_cnt_off as u32,
                 });
-                // Drop bound lane's stale sum_buf if page_toks changed
-                let stale = self
-                    .sparse_sum
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(|s| s.page_toks != cfg.page_toks || s.max_pages != max_pages);
-                if stale {
-                    self.sparse_sum.borrow_mut().take();
-                }
+            }
+            // Drop bound lane's stale sum_buf if layout parameters changed
+            let max_pages = self.max_ctx.div_ceil(cfg.page_toks).max(1);
+            let stale = self.sparse_sum.borrow().as_ref().is_some_and(|s| {
+                s.page_toks != cfg.page_toks
+                    || s.max_pages != max_pages
+                    || s.leaders != cfg.leaders
+                    || s.has_mean != cfg.use_centroids
+            });
+            if stale {
+                self.sparse_sum.borrow_mut().take();
             }
         }
         self.sparse_cfg.set(cfg);
@@ -2002,9 +2344,9 @@ impl Engine {
         let mut idx_raw = vec![0u8; NKV * 128 * 4];
         let mut cnt_raw = vec![0u8; NKV * 4];
         self.gpu
-            .download_at(&aux.aux_buf, aux.topk_off as usize * 4, &mut idx_raw);
+            .download_at(&aux.aux_buf, aux.topk_off[0] as usize * 4, &mut idx_raw);
         self.gpu
-            .download_at(&aux.aux_buf, aux.topk_cnt_off as usize * 4, &mut cnt_raw);
+            .download_at(&aux.aux_buf, aux.topk_cnt_off[0] as usize * 4, &mut cnt_raw);
         let mut out = Vec::with_capacity(NKV);
         for g in 0..NKV {
             let cnt = u32::from_le_bytes(cnt_raw[g * 4..(g + 1) * 4].try_into().unwrap())
@@ -2029,7 +2371,8 @@ impl Engine {
             .as_mut()
             .expect("fill_synthetic_sparse_pages requires sparse_sum");
         let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
-        let n_streams = n_full * NKV;
+        let n_sk_streams = sm.n_sk_slots * NKV;
+        let n_mn_streams = n_full * NKV;
         let max_pages = sm.max_pages;
         let n_pages = (total_toks / cfg.page_toks).min(max_pages);
 
@@ -2114,21 +2457,29 @@ impl Engine {
 
         // Stream-by-stream upload to keep host scratch memory tiny (~10 MiB instead of 635 MiB).
         let mut sk_host = vec![0u8; n_pages * PAGE_SK_WHT2_BYTES];
-        let mut mn_host = vec![0u8; n_pages * PAGE_MEAN_WHT4_BYTES];
-        for st in 0..n_streams {
+        for st in 0..n_sk_streams {
             let st_mix = (st as u64).wrapping_mul(0x9E37_79B9);
             for p in 0..n_pages {
                 let tidx = ((p as u64).wrapping_mul(2654435761).wrapping_add(st_mix) as usize) % N_TMPL;
                 let sk_dst = &mut sk_host[p * PAGE_SK_WHT2_BYTES..(p + 1) * PAGE_SK_WHT2_BYTES];
                 sk_dst.copy_from_slice(&sk_tmpl[tidx]);
-                let mn_dst = &mut mn_host[p * PAGE_MEAN_WHT4_BYTES..(p + 1) * PAGE_MEAN_WHT4_BYTES];
-                mn_dst.copy_from_slice(&mn_tmpl[tidx]);
-                mn_dst[136..140].copy_from_slice(&(p as u32).to_le_bytes());
             }
             let sk_off = st * max_pages * PAGE_SK_WHT2_BYTES;
-            let mn_off = sm.mean_byte_off + st * max_pages * PAGE_MEAN_WHT4_BYTES;
             self.gpu.upload_at(&sm.sum_buf, sk_off, &sk_host);
-            self.gpu.upload_at(&sm.sum_buf, mn_off, &mn_host);
+        }
+        if sm.has_mean {
+            let mut mn_host = vec![0u8; n_pages * PAGE_MEAN_WHT4_BYTES];
+            for st in 0..n_mn_streams {
+                let st_mix = (st as u64).wrapping_mul(0x9E37_79B9);
+                for p in 0..n_pages {
+                    let tidx = ((p as u64).wrapping_mul(2654435761).wrapping_add(st_mix) as usize) % N_TMPL;
+                    let mn_dst = &mut mn_host[p * PAGE_MEAN_WHT4_BYTES..(p + 1) * PAGE_MEAN_WHT4_BYTES];
+                    mn_dst.copy_from_slice(&mn_tmpl[tidx]);
+                    mn_dst[136..140].copy_from_slice(&(p as u32).to_le_bytes());
+                }
+                let mn_off = sm.mean_byte_off + st * max_pages * PAGE_MEAN_WHT4_BYTES;
+                self.gpu.upload_at(&sm.sum_buf, mn_off, &mn_host);
+            }
         }
         sm.summarized_pages = n_pages;
         self.gpu.sync();
@@ -2151,6 +2502,9 @@ impl Engine {
     /// into this sequence's isolated 416-byte `KvPageWht2` index cards across all 8 full slots.
     /// Allocates the per-lane index lazily once the sequence approaches the sparse threshold (R2-01).
     pub fn summarize_up_to(&self, total_toks: usize) {
+        if self.host_paged.borrow().is_some() {
+            return;
+        }
         let cfg = self.sparse_cfg.get();
         if !cfg.enabled || self.kv_mode != KvMode::Kv4 {
             return;
@@ -2164,7 +2518,12 @@ impl Engine {
         let lazy_thresh = cfg.local_window.saturating_add(cfg.top_k.saturating_mul(cfg.page_toks));
         let mut sm_ref = self.sparse_sum.borrow_mut();
         let need_alloc = match sm_ref.as_ref() {
-            Some(sm) => sm.page_toks != aux.page_toks || sm.max_pages != aux.max_pages,
+            Some(sm) => {
+                sm.page_toks != aux.page_toks
+                    || sm.max_pages != aux.max_pages
+                    || sm.leaders != cfg.leaders
+                    || sm.has_mean != cfg.use_centroids
+            }
             None => true,
         };
         if need_alloc {
@@ -2172,11 +2531,20 @@ impl Engine {
                 return;
             }
             let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
-            let mean_byte_off = n_full * aux.max_pages * NKV * PAGE_SK_WHT2_BYTES;
-            let sum_bytes = n_full * aux.max_pages * NKV * KV_PAGE_WHT2_BYTES;
+            let n_sk = cfg.leaders.n_sk_slots();
+            let mean_byte_off = n_sk * aux.max_pages * NKV * PAGE_SK_WHT2_BYTES;
+            let mean_bytes = if cfg.use_centroids {
+                n_full * aux.max_pages * NKV * PAGE_MEAN_WHT4_BYTES
+            } else {
+                0
+            };
+            let sum_bytes = mean_byte_off + mean_bytes;
             *sm_ref = Some(LaneSparseSum {
                 sum_buf: self.gpu.buffer_zeroed(sum_bytes),
                 mean_byte_off,
+                has_mean: cfg.use_centroids,
+                n_sk_slots: n_sk,
+                leaders: cfg.leaders,
                 page_toks: aux.page_toks,
                 max_pages: aux.max_pages,
                 summarized_pages: 0,
@@ -2198,12 +2566,487 @@ impl Engine {
             max_pages: sm.max_pages as u32,
             total_toks: total_toks as u32,
             slot0: 0,
-            pad0: 0,
+            pad0: cfg.leaders.sk_slot_map(),
         };
         let p = self.ptrs(self.kv_full.borrow().ptr);
         self.gpu
             .launch("k_page_summarize_wht2", &p, &args, (n_pages, NKV, n_full), 128);
         sm.summarized_pages = complete;
+    }
+
+    /// Compute compact `KvPageWht2` summary cards (`PageSkWht2` + optional `PageMeanWht4`) ONCE
+    /// directly from a host-RAM `.ikv` chunk's zero-copy GPU pointer, returning pinned host buffers
+    /// ready for <5 ms async PCIe upload on every future query swap.
+    pub fn summarize_host_chunk_wht2(
+        &self,
+        kv_dev_ptr: u64,
+        n_tokens: usize,
+        page_toks: usize,
+        leaders: SparseLeaderMode,
+        use_centroids: bool,
+    ) -> (PinnedBuf, Option<PinnedBuf>) {
+        assert_eq!(self.kv_mode, KvMode::Kv4, "host-paged summaries require --kv4");
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let n_sk = leaders.n_sk_slots();
+        let n_pages = n_tokens.div_ceil(page_toks).max(1);
+        let sk_bytes = n_sk * NKV * n_pages * PAGE_SK_WHT2_BYTES;
+        let mean_bytes = if use_centroids {
+            n_full * NKV * n_pages * PAGE_MEAN_WHT4_BYTES
+        } else {
+            0
+        };
+        let tmp_sum = self.gpu.buffer(sk_bytes + mean_bytes);
+        let args = PageSumWht2Args {
+            sk_ptr: tmp_sum.ptr,
+            mean_ptr: if use_centroids {
+                tmp_sum.ptr + sk_bytes as u64
+            } else {
+                0
+            },
+            cap: n_tokens as u32,
+            page_toks: page_toks as u32,
+            page0: 0,
+            n_pages: n_pages as u32,
+            max_pages: n_pages as u32,
+            total_toks: n_tokens as u32,
+            slot0: 0,
+            pad0: leaders.sk_slot_map(),
+        };
+        let p = self.ptrs(kv_dev_ptr);
+        self.gpu
+            .launch("k_page_summarize_wht2", &p, &args, (n_pages, NKV, n_full), 128);
+        let mut sk_pinned = self.gpu.pinned(sk_bytes);
+        self.gpu.download_at_async(&tmp_sum, 0, &mut sk_pinned, sk_bytes);
+        let mean_pinned = if use_centroids {
+            let mut mp = self.gpu.pinned(mean_bytes);
+            self.gpu
+                .download_at_async(&tmp_sum, sk_bytes, &mut mp, mean_bytes);
+            Some(mp)
+        } else {
+            None
+        };
+        self.gpu.sync();
+        (sk_pinned, mean_pinned)
+    }
+
+    pub fn clear_host_paged(&self) {
+        if self.decode_graph.borrow().is_some() {
+            self.gpu.sync();
+            self.decode_graph.borrow_mut().take();
+        }
+        self.host_paged.borrow_mut().take();
+        let zero = [0u8; 8];
+        self.gpu.upload_at(&self.ctr, 8 * 4, &zero);
+    }
+
+    pub fn reset_host_paged_stats(&self) {
+        let hp_ref = self.host_paged.borrow();
+        let Some(hp) = hp_ref.as_ref() else { return };
+        let off = hp.slab_meta_hdr.stats_off as usize * 4;
+        self.gpu.memset_u8_range_async(&hp.slab_meta, off, 32, 0);
+        self.gpu.sync();
+    }
+
+    pub fn read_host_paged_stats(&self) -> HostPagedSlabStats {
+        let hp_ref = self.host_paged.borrow();
+        let Some(hp) = hp_ref.as_ref() else {
+            return HostPagedSlabStats::default();
+        };
+        let off = hp.slab_meta_hdr.stats_off as usize * 4;
+        let mut raw = [0u8; 32];
+        self.gpu.download_at(&hp.slab_meta, off, &mut raw);
+        HostPagedSlabStats {
+            slab_hits: u64::from_le_bytes(raw[0..8].try_into().unwrap()),
+            slab_misses: u64::from_le_bytes(raw[8..16].try_into().unwrap()),
+            gather_toks: u64::from_le_bytes(raw[16..24].try_into().unwrap()),
+            gather_bytes: u64::from_le_bytes(raw[24..32].try_into().unwrap()),
+        }
+    }
+
+    /// Mount `specs` (1..=64 candidate `.ikv` chunks still sitting in host CPU RAM) into Tier-2
+    /// Host-RAM Paged-KV mode: uploads ONLY their compact precomputed `KvPageWht2` summaries
+    /// (`~30-140 MiB`) + last-chunk `~1K` local tail (`~8.5 MiB`) into VRAM — ZERO bulk KV DMA!
+    /// Returns `(logical_end_pos, summary_dma_ms, summary_dma_bytes, tail_ms, slab_reused)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_host_paged_chunks(
+        &self,
+        specs: &[HostPagedMountSpec<'_>],
+        hdr_toks: &[u32],
+        prefill_hdr: bool,
+        last_kv_full_src: KvFullSrc<'_>,
+        last_n_tokens: usize,
+        last_tail_start: usize,
+        last_hdr_swa_len: usize,
+        last_kv_swa: &[u8],
+        last_cs: &[u8],
+        slab_pages: usize,
+        far_v_u3: bool,
+        reuse_warm_slab: bool,
+    ) -> Result<(usize, f64, usize, f64, bool), String> {
+        assert!(!specs.is_empty() && specs.len() <= 64, "mount_host_paged_chunks requires 1..=64 chunks");
+        assert!(
+            (128..=512).contains(&slab_pages),
+            "slab_pages must be in 128..=512 (got {slab_pages})"
+        );
+        let cfg = self.sparse_cfg.get();
+        assert!(
+            cfg.enabled && self.kv_mode == KvMode::Kv4,
+            "--host-paged requires --kv4 --sparse"
+        );
+        if far_v_u3 {
+            assert_eq!(cfg.page_toks, 128, "--far-v-u3 requires --page-toks 128");
+        }
+        let page_toks = cfg.page_toks;
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let n_swa = N_SLOT - n_full;
+        let rb = self.kv_mode.row_bytes();
+
+        let nfar_total: usize = specs.iter().map(|s| s.n_pages_far).sum();
+        let mut total_far_toks = 0usize;
+        let mut page_meta_host: Vec<u32> = Vec::with_capacity(nfar_total);
+        let mut chunk_descs_host: Vec<PagedChunkDesc> = Vec::with_capacity(specs.len());
+        for (ci, sp) in specs.iter().enumerate() {
+            chunk_descs_host.push(PagedChunkDesc {
+                kv_base_ptr: sp.kv_dev_ptr,
+                v_u3_base_ptr: sp.v_u3_dev_ptr,
+                n_tokens: sp.n_tokens as u32,
+                n_pages: sp.n_pages_total as u32,
+            });
+            for lp_local in 0..sp.n_pages_far {
+                let p0 = lp_local * page_toks;
+                let valid = sp.n_tokens.saturating_sub(p0).min(page_toks);
+                debug_assert!(valid > 0 && valid <= 255);
+                total_far_toks += valid;
+                let meta = ((ci as u32) << 20) | ((lp_local as u32) << 8) | (valid as u32);
+                page_meta_host.push(meta);
+            }
+        }
+        let hdr_len = hdr_toks.len();
+        let tail_len = last_n_tokens - last_tail_start;
+        let local_end = hdr_len + tail_len;
+        let logical_end = total_far_toks + local_end;
+        if logical_end + 1024 > self.max_ctx {
+            return Err(format!(
+                "host-paged logical context {logical_end} + 1024 exceeds max_ctx {} (raise --ctx)",
+                self.max_ctx
+            ));
+        }
+
+        // Ensure compact local_kv (cap 4096 = 34 MiB) + kv_swa (cap 1024 = 42.5 MiB)
+        let local_cap_target = (local_end + 2048).max(4096).div_ceil(64) * 64;
+        let need_local_realloc = self.swa_cap.get() < EXT
+            || self.full_cap.get() < local_cap_target
+            || self.full_cap.get() > local_cap_target * 2;
+        if need_local_realloc {
+            if self.decode_graph.borrow().is_some() {
+                self.gpu.sync();
+                self.decode_graph.borrow_mut().take();
+            }
+            self.gpu.sync();
+            if self.swa_cap.get() < EXT {
+                *self.kv_swa.borrow_mut() = self.gpu.buffer_zeroed(n_swa * 2 * NKV * EXT * rb);
+                self.swa_cap.set(EXT);
+            }
+            *self.kv_full.borrow_mut() =
+                self.gpu.buffer_zeroed(n_full * 2 * NKV * local_cap_target * rb);
+            self.full_cap.set(local_cap_target);
+        }
+        // Release any bulk LaneSparseSum so bulk & paged VRAM are never double-counted
+        self.sparse_sum.borrow_mut().take();
+        self.sparse_ivf.borrow_mut().take();
+
+        // Prefill pinned BOS + system prompt header into local_kv[0..hdr_len) if needed
+        if !hdr_toks.is_empty() && (prefill_hdr || need_local_realloc) {
+            let saved_hp = self.host_paged.borrow_mut().take();
+            self.gpu.zero_async(&self.cs.borrow());
+            self.gpu.sync();
+            self.swa_valid_from.set(0);
+            self.set_tokens(0, hdr_toks);
+            self.ensure_batch(hdr_toks.len().min(self.chunk));
+            self.encode_prefill(0, hdr_toks.len(), false, false);
+            self.gpu.sync();
+            *self.host_paged.borrow_mut() = saved_hp;
+        }
+
+        // Ensure HostPagedState GPU buffers (reused across queries!)
+        let max_pages_need = nfar_total.max(1024).div_ceil(1024) * 1024;
+        let max_pages_cap = self.max_ctx.div_ceil(page_toks).max(1);
+        let max_pages_alloc = max_pages_need.min(max_pages_cap).max(nfar_total.max(1));
+        let n_sk = cfg.leaders.n_sk_slots();
+        let need_hp_alloc = {
+            let hp_ref = self.host_paged.borrow();
+            match hp_ref.as_ref() {
+                Some(hp) => {
+                    hp.max_pages < nfar_total
+                        || hp.slab_pages != slab_pages
+                        || hp.page_toks != page_toks
+                        || hp.leaders != cfg.leaders
+                        || hp.has_mean != cfg.use_centroids
+                }
+                None => true,
+            }
+        };
+        let can_reuse = reuse_warm_slab && !need_hp_alloc && !need_local_realloc;
+
+        if need_hp_alloc {
+            if self.decode_graph.borrow().is_some() {
+                self.gpu.sync();
+                self.decode_graph.borrow_mut().take();
+            }
+            // Drop old buffers first to avoid peak VRAM spike
+            self.host_paged.borrow_mut().take();
+            self.gpu.sync();
+
+            let slab_bytes = n_full * 2 * NKV * (slab_pages * page_toks) * rb;
+            let vram_slab = self.gpu.buffer_zeroed(slab_bytes);
+
+            let mean_byte_off = n_sk * NKV * max_pages_alloc * PAGE_SK_WHT2_BYTES;
+            let mean_bytes = if cfg.use_centroids {
+                n_full * NKV * max_pages_alloc * PAGE_MEAN_WHT4_BYTES
+            } else {
+                0
+            };
+            let sum_buf = self.gpu.buffer_zeroed(mean_byte_off + mean_bytes);
+
+            let align64 = |x: usize| x.div_ceil(64) * 64;
+            let n_streams = n_full * NKV;
+            let page_to_slab_off = 16usize; // right after 64-byte SlabMetaHdr
+            let slab_to_page_off = align64(page_to_slab_off + n_streams * max_pages_alloc);
+            let slab_stamp_off = align64(slab_to_page_off + n_streams * slab_pages);
+            let slab_clock_off = align64(slab_stamp_off + n_streams * slab_pages);
+            let resolved_slab_off = align64(slab_clock_off + n_streams);
+            let miss_lp_off = align64(resolved_slab_off + NKV * 128);
+            let miss_slab_off = align64(miss_lp_off + NKV * 128);
+            let miss_cnt_off = align64(miss_slab_off + NKV * 128);
+            let stats_off = align64(miss_cnt_off + NKV);
+            let total_meta_u32 = align64(stats_off + 8);
+            let slab_meta = self.gpu.buffer_zeroed(total_meta_u32 * 4);
+            let slab_meta_hdr = SlabMetaHdr {
+                page_to_slab_off: page_to_slab_off as u32,
+                slab_to_page_off: slab_to_page_off as u32,
+                slab_stamp_off: slab_stamp_off as u32,
+                slab_clock_off: slab_clock_off as u32,
+                resolved_slab_off: resolved_slab_off as u32,
+                miss_lp_off: miss_lp_off as u32,
+                miss_slab_off: miss_slab_off as u32,
+                miss_cnt_off: miss_cnt_off as u32,
+                stats_off: stats_off as u32,
+                pad: [0; 7],
+            };
+            let hdr_bytes = unsafe {
+                std::slice::from_raw_parts(
+                    &slab_meta_hdr as *const SlabMetaHdr as *const u8,
+                    std::mem::size_of::<SlabMetaHdr>(),
+                )
+            };
+            self.gpu.upload_at(&slab_meta, 0, hdr_bytes);
+
+            let chunk_descs = self
+                .gpu
+                .buffer_zeroed(64 * std::mem::size_of::<PagedChunkDesc>());
+            let page_meta = self.gpu.buffer_zeroed(max_pages_alloc * 4);
+
+            *self.host_paged.borrow_mut() = Some(HostPagedState {
+                vram_slab,
+                sum_buf,
+                mean_byte_off,
+                has_mean: cfg.use_centroids,
+                leaders: cfg.leaders,
+                slab_meta,
+                slab_meta_hdr,
+                chunk_descs,
+                page_meta,
+                max_pages: max_pages_alloc,
+                nfar: 0,
+                slab_pages,
+                page_toks,
+                local_pos_base: total_far_toks,
+                hdr_len,
+                far_v_u3,
+            });
+        }
+
+        // Upload compact precomputed summaries + metadata unless 100% warm chunk-set hit!
+        let mut summary_dma_ms = 0.0;
+        let mut summary_dma_bytes = 0usize;
+        {
+            let mut hp_ref = self.host_paged.borrow_mut();
+            let hp = hp_ref.as_mut().unwrap();
+            hp.nfar = nfar_total;
+            hp.local_pos_base = total_far_toks;
+            hp.hdr_len = hdr_len;
+            hp.far_v_u3 = far_v_u3;
+
+            if !can_reuse {
+                let t_sum = std::time::Instant::now();
+                let sk_streams = n_sk * NKV;
+                let mn_streams = n_full * NKV;
+                let dst_sk_row_bytes = hp.max_pages * PAGE_SK_WHT2_BYTES;
+                let dst_mn_row_bytes = hp.max_pages * PAGE_MEAN_WHT4_BYTES;
+
+                let mut page_cursor = 0usize;
+                for sp in specs {
+                    if sp.n_pages_far == 0 {
+                        continue;
+                    }
+                    let src_sk_row_bytes = sp.n_pages_total * PAGE_SK_WHT2_BYTES;
+                    let copy_sk = sp.n_pages_far * PAGE_SK_WHT2_BYTES;
+                    self.gpu.upload_strided_from_pinned(
+                        &hp.sum_buf,
+                        dst_sk_row_bytes,
+                        page_cursor * PAGE_SK_WHT2_BYTES,
+                        sp.sk_pinned,
+                        src_sk_row_bytes,
+                        0,
+                        copy_sk,
+                        sk_streams,
+                    );
+                    summary_dma_bytes += copy_sk * sk_streams;
+
+                    if hp.has_mean {
+                        if let Some(mp) = sp.mean_pinned {
+                            let src_mn_row_bytes = sp.n_pages_total * PAGE_MEAN_WHT4_BYTES;
+                            let copy_mn = sp.n_pages_far * PAGE_MEAN_WHT4_BYTES;
+                            self.gpu.upload_strided_from_pinned_at(
+                                &hp.sum_buf,
+                                hp.mean_byte_off,
+                                dst_mn_row_bytes,
+                                page_cursor * PAGE_MEAN_WHT4_BYTES,
+                                mp,
+                                src_mn_row_bytes,
+                                0,
+                                copy_mn,
+                                mn_streams,
+                            );
+                            summary_dma_bytes += copy_mn * mn_streams;
+                        }
+                    }
+                    page_cursor += sp.n_pages_far;
+                }
+
+                // Upload chunk_descs + page_meta
+                let cd_bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        chunk_descs_host.as_ptr() as *const u8,
+                        chunk_descs_host.len() * std::mem::size_of::<PagedChunkDesc>(),
+                    )
+                };
+                self.gpu.upload_at(&hp.chunk_descs, 0, cd_bytes);
+                if !page_meta_host.is_empty() {
+                    let pm_bytes = unsafe {
+                        std::slice::from_raw_parts(
+                            page_meta_host.as_ptr() as *const u8,
+                            page_meta_host.len() * 4,
+                        )
+                    };
+                    self.gpu.upload_at(&hp.page_meta, 0, pm_bytes);
+                }
+
+                // Reset GPU LRU slab tables (all page_to_slab/slab_to_page = -1, stamps/clock/stats = 0)
+                let n_streams = n_full * NKV;
+                let h = hp.slab_meta_hdr;
+                self.gpu.memset_u8_range_async(
+                    &hp.slab_meta,
+                    h.page_to_slab_off as usize * 4,
+                    n_streams * hp.max_pages * 4,
+                    0xFF,
+                );
+                self.gpu.memset_u8_range_async(
+                    &hp.slab_meta,
+                    h.slab_to_page_off as usize * 4,
+                    n_streams * hp.slab_pages * 4,
+                    0xFF,
+                );
+                self.gpu.memset_u8_range_async(
+                    &hp.slab_meta,
+                    h.slab_stamp_off as usize * 4,
+                    n_streams * hp.slab_pages * 4,
+                    0,
+                );
+                self.gpu.memset_u8_range_async(
+                    &hp.slab_meta,
+                    h.slab_clock_off as usize * 4,
+                    n_streams * 4,
+                    0,
+                );
+                self.gpu
+                    .memset_u8_range_async(&hp.slab_meta, h.stats_off as usize * 4, 32, 0);
+                self.gpu.sync();
+                summary_dma_ms = t_sum.elapsed().as_secs_f64() * 1e3;
+            } else {
+                // Warm slab hit: keep cached far pages hot in vram_slab, only zero per-query telemetry!
+                self.gpu.memset_u8_range_async(
+                    &hp.slab_meta,
+                    hp.slab_meta_hdr.stats_off as usize * 4,
+                    32,
+                    0,
+                );
+                self.gpu.sync();
+            }
+        }
+
+        // Upload D.ctr[8] = local_pos_base so k_kvprep_wht4_dec translates logical pos -> local_kv
+        let base_bytes = (total_far_toks as u32).to_le_bytes();
+        self.gpu.upload_at(&self.ctr, 8 * 4, &base_bytes);
+
+        // Copy last chunk's trailing [last_tail_start .. last_n_tokens) into local_kv[hdr_len ..)
+        // and restore SWA ring tail + ShortConv state `cs` at logical_end!
+        let t_tail = std::time::Instant::now();
+        if tail_len > 0 {
+            let n_rows = n_full * 2 * NKV;
+            let dst_row_bytes = self.full_cap.get() * rb;
+            let src_row_bytes = last_n_tokens * rb;
+            let dst_col_off = hdr_len * rb;
+            let src_col_off = last_tail_start * rb;
+            let copy_bytes = tail_len * rb;
+            match last_kv_full_src {
+                KvFullSrc::Pageable(bytes) => {
+                    let mut stg_ref = self.dma_stage.borrow_mut();
+                    let stg = stg_ref.get_or_insert_with(|| {
+                        [self.gpu.pinned(32 << 20), self.gpu.pinned(32 << 20)]
+                    });
+                    self.gpu.upload_strided_staged_pinned(
+                        &self.kv_full.borrow(),
+                        dst_row_bytes,
+                        dst_col_off,
+                        bytes,
+                        src_row_bytes,
+                        src_col_off,
+                        copy_bytes,
+                        n_rows,
+                        stg,
+                    );
+                }
+                KvFullSrc::Pinned(pbuf) => {
+                    self.gpu.upload_strided_from_pinned(
+                        &self.kv_full.borrow(),
+                        dst_row_bytes,
+                        dst_col_off,
+                        pbuf,
+                        src_row_bytes,
+                        src_col_off,
+                        copy_bytes,
+                        n_rows,
+                    );
+                }
+            }
+        }
+        self.restore_swa_tail_from_ikv(
+            logical_end.saturating_sub(tail_len),
+            logical_end,
+            last_hdr_swa_len,
+            last_kv_swa,
+            last_cs,
+        );
+        let tail_ms = t_tail.elapsed().as_secs_f64() * 1e3;
+
+        Ok((
+            logical_end,
+            summary_dma_ms,
+            summary_dma_bytes,
+            tail_ms,
+            can_reuse,
+        ))
     }
 
     /// Upload 32-byte `PrefixDesc` for the active `SharedPrefix` into `D.ctr[192..200]`.
@@ -2630,8 +3473,13 @@ impl Engine {
             capc.set(cap);
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let full_need = if let Some(ref hp) = *self.host_paged.borrow() {
+            n.saturating_sub(hp.local_pos_base).max(64)
+        } else {
+            n
+        };
         alloc_fresh(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
-        alloc_fresh(&self.kv_full, &self.full_cap, n, self.max_ctx, N_SLOT - n_swa);
+        alloc_fresh(&self.kv_full, &self.full_cap, full_need, self.max_ctx, N_SLOT - n_swa);
     }
 
     pub fn reserve(&self, n: usize, headroom: bool) {
@@ -2667,8 +3515,13 @@ impl Engine {
             capc.set(cap);
         };
         let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let full_need = if let Some(ref hp) = *self.host_paged.borrow() {
+            n.saturating_sub(hp.local_pos_base).max(64)
+        } else {
+            n
+        };
         grow(&self.kv_swa, &self.swa_cap, n.min(EXT), EXT, n_swa);
-        grow(&self.kv_full, &self.full_cap, n, self.max_ctx, N_SLOT - n_swa);
+        grow(&self.kv_full, &self.full_cap, full_need, self.max_ctx, N_SLOT - n_swa);
     }
 
     pub fn reserve_lane(&self, lane: &mut LaneState, n: usize, headroom: bool) {
@@ -2748,6 +3601,9 @@ impl Engine {
             sm.summarized_pages = 0;
         }
         self.sparse_ivf.borrow_mut().take();
+        if self.host_paged.borrow().is_some() {
+            self.clear_host_paged();
+        }
     }
 
     pub fn save_cs(&self) -> Vec<u8> {
@@ -3002,7 +3858,8 @@ impl Engine {
 
     pub fn encode_step(&self, pos: usize, logits: bool, argmax: bool) {
         assert!(pos < self.kv_capacity(), "K/V capacity exceeded: call reserve() first");
-        if self.sparse_cfg.get().enabled {
+        let hp_active = self.host_paged.borrow().is_some();
+        if self.sparse_cfg.get().enabled && !hp_active {
             self.summarize_up_to(pos);
             if self.ivf_cfg.get().enabled {
                 if let Some(nfar) = self.sparse_nfar(pos) {
@@ -3041,7 +3898,11 @@ impl Engine {
         if graph_ok {
             let swa_nsplit = Self::graph_nsplit(self.swa_cap.get());
             let full_nsplit = Self::graph_nsplit(self.full_cap.get());
-            let sp_nfar = self.sparse_nfar(pos).unwrap_or(0);
+            let sp_nfar = if hp_active {
+                self.host_paged.borrow().as_ref().map(|h| h.nfar).unwrap_or(0)
+            } else {
+                self.sparse_nfar(pos).unwrap_or(0)
+            };
             let swa_floor = self.swa_valid_from.get().min(pos);
             let swa_first_pos = (pos + 1).saturating_sub(EXT).max(swa_floor);
             let swa_nkeys = pos + 1 - swa_first_pos;
@@ -3064,8 +3925,8 @@ impl Engine {
 
             let lcd = self.loopcd.get();
             let sp_cfg = self.sparse_cfg.get();
-            let (sp_sum_ptr, sp_aux_ptr, sp_page_toks, sp_top_k, sp_pin_pages, sp_use_centroids) =
-                if sp_nfar > 0 {
+            let (sp_sum_ptr, sp_aux_ptr, sp_page_toks, sp_top_k, sp_pin_pages, sp_use_centroids, sp_leaders) =
+                if sp_nfar > 0 || hp_active {
                     (
                         self.sparse_sum.borrow().as_ref().map(|s| s.sum_buf.ptr).unwrap_or(0),
                         self.sparse_aux.borrow().as_ref().map(|a| a.aux_buf.ptr).unwrap_or(0),
@@ -3073,12 +3934,36 @@ impl Engine {
                         sp_cfg.top_k,
                         sp_cfg.pin_pages,
                         sp_cfg.use_centroids,
+                        sp_cfg.leaders as u8,
                     )
                 } else {
-                    (0, 0, 0, 0, 0, false)
+                    (0, 0, 0, 0, 0, false, 0)
                 };
+            let (
+                host_paged_slab_ptr,
+                host_paged_sum_ptr,
+                host_paged_meta_ptr,
+                host_paged_nfar,
+                host_paged_slab_pages,
+                host_paged_local_base,
+                host_paged_hdr_len,
+                host_paged_far_v_u3,
+            ) = if let Some(ref hp) = *self.host_paged.borrow() {
+                (
+                    hp.vram_slab.ptr,
+                    hp.sum_buf.ptr,
+                    hp.slab_meta.ptr,
+                    hp.nfar,
+                    hp.slab_pages,
+                    hp.local_pos_base,
+                    hp.hdr_len,
+                    hp.far_v_u3,
+                )
+            } else {
+                (0, 0, 0, 0, 0, 0, 0, false)
+            };
             let icfg = self.ivf_cfg.get();
-            let (ivf_cl_ptr, ivf_nprobe, ivf_nfar_built) = if sp_nfar > 0 && icfg.enabled {
+            let (ivf_cl_ptr, ivf_nprobe, ivf_nfar_built) = if !hp_active && sp_nfar > 0 && icfg.enabled {
                 self.sparse_ivf
                     .borrow()
                     .as_ref()
@@ -3104,6 +3989,16 @@ impl Engine {
                 sparse_top_k: sp_top_k,
                 sparse_pin_pages: sp_pin_pages,
                 sparse_use_centroids: sp_use_centroids,
+                sparse_leaders: sp_leaders,
+                host_paged_active: hp_active,
+                host_paged_slab_ptr,
+                host_paged_sum_ptr,
+                host_paged_meta_ptr,
+                host_paged_nfar,
+                host_paged_slab_pages,
+                host_paged_local_base,
+                host_paged_hdr_len,
+                host_paged_far_v_u3,
                 ivf_cl_ptr,
                 ivf_nprobe,
                 ivf_nfar_built,
@@ -3341,13 +4236,167 @@ impl Engine {
             self.kv_full.borrow().ptr
         };
         if !l.swa && !ro_state {
-            if let Some(nfar) = self.sparse_nfar(pos) {
+            let hp_ref = self.host_paged.borrow();
+            if let Some(hp) = hp_ref.as_ref() {
+                let cfg = self.sparse_cfg.get();
+                let aux_ref = self.sparse_aux.borrow();
+                let aux = aux_ref.as_ref().expect("sparse_aux initialized");
+                let slot_idx_usize = self.slot_kind[slot].1;
+                let slot_idx = slot_idx_usize as u32;
+                let is_leader = cfg.leaders.is_leader(slot_idx_usize);
+                let sk_idx = cfg.leaders.sk_idx(slot_idx_usize) as u32;
+                let aslot = cfg.leaders.aux_slot(slot_idx_usize);
+                let nfar = hp.nfar;
+
+                // 1. Q/K/V prep + store current token into compact local_kv (wpos = pos - ctr[8])
+                let kpa = KvPrepDecWht4Args {
+                    pos: pos as u32,
+                    cap: kcap,
+                    slot_idx,
+                    cs_off: cs_slot,
+                    q_off: ar.q,
+                    k_off: ar.k,
+                    v_off: ar.v,
+                    r_off: ar.rel,
+                    kdyn_off: if l.kconvp.is_some() { ar.kdyn as i32 } else { -1 },
+                    vdyn_off: if l.vconvp.is_some() { ar.vdyn as i32 } else { -1 },
+                    kconv_w: l.k_conv,
+                    vconv_w: l.v_conv,
+                    qclip_w: l.q_clip,
+                    relclip_w: l.rel_clip,
+                    tau,
+                    flags: (if graph_splits.is_some() { 2 } else { 0 }) | 4,
+                };
+                self.go(C_KVPREP, "k_kvprep_wht4_dec", kv_ptr, &kpa, (NKV, 1, 1), 128);
+
+                let max_ns = (SCORE_SMEM_MAX / cfg.top_k.max(1)).min(MAX_SCORE_SPLITS).max(1);
+                let nsplits = if let Ok(v) = std::env::var("INK_SCORE_SPLITS") {
+                    v.parse::<usize>().unwrap_or(32).clamp(1, max_ns)
+                } else if nfar >= 4096 {
+                    32.min(max_ns)
+                } else if nfar >= 1024 {
+                    16.min(max_ns)
+                } else if nfar >= 256 {
+                    4.min(max_ns)
+                } else {
+                    1
+                };
+                let nsplit = std::env::var("INK_SPARSE_NSPLIT")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(if nfar >= 8192 { 32 } else { 16 })
+                    .clamp(1, MAX_SPLIT);
+
+                // 2. Score compact GPU PageSkWht2 summaries ONLY on leader slots (4x or 8x)
+                if is_leader {
+                    let sca = ScoreWht2Args {
+                        sk_ptr: hp.sk_ptr(),
+                        aux_ptr: aux.aux_buf.ptr,
+                        slot_idx: sk_idx,
+                        max_pages: hp.max_pages as u32,
+                        nfar: nfar as u32,
+                        top_k: cfg.top_k as u32,
+                        pin_pages: cfg.pin_pages as u32,
+                        mask_words: aux.mask_words as u32,
+                        q_off: ar.q,
+                        sink_off: ar.sink,
+                        scores_off: aux.scores_off,
+                        topk_off: aux.topk_off[aslot],
+                        topk_cnt_off: aux.topk_cnt_off[aslot],
+                        ret_mask_off: aux.ret_mask_off[aslot],
+                        nsplits: nsplits as u32,
+                        cand_val_off: aux.cand_val_off,
+                        cand_idx_off: aux.cand_idx_off,
+                        cand_cnt_off: aux.cand_cnt_off,
+                    };
+                    if nsplits > 1 {
+                        self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (nsplits, NKV, 1), 256);
+                        self.go(C_SCORE, "k_topk_merge_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                    } else {
+                        self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                    }
+                }
+
+                // 3. In-graph GPU LRU slab lookup + coalesced PCIe gather for missed pages ONLY!
+                if nfar > 0 {
+                    let pla = SlabPlanArgs {
+                        slab_meta_ptr: hp.slab_meta.ptr,
+                        aux_ptr: aux.aux_buf.ptr,
+                        slot_idx,
+                        max_pages: hp.max_pages as u32,
+                        slab_pages: hp.slab_pages as u32,
+                        topk_off: aux.topk_off[aslot],
+                        topk_cnt_off: aux.topk_cnt_off[aslot],
+                        sub_idx: 0,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    self.go(C_SCORE, "k_slab_plan", kv_ptr, &pla, (NKV, 1, 1), 128);
+
+                    let gaa = SlabGatherArgs {
+                        slab_kv_ptr: hp.vram_slab.ptr,
+                        slab_meta_ptr: hp.slab_meta.ptr,
+                        chunk_descs_ptr: hp.chunk_descs.ptr,
+                        page_meta_ptr: hp.page_meta.ptr,
+                        slot_idx,
+                        slab_pages: hp.slab_pages as u32,
+                        page_toks: hp.page_toks as u32,
+                        far_v_u3: hp.far_v_u3 as u32,
+                    };
+                    self.go(C_SCORE, "k_slab_gather_wht4", kv_ptr, &gaa, (cfg.top_k, NKV, 1), 128);
+                }
+
+                // 4. Split-K sparse attention over [local_kv | vram_slab | PageMeanWht4]
+                let spa = SparseAttnPagedArgs {
+                    mean_ptr: hp.mean_ptr(),
+                    aux_ptr: aux.aux_buf.ptr,
+                    slab_kv_ptr: hp.vram_slab.ptr,
+                    slab_meta_ptr: hp.slab_meta.ptr,
+                    page_meta_ptr: hp.page_meta.ptr,
+                    pos: pos as u32,
+                    cap: kcap,
+                    slot_idx,
+                    page_toks: hp.page_toks as u32,
+                    nfar: nfar as u32,
+                    max_pages: hp.max_pages as u32,
+                    mask_words: aux.mask_words as u32,
+                    nsplit: nsplit as u32,
+                    slab_pages: hp.slab_pages as u32,
+                    local_pos_base: hp.local_pos_base as u32,
+                    hdr_len: hp.hdr_len as u32,
+                    use_centroids: (cfg.use_centroids && hp.has_mean) as u32,
+                    q_off: ar.q,
+                    r_off: ar.rel,
+                    sink_off: ar.sink,
+                    part_off: ar.part,
+                    relbias_w: l.rel_bias,
+                    topk_off: aux.topk_off[aslot],
+                    topk_cnt_off: aux.topk_cnt_off[aslot],
+                    ret_mask_off: aux.ret_mask_off[aslot],
+                    pad0: if graph_splits.is_some() { 1 } else { 0 },
+                    pad1: 0,
+                };
+                self.go(C_ATTN, "k_attn_sparse_wht2_paged", kv_ptr, &spa, (nsplit, NKV, 1), 128);
+
+                let ca = CombineArgs {
+                    part_off: ar.part,
+                    nsplit: nsplit as u32,
+                    gate_off: ar.gate,
+                    out_off: ar.attn_g,
+                };
+                self.go(C_COMB, "k_attn_combine", kv_ptr, &ca, (NH, 1, 1), 128);
+            } else if let Some(nfar) = self.sparse_nfar(pos) {
+                drop(hp_ref);
                 let cfg = self.sparse_cfg.get();
                 let aux_ref = self.sparse_aux.borrow();
                 let aux = aux_ref.as_ref().expect("sparse_aux initialized");
                 let sm_ref = self.sparse_sum.borrow();
                 let sm = sm_ref.as_ref().expect("sparse_sum initialized for lane");
-                let slot_idx = self.slot_kind[slot].1 as u32;
+                let slot_idx_usize = self.slot_kind[slot].1;
+                let slot_idx = slot_idx_usize as u32;
+                let is_leader = cfg.leaders.is_leader(slot_idx_usize);
+                let sk_idx = cfg.leaders.sk_idx(slot_idx_usize) as u32;
+                let aslot = cfg.leaders.aux_slot(slot_idx_usize);
                 let kpa = KvPrepDecWht4Args {
                     pos: pos as u32,
                     cap: kcap,
@@ -3413,9 +4462,9 @@ impl Engine {
                         mask_words: aux.mask_words as u32,
                         q_off: ar.q,
                         sink_off: ar.sink,
-                        topk_off: aux.topk_off,
-                        topk_cnt_off: aux.topk_cnt_off,
-                        ret_mask_off: aux.ret_mask_off,
+                        topk_off: aux.topk_off[0],
+                        topk_cnt_off: aux.topk_cnt_off[0],
+                        ret_mask_off: aux.ret_mask_off[0],
                         nsplits: ivf_nsplits as u32,
                         cand_val_off: aux.cand_val_off,
                         cand_idx_off: aux.cand_idx_off,
@@ -3455,9 +4504,9 @@ impl Engine {
                         sink_off: ar.sink,
                         part_off: ar.part,
                         relbias_w: l.rel_bias,
-                        topk_off: aux.topk_off,
-                        topk_cnt_off: aux.topk_cnt_off,
-                        ret_mask_off: aux.ret_mask_off,
+                        topk_off: aux.topk_off[0],
+                        topk_cnt_off: aux.topk_cnt_off[0],
+                        ret_mask_off: aux.ret_mask_off[0],
                         use_centroids: cfg.use_centroids as u32,
                         n_clusters: ivf.n_clusters as u32,
                         bg_stride: ivf.bg_stride as u32,
@@ -3469,31 +4518,33 @@ impl Engine {
                     };
                     self.go(C_ATTN, "k_attn_sparse_ivf_wht2", kv_ptr, &spia, (nsplit, NKV, 1), 128);
                 } else {
-                    let sca = ScoreWht2Args {
-                        sk_ptr: sm.sk_ptr(),
-                        aux_ptr: aux.aux_buf.ptr,
-                        slot_idx,
-                        max_pages: sm.max_pages as u32,
-                        nfar: nfar as u32,
-                        top_k: cfg.top_k as u32,
-                        pin_pages: cfg.pin_pages as u32,
-                        mask_words: aux.mask_words as u32,
-                        q_off: ar.q,
-                        sink_off: ar.sink,
-                        scores_off: aux.scores_off,
-                        topk_off: aux.topk_off,
-                        topk_cnt_off: aux.topk_cnt_off,
-                        ret_mask_off: aux.ret_mask_off,
-                        nsplits: nsplits as u32,
-                        cand_val_off: aux.cand_val_off,
-                        cand_idx_off: aux.cand_idx_off,
-                        cand_cnt_off: aux.cand_cnt_off,
-                    };
-                    if nsplits > 1 {
-                        self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (nsplits, NKV, 1), 256);
-                        self.go(C_SCORE, "k_topk_merge_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
-                    } else {
-                        self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                    if is_leader {
+                        let sca = ScoreWht2Args {
+                            sk_ptr: sm.sk_ptr(),
+                            aux_ptr: aux.aux_buf.ptr,
+                            slot_idx: sk_idx,
+                            max_pages: sm.max_pages as u32,
+                            nfar: nfar as u32,
+                            top_k: cfg.top_k as u32,
+                            pin_pages: cfg.pin_pages as u32,
+                            mask_words: aux.mask_words as u32,
+                            q_off: ar.q,
+                            sink_off: ar.sink,
+                            scores_off: aux.scores_off,
+                            topk_off: aux.topk_off[aslot],
+                            topk_cnt_off: aux.topk_cnt_off[aslot],
+                            ret_mask_off: aux.ret_mask_off[aslot],
+                            nsplits: nsplits as u32,
+                            cand_val_off: aux.cand_val_off,
+                            cand_idx_off: aux.cand_idx_off,
+                            cand_cnt_off: aux.cand_cnt_off,
+                        };
+                        if nsplits > 1 {
+                            self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (nsplits, NKV, 1), 256);
+                            self.go(C_SCORE, "k_topk_merge_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                        } else {
+                            self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                        }
                     }
 
                     let spa = SparseAttnWht2Args {
@@ -3512,10 +4563,10 @@ impl Engine {
                         sink_off: ar.sink,
                         part_off: ar.part,
                         relbias_w: l.rel_bias,
-                        topk_off: aux.topk_off,
-                        topk_cnt_off: aux.topk_cnt_off,
-                        ret_mask_off: aux.ret_mask_off,
-                        use_centroids: cfg.use_centroids as u32,
+                        topk_off: aux.topk_off[aslot],
+                        topk_cnt_off: aux.topk_cnt_off[aslot],
+                        ret_mask_off: aux.ret_mask_off[aslot],
+                        use_centroids: (cfg.use_centroids && sm.has_mean) as u32,
                         pad0: if graph_splits.is_some() { 1 } else { 0 },
                     };
                     self.go(C_ATTN, "k_attn_sparse_wht2", kv_ptr, &spa, (nsplit, NKV, 1), 128);
@@ -3529,6 +4580,7 @@ impl Engine {
                 };
                 self.go(C_COMB, "k_attn_combine", kv_ptr, &ca, (NH, 1, 1), 128);
             } else {
+                drop(hp_ref);
                 let nkeys = pos + 1;
                 let (kps, nsplit) = if let Some((_, full_sp)) = graph_splits {
                     (KPS_CHUNK * nkeys.div_ceil(KPS_CHUNK * full_sp).max(1), full_sp)
@@ -4004,7 +5056,13 @@ impl Engine {
             let f_to_kv = (4 / self.kv_mode.elem_bytes()) as u64;
             (b.sk as u64 * f_to_kv, b.sv as u64 * f_to_kv, scap, p0 as i32 - (EXT + KGUARD) as i32)
         } else {
-            (kb, vb, kcap, pfx_len as i32)
+            let hp_base = self
+                .host_paged
+                .borrow()
+                .as_ref()
+                .map(|h| h.local_pos_base)
+                .unwrap_or(0);
+            (kb, vb, kcap, if hp_base > 0 { hp_base as i32 } else { pfx_len as i32 })
         };
         let kcopy = |n: usize, pos0: usize, to_ring: u32| {
             let a = KvCopyArgs {
@@ -4162,93 +5220,204 @@ impl Engine {
         let su_v = StateArgs { x_off: b.v, ldx: (NKV * HD) as u32, cs_off: cs_slot + (NKV * HD * 3) as u32, nch: (NKV * HD) as u32, t: tt, pad: [0; 3] };
         self.go(C_KVPREP, "k_state_upd", kv_ptr, &su_v, (NKV * HD / 256, 1, 1), 256);
 
-        // ---- Causal batched attention (Sparse KvPageWht2 O(N/P) OR WMMA Tensor-Core FlashAttention!)
-        let sparse_chunk_nfar = if !l.swa && !use_prefix {
-            self.sparse_nfar(p0)
+        // ---- Causal batched attention (Tier-2 Host-Paged OR Sparse KvPageWht2 OR WMMA FlashAttention!)
+        let hp_ref = if !l.swa && !use_prefix {
+            Some(self.host_paged.borrow())
         } else {
             None
         };
-        if let Some(nfar) = sparse_chunk_nfar {
+        if let Some(hp) = hp_ref.as_ref().and_then(|r| r.as_ref()) {
             let cfg = self.sparse_cfg.get();
             let aux_ref = self.sparse_aux.borrow();
             let aux = aux_ref.as_ref().expect("sparse_aux initialized");
-            let sm_ref = self.sparse_sum.borrow();
-            let sm = sm_ref.as_ref().expect("sparse_sum initialized for lane");
+            let is_leader = cfg.leaders.is_leader(slot_idx);
+            let sk_idx = cfg.leaders.sk_idx(slot_idx) as u32;
+            let aslot = cfg.leaders.aux_slot(slot_idx);
             let nsub = t.div_ceil(CHUNK_SCORE_SUB);
-            let sca = ScoreChunkWht2Args {
-                sk_ptr: sm.sk_ptr(),
-                aux_ptr: aux.aux_buf.ptr,
-                t: tt,
-                sub_size: CHUNK_SCORE_SUB as u32,
-                slot_idx: slot_idx as u32,
-                max_pages: sm.max_pages as u32,
-                nfar: nfar as u32,
-                top_k: cfg.top_k as u32,
-                pin_pages: cfg.pin_pages as u32,
-                mask_words: aux.mask_words as u32,
-                qp_off: b.qp,
-                sink_off: b.sink,
-                scores_off: aux.scores_off,
-                topk_off: aux.topk_off,
-                topk_cnt_off: aux.topk_cnt_off,
-                ret_mask_off: aux.ret_mask_off,
-            };
-            self.go(C_SCORE, "k_score_chunk_pages_wht2", kv_ptr, &sca, (nsub, NKV, 1), 256);
+            let nfar = hp.nfar;
 
-            let caa = SparseChunkAttnArgs {
-                mean_ptr: sm.mean_ptr(),
-                aux_ptr: aux.aux_buf.ptr,
-                t: tt,
-                p0: p0 as u32,
-                cap,
-                slot_idx: slot_idx as u32,
-                page_toks: cfg.page_toks as u32,
-                nfar: nfar as u32,
-                max_pages: sm.max_pages as u32,
-                mask_words: aux.mask_words as u32,
-                score_sub: CHUNK_SCORE_SUB as u32,
-                qp_off: b.qp,
-                rp_off: b.rp,
-                sink_off: b.sink,
-                gate_off: b.gate,
-                out_off: b.attn_g,
-                relbias_w: l.rel_bias,
-                topk_off: aux.topk_off,
-                topk_cnt_off: aux.topk_cnt_off,
-                ret_mask_off: aux.ret_mask_off,
-                use_centroids: cfg.use_centroids as u32,
-                pad0: 0,
-            };
-            self.go(C_ATTN, "k_attn_sparse_wht2_chunk", kv_ptr, &caa, (t, NKV, 1), 128);
+            if is_leader {
+                let sca = ScoreChunkWht2Args {
+                    sk_ptr: hp.sk_ptr(),
+                    aux_ptr: aux.aux_buf.ptr,
+                    t: tt,
+                    sub_size: CHUNK_SCORE_SUB as u32,
+                    slot_idx: sk_idx,
+                    max_pages: hp.max_pages as u32,
+                    nfar: nfar as u32,
+                    top_k: cfg.top_k as u32,
+                    pin_pages: cfg.pin_pages as u32,
+                    mask_words: aux.mask_words as u32,
+                    qp_off: b.qp,
+                    sink_off: b.sink,
+                    scores_off: aux.scores_off,
+                    topk_off: aux.topk_off[aslot],
+                    topk_cnt_off: aux.topk_cnt_off[aslot],
+                    ret_mask_off: aux.ret_mask_off[aslot],
+                };
+                self.go(C_SCORE, "k_score_chunk_pages_wht2", kv_ptr, &sca, (nsub, NKV, 1), 256);
+            }
+
+            // Per sub-block plan -> gather -> attend so slab slots are guaranteed live during attention
+            // AND query prefill pre-warms vram_slab before decode token 0!
+            for sub in 0..nsub {
+                let t_off = sub * CHUNK_SCORE_SUB;
+                let t_cnt = CHUNK_SCORE_SUB.min(t - t_off);
+                if nfar > 0 {
+                    let pla = SlabPlanArgs {
+                        slab_meta_ptr: hp.slab_meta.ptr,
+                        aux_ptr: aux.aux_buf.ptr,
+                        slot_idx: slot_idx as u32,
+                        max_pages: hp.max_pages as u32,
+                        slab_pages: hp.slab_pages as u32,
+                        topk_off: aux.topk_off[aslot],
+                        topk_cnt_off: aux.topk_cnt_off[aslot],
+                        sub_idx: sub as u32,
+                        pad0: 0,
+                        pad1: 0,
+                    };
+                    self.go(C_SCORE, "k_slab_plan", kv_ptr, &pla, (NKV, 1, 1), 128);
+
+                    let gaa = SlabGatherArgs {
+                        slab_kv_ptr: hp.vram_slab.ptr,
+                        slab_meta_ptr: hp.slab_meta.ptr,
+                        chunk_descs_ptr: hp.chunk_descs.ptr,
+                        page_meta_ptr: hp.page_meta.ptr,
+                        slot_idx: slot_idx as u32,
+                        slab_pages: hp.slab_pages as u32,
+                        page_toks: hp.page_toks as u32,
+                        far_v_u3: hp.far_v_u3 as u32,
+                    };
+                    self.go(C_SCORE, "k_slab_gather_wht4", kv_ptr, &gaa, (cfg.top_k, NKV, 1), 128);
+                }
+
+                let caa = SparseChunkAttnPagedArgs {
+                    mean_ptr: hp.mean_ptr(),
+                    aux_ptr: aux.aux_buf.ptr,
+                    slab_kv_ptr: hp.vram_slab.ptr,
+                    slab_meta_ptr: hp.slab_meta.ptr,
+                    page_meta_ptr: hp.page_meta.ptr,
+                    t_off: t_off as u32,
+                    t_cnt: t_cnt as u32,
+                    p0: p0 as u32,
+                    cap,
+                    slot_idx: slot_idx as u32,
+                    page_toks: hp.page_toks as u32,
+                    nfar: nfar as u32,
+                    max_pages: hp.max_pages as u32,
+                    mask_words: aux.mask_words as u32,
+                    slab_pages: hp.slab_pages as u32,
+                    local_pos_base: hp.local_pos_base as u32,
+                    hdr_len: hp.hdr_len as u32,
+                    sub_idx: sub as u32,
+                    qp_off: b.qp,
+                    rp_off: b.rp,
+                    sink_off: b.sink,
+                    gate_off: b.gate,
+                    out_off: b.attn_g,
+                    relbias_w: l.rel_bias,
+                    topk_off: aux.topk_off[aslot],
+                    topk_cnt_off: aux.topk_cnt_off[aslot],
+                    ret_mask_off: aux.ret_mask_off[aslot],
+                    use_centroids: (cfg.use_centroids && hp.has_mean) as u32,
+                    pad0: 0,
+                };
+                self.go(C_ATTN, "k_attn_sparse_wht2_chunk_paged", kv_ptr, &caa, (t_cnt, NKV, 1), 128);
+            }
         } else {
-            let aa = AttnBArgs {
-                t: tt,
-                p0: p0 as u32,
-                ring: 0,
-                cap,
-                k_base: pk,
-                v_base: pv,
-                window: if l.swa { EXT as u32 } else { 0 },
-                qp_off: b.qp,
-                rp_off: b.rp,
-                sink_off: b.sink,
-                gate_off: b.gate,
-                out_off: b.attn_g,
-                relbias_w: l.rel_bias,
-                ghalf: 0,
-                kpos0,
-                pad: if l.swa {
-                    self.swa_valid_from.get().min(p0) as u32
-                } else if use_prefix {
-                    (slot_idx + 1) as u32
-                } else {
-                    0
-                },
-            };
-            if std::env::var("INK_SCALAR_ATTN").is_ok() {
-                self.go(C_ATTN, "k_attn_b", kv_ptr, &aa, (t.div_ceil(8), NKV, 1), 128);
+            drop(hp_ref);
+            let sparse_chunk_nfar = if !l.swa && !use_prefix {
+                self.sparse_nfar(p0)
             } else {
-                self.go(C_ATTN, "k_attn_wmma", kv_ptr, &aa, (t.div_ceil(16), NH, 1), 128);
+                None
+            };
+            if let Some(nfar) = sparse_chunk_nfar {
+                let cfg = self.sparse_cfg.get();
+                let aux_ref = self.sparse_aux.borrow();
+                let aux = aux_ref.as_ref().expect("sparse_aux initialized");
+                let sm_ref = self.sparse_sum.borrow();
+                let sm = sm_ref.as_ref().expect("sparse_sum initialized for lane");
+                let is_leader = cfg.leaders.is_leader(slot_idx);
+                let sk_idx = cfg.leaders.sk_idx(slot_idx) as u32;
+                let aslot = cfg.leaders.aux_slot(slot_idx);
+                let nsub = t.div_ceil(CHUNK_SCORE_SUB);
+                if is_leader {
+                    let sca = ScoreChunkWht2Args {
+                        sk_ptr: sm.sk_ptr(),
+                        aux_ptr: aux.aux_buf.ptr,
+                        t: tt,
+                        sub_size: CHUNK_SCORE_SUB as u32,
+                        slot_idx: sk_idx,
+                        max_pages: sm.max_pages as u32,
+                        nfar: nfar as u32,
+                        top_k: cfg.top_k as u32,
+                        pin_pages: cfg.pin_pages as u32,
+                        mask_words: aux.mask_words as u32,
+                        qp_off: b.qp,
+                        sink_off: b.sink,
+                        scores_off: aux.scores_off,
+                        topk_off: aux.topk_off[aslot],
+                        topk_cnt_off: aux.topk_cnt_off[aslot],
+                        ret_mask_off: aux.ret_mask_off[aslot],
+                    };
+                    self.go(C_SCORE, "k_score_chunk_pages_wht2", kv_ptr, &sca, (nsub, NKV, 1), 256);
+                }
+
+                let caa = SparseChunkAttnArgs {
+                    mean_ptr: sm.mean_ptr(),
+                    aux_ptr: aux.aux_buf.ptr,
+                    t: tt,
+                    p0: p0 as u32,
+                    cap,
+                    slot_idx: slot_idx as u32,
+                    page_toks: cfg.page_toks as u32,
+                    nfar: nfar as u32,
+                    max_pages: sm.max_pages as u32,
+                    mask_words: aux.mask_words as u32,
+                    score_sub: CHUNK_SCORE_SUB as u32,
+                    qp_off: b.qp,
+                    rp_off: b.rp,
+                    sink_off: b.sink,
+                    gate_off: b.gate,
+                    out_off: b.attn_g,
+                    relbias_w: l.rel_bias,
+                    topk_off: aux.topk_off[aslot],
+                    topk_cnt_off: aux.topk_cnt_off[aslot],
+                    ret_mask_off: aux.ret_mask_off[aslot],
+                    use_centroids: (cfg.use_centroids && sm.has_mean) as u32,
+                    pad0: 0,
+                };
+                self.go(C_ATTN, "k_attn_sparse_wht2_chunk", kv_ptr, &caa, (t, NKV, 1), 128);
+            } else {
+                let aa = AttnBArgs {
+                    t: tt,
+                    p0: p0 as u32,
+                    ring: 0,
+                    cap,
+                    k_base: pk,
+                    v_base: pv,
+                    window: if l.swa { EXT as u32 } else { 0 },
+                    qp_off: b.qp,
+                    rp_off: b.rp,
+                    sink_off: b.sink,
+                    gate_off: b.gate,
+                    out_off: b.attn_g,
+                    relbias_w: l.rel_bias,
+                    ghalf: 0,
+                    kpos0,
+                    pad: if l.swa {
+                        self.swa_valid_from.get().min(p0) as u32
+                    } else if use_prefix {
+                        (slot_idx + 1) as u32
+                    } else {
+                        0
+                    },
+                };
+                if std::env::var("INK_SCALAR_ATTN").is_ok() {
+                    self.go(C_ATTN, "k_attn_b", kv_ptr, &aa, (t.div_ceil(8), NKV, 1), 128);
+                } else {
+                    self.go(C_ATTN, "k_attn_wmma", kv_ptr, &aa, (t.div_ceil(16), NH, 1), 128);
+                }
             }
         }
 
@@ -5006,9 +6175,64 @@ mod tests {
         assert_eq!(size_of::<SparseAttnWht2Args>(), 88);
         assert_eq!(size_of::<ScoreChunkWht2Args>(), 72);
         assert_eq!(size_of::<SparseChunkAttnArgs>(), 96);
+        assert_eq!(size_of::<PagedChunkDesc>(), 24);
+        assert_eq!(size_of::<SlabMetaHdr>(), 64);
+        assert_eq!(size_of::<SlabPlanArgs>(), 48);
+        assert_eq!(size_of::<SlabGatherArgs>(), 48);
+        assert_eq!(size_of::<SparseAttnPagedArgs>(), 128);
+        assert_eq!(size_of::<SparseChunkAttnPagedArgs>(), 136);
 
         // Max param payload (DevPtrs + MvArgs) must stay << 4096 bytes
         assert!(size_of::<DevPtrs>() + size_of::<MvArgs>() < 2048);
+    }
+
+    #[test]
+    fn test_sparse_leader_causality_and_non_clobber() {
+        // Inkling-2-Mini global NoPE execution order (full_idx):
+        // L5(0) -> L11p1(1) -> L17p1(2) -> L11p2(4) -> L17p2(5) -> L11p3(6) -> L17p3(7) -> L23(3)
+        let exec_order = [0usize, 1, 2, 4, 5, 6, 7, 3];
+        for mode in [
+            SparseLeaderMode::Full8,
+            SparseLeaderMode::Basin4,
+            SparseLeaderMode::CrossPass4,
+        ] {
+            let mut active_aux: [Option<usize>; 2] = [None, None];
+            let mut leader_count = 0usize;
+            for &full_idx in &exec_order {
+                let aslot = mode.aux_slot(full_idx);
+                let sk = mode.sk_idx(full_idx);
+                assert!(sk < mode.n_sk_slots());
+                if mode.is_leader(full_idx) {
+                    leader_count += 1;
+                    active_aux[aslot] = Some(sk);
+                } else {
+                    // Follower MUST see its exact leader's sk_idx still live in aux[aslot]!
+                    assert_eq!(
+                        active_aux[aslot],
+                        Some(sk),
+                        "mode {:?} follower full_idx={} expected leader sk={} in aux[{}], found {:?}",
+                        mode,
+                        full_idx,
+                        sk,
+                        aslot,
+                        active_aux[aslot]
+                    );
+                }
+                // Check packed sk_slot_map nibbles match is_leader + sk_idx
+                let map = mode.sk_slot_map();
+                if map == 0 {
+                    assert_eq!(mode, SparseLeaderMode::Full8);
+                } else {
+                    let nib = ((map >> (full_idx * 4)) & 0xF) as usize;
+                    if mode.is_leader(full_idx) {
+                        assert_eq!(nib, sk);
+                    } else {
+                        assert_eq!(nib, 0xF);
+                    }
+                }
+            }
+            assert_eq!(leader_count, mode.n_sk_slots());
+        }
     }
 
     #[test]

@@ -13,7 +13,8 @@ All sizing decisions for `Inkling-2-Mini-Q4_K_M` (`26.4B` total / `3.4B` active,
 | Resource | Exact Formula | Practical Example |
 | :--- | :--- | :--- |
 | **Base GPU VRAM** | `16.28 GiB` weights + `~0.58 GiB` CUDA/runtime = **`~16.86 GiB`** | Leaves `~5.4 GiB` free on 24 GB (`g5`/`g6`/`gr6`), **`~27.53 GiB`** free on 48 GB (`g6e`). |
-| **Active KV VRAM (`WHT-KV4` + `KvPageWht2`)** | `8.500 KiB/tok` (`kv_full`) + `0.203 KiB/tok` (`max_ctx` index) + `~0.15 GiB` SWA/conv | `256K` (`1` dyn chunk) = **`~2.38 GiB`** · `447K` (`2` dyn chunks) = **`~3.96 GiB`** · `3.25M` = **`27.3 GiB`** |
+| **Active KV VRAM (Bulk-DMA `WHT-KV4`)** | `8.500 KiB/tok` (`kv_full`) + `0.203 KiB/tok` (`max_ctx` index) + `~0.15 GiB` SWA/conv | `256K` (`1` dyn chunk) = **`~2.38 GiB`** · `447K` (`2` dyn chunks) = **`~3.96 GiB`** · `3.25M` = **`27.3 GiB`** |
+| **Active KV VRAM (`--host-paged` Slab)** | **`272 MiB`** (`Pool=256`) / `544 MiB` (`Pool=512`) + `~34 MiB` `local_kv` + `42.5 MiB` SWA + `0.203 KiB/tok` summaries | **`287K` (`k=2`) = `454.5 MiB` (`8.16×` less!)** · `721K` (`k=4`) = **`546.8 MiB`** · `1.98M` (`k=12`) = **`1.08 GiB`** |
 | **`.ikv` Chunk Size (RAM / NVMe / S3)** | `8,708 B × C + 46.16 MiB` fixed SWA+conv (`8.39 GiB / 1M` tok @ `C ≈ 160K`) | `160K` chunk = **`1.34 GiB`** · `16.74M` (`105` chunks) = **`140.53 GiB`** · `100M` = **`839 GiB`** |
 | **Router v2 Binary Index (`router.idx`)** | `~1.3 KiB / note` (full-body passages + metadata + BLAKE3 hashes) | `23,811` notes = **`30.77 MiB`** (`174 ms` cold load, `0.8 ms` 105-`.ikv` hash check) |
 | **Host RAM Safe Pool Budget** | `RAM_budget ≈ Host_RAM − 24 GiB` (OS + page cache + staging ring; `−8 GiB` on `16–32 GiB` boxes) | `128 GiB` host → `~104–112 GiB` (`~13M` tok) · `256 GiB` host → `~230 GiB` (`~27.4M` tok) |
@@ -48,7 +49,7 @@ flowchart TD
 
 ## 3. Sizing Guide A — Chunked `.ikv` Pool Serving (`1M → 100M+` Tokens)
 
-Because chunked hot-loading only mounts **1–2 active dynamic chunks** at a time (`~2.38 GiB` for 1 dynamic chunk / `~3.96 GiB` for Router v2 two-hop synthesis), **even a 24 GB GPU (`A10G` or `L4`) has `1.4–3.0 GiB` of spare VRAM** while serving a `16.74M`+ token corpus!
+Because chunked hot-loading only mounts **1–2 active dynamic chunks** at a time (`~2.38 GiB` for 1 dynamic chunk / `~3.96 GiB` for Router v2 two-hop synthesis in Bulk-DMA mode), **even a 24 GB GPU (`A10G` or `L4`) fits `16.74M`+ tokens**—and enabling **Stacked Tier-2 Host-RAM Paged-KV (`--host-paged --slab-pages 256 --sparse-leaders 8`, [docs/STACKED_MACRO_RAG_MFLASHKV.md](docs/STACKED_MACRO_RAG_MFLASHKV.md))** drops active KV+index VRAM **`8.16×`** to just **`454.5 MiB`** (**`>5.0 GiB` spare VRAM on 24 GB `gr6`/`g6`/`g5`**!) while cutting cold-swap TTFT **`1.53×` (`289.6 → 189.9 ms`)** at **`30/30` exact Q&A parity (`28/30` Complex-30, `20/20` REG-20)** and `84.4 tok/s` (`92.7 tok/s` Bulk-DMA)!
 
 The real sizing axis is **Host CPU RAM** (how much of the corpus stays hot for `~150–450 ms` swaps vs. falling back to local NVMe LRU misses at `~2.7 s`) paired with **GPU VRAM bandwidth** (which sets decode `tok/s`):
 
@@ -70,7 +71,16 @@ The real sizing axis is **Host CPU RAM** (how much of the corpus stays hot for `
 
 Always keep the **default pageable RAM + `64 MiB` pinned staging ring** (omit `--ram-pin` in production: `99.4%` of full-pin DMA speed, `1.64×` faster preload, zero cgroup page-lock OOM risk!):
 
-* **`256 GiB` Host (`gr6.8xlarge`, `g5.16xlarge`, `g6e.8xlarge`) — Full `16.74M` Hot in RAM:**
+* **24 GB GPU (`gr6.8xlarge`, `g5.16xlarge`) or Fast Cold-Swap Mode — Stacked Host-RAM Paged-KV (`455 MiB` VRAM, `190 ms` TTFT, `28/30` Q&A):**
+  ```bash
+  # Keeps >5.0 GiB spare VRAM on 24 GB L4/A10G, cuts swap TTFT 1.53x, zero .ikv rebuild!
+  ./inky-lambda serve-pool -m ./Inkling-2-Mini-Q4_K_M.gguf --kv4 --sparse \
+    --sparse-leaders 8 --host-paged --slab-pages 256 \
+    -c 524288 --max-active-toks 500000 --top-chunks 2 \
+    --router-index ./full_105/router.idx --ikv-dir ./full_105 \
+    --ram-budget-gib 210.0 --ram-pin --preload --effort none --greedy
+  ```
+* **`256 GiB` Host (`g6e.8xlarge` 48 GB L40S) — All-VRAM Bulk-DMA Max-Decode Mode (`92.7 tok/s`, `28/30` Q&A):**
   ```bash
   ./inky-lambda serve-pool -m ./Inkling-2-Mini-Q4_K_M.gguf --kv4 --sparse \
     -c 524288 --max-active-toks 500000 --top-chunks 2 \

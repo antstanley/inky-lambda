@@ -7,8 +7,8 @@
 //! routes each query in < 1 ms via Okapi BM25 + exact-ID + 1-hop link expansion, reuses any
 //! matching VRAM prefix with 0 ms DMA, and hot-swaps only changed tail chunks into VRAM.
 
-use crate::cuda::PinnedBuf;
-use crate::engine::{Engine, KvFullSrc};
+use crate::cuda::{PinnedBuf, RegisteredHostBuf};
+use crate::engine::{Engine, HostPagedMountSpec, KvFullSrc, SparseLeaderMode, EXT, NKV};
 use crate::ikv::{ensure_ikv_local, IkvCartridge, IkvHeader};
 use crate::json::JsonValue;
 use crate::tokenizer::Tokenizer;
@@ -489,12 +489,176 @@ impl ChunkRouter {
 }
 
 // =============================================================================
-// CPU-RAM Cartridge Pool + Direct-DMA GPU VRAM Hot-Loader
+// Asymmetric 3-Bit Far-V Packer (--far-v-u3, Keys Untouched WHT-KV4)
+// Clean-room port of Zack Frank's MFlashKV v2 §4.1 uniform 3-bit far-V design
+// (scale = 0.88 * absmax_128 / 3.5, 50 B/vec vs 68 B WHT-KV4 = -26.5% V bytes),
+// stored in GPU-coalesced planar 128-token pages (6,400 B/page) for bit-exact
+// on-the-fly expansion into WHT-KV4 (`nibble = 2*q + 1`, `sc4 = scale / 2`).
+// =============================================================================
+
+pub const FAR_V_U3_PAGE_U32S: usize = 12 * 128 + 64; // 1,600 u32 = 6,400 B/page = 50.0 B/tok
+pub const FAR_V_U3_PAGE_BYTES: usize = FAR_V_U3_PAGE_U32S * 4;
+
+#[inline]
+pub fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 0xFF {
+        return sign | 0x7C00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7BFF;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let m = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let round = (m >> (shift - 1)) & 1;
+        return sign | ((m >> shift) + round) as u16;
+    }
+    let m_round = mant + 0x0000_0FFF + ((mant >> 13) & 1);
+    if (m_round & 0x0080_0000) != 0 {
+        let e2 = new_exp + 1;
+        if e2 >= 31 {
+            return sign | 0x7BFF;
+        }
+        sign | ((e2 as u16) << 10)
+    } else {
+        sign | ((new_exp as u16) << 10) | ((m_round >> 13) as u16)
+    }
+}
+
+#[inline]
+pub fn f16_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as i32;
+    let mant = (h & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        let mut m = mant;
+        let mut e = -14i32;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f_exp | (m << 13));
+    }
+    if exp == 31 {
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    let f_exp = ((exp - 15 + 127) as u32) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
+
+/// Pack a single 128-dim WHT-KV4 vector (`68 B`) into 12 `u32` 3-bit codes + 1 FP16 scale.
+#[inline]
+pub fn pack_kv4_vec_to_u3(row_bytes: &[u8]) -> ([u32; 12], u16) {
+    debug_assert_eq!(row_bytes.len(), 68);
+    let sc4 = f32::from_le_bytes(row_bytes[64..68].try_into().unwrap());
+    let mut vals = [0.0f32; 128];
+    let mut absmax = 0.0f32;
+    for w in 0..16 {
+        let word = u32::from_le_bytes(row_bytes[w * 4..(w + 1) * 4].try_into().unwrap());
+        for j in 0..8 {
+            let nib = ((word >> (j * 4)) & 0xF) as i32 - 8;
+            let v = nib as f32 * sc4;
+            vals[w * 8 + j] = v;
+            absmax = absmax.max(v.abs());
+        }
+    }
+    let scale = (0.88f32 * absmax / 3.5f32).max(1e-7f32);
+    let sc_h = f32_to_f16(scale);
+    let eff_scale = f16_to_f32(sc_h).max(1e-7f32);
+    let inv = 1.0f32 / eff_scale;
+
+    let mut cw = [0u32; 12];
+    for g4 in 0..4 {
+        let mut ws = [0u32; 3];
+        for i in 0..32 {
+            let v = vals[g4 * 32 + i];
+            let q = (v * inv + 3.5f32).round().clamp(0.0, 7.0) as u32;
+            let b = i * 3;
+            let wi = b >> 5;
+            let bo = b & 31;
+            ws[wi] |= q << bo;
+            if bo > 29 {
+                ws[wi + 1] |= q >> (32 - bo);
+            }
+        }
+        cw[g4 * 3] = ws[0];
+        cw[g4 * 3 + 1] = ws[1];
+        cw[g4 * 3 + 2] = ws[2];
+    }
+    (cw, sc_h)
+}
+
+/// Quantize ONLY the Value half (`is_v = 1`) of a chunk's WHT-KV4 `kv_full` into planar 128-token
+/// 3-bit pages (`[n_full=8][NKV=8][n_pages][6,400 B]`), in parallel across all 8 full slots.
+pub fn pack_far_v_u3_pages(kv_full: &[u8], n_full: usize, n_tokens: usize, dst: &mut [u8]) {
+    let page_toks = 128usize;
+    let n_pages = n_tokens.div_ceil(page_toks).max(1);
+    let expected_dst = n_full * NKV * n_pages * FAR_V_U3_PAGE_BYTES;
+    assert_eq!(dst.len(), expected_dst, "far_v_u3 buffer size mismatch");
+    let rb = 68usize;
+    let slot_dst_bytes = NKV * n_pages * FAR_V_U3_PAGE_BYTES;
+
+    std::thread::scope(|sc| {
+        let mut rem = dst;
+        for s in 0..n_full {
+            let (slot_dst, rest) = rem.split_at_mut(slot_dst_bytes);
+            rem = rest;
+            sc.spawn(move || {
+                for g in 0..NKV {
+                    let src_row_idx = (s * 2 + 1) * NKV + g; // is_v = 1
+                    let src_head_base = src_row_idx * n_tokens * rb;
+                    for lp in 0..n_pages {
+                        let p0 = lp * page_toks;
+                        let valid = n_tokens.saturating_sub(p0).min(page_toks);
+                        let pg_off = (g * n_pages + lp) * FAR_V_U3_PAGE_BYTES;
+                        let pg = &mut slot_dst[pg_off..pg_off + FAR_V_U3_PAGE_BYTES];
+                        pg.fill(0);
+                        for t in 0..valid {
+                            let row_off = src_head_base + (p0 + t) * rb;
+                            let (cw, sc_h) = pack_kv4_vec_to_u3(&kv_full[row_off..row_off + rb]);
+                            for w in 0..12 {
+                                let off = (w * 128 + t) * 4;
+                                pg[off..off + 4].copy_from_slice(&cw[w].to_le_bytes());
+                            }
+                            let soff = 12 * 128 * 4 + t * 2;
+                            pg[soff..soff + 2].copy_from_slice(&sc_h.to_le_bytes());
+                        }
+                    }
+                }
+            });
+        }
+    });
+}
+
+// =============================================================================
+// CPU-RAM Cartridge Pool + Direct-DMA & Tier-2 Host-Paged GPU Hot-Loader
 // =============================================================================
 
 enum CachedKvFull {
     Pageable(Vec<u8>),
+    Registered(RegisteredHostBuf),
     Pinned(PinnedBuf),
+}
+
+struct ChunkSummaryCache {
+    page_toks: usize,
+    leaders: SparseLeaderMode,
+    use_centroids: bool,
+    sk_pinned: PinnedBuf,
+    mean_pinned: Option<PinnedBuf>,
 }
 
 struct CachedChunk {
@@ -506,6 +670,8 @@ struct CachedChunk {
     bytes: usize,
     last_used: u64,
     pinned_anchor: bool,
+    summary: Option<ChunkSummaryCache>,
+    far_v_u3: Option<PinnedBuf>,
 }
 
 impl CachedChunk {
@@ -527,14 +693,91 @@ impl CachedChunk {
             bytes,
             last_used: tick,
             pinned_anchor,
+            summary: None,
+            far_v_u3: None,
         }
     }
 
     fn kv_full_src(&self) -> KvFullSrc<'_> {
         match &self.kv_full {
             CachedKvFull::Pageable(v) => KvFullSrc::Pageable(v),
+            CachedKvFull::Registered(r) => KvFullSrc::Pageable(r.as_slice()),
             CachedKvFull::Pinned(p) => KvFullSrc::Pinned(p),
         }
+    }
+
+    fn kv_full_slice(&self) -> &[u8] {
+        match &self.kv_full {
+            CachedKvFull::Pageable(v) => v,
+            CachedKvFull::Registered(r) => r.as_slice(),
+            CachedKvFull::Pinned(p) => p.as_slice(),
+        }
+    }
+
+    /// Ensure this chunk's `kv_full` has a zero-copy GPU-accessible PCIe device pointer.
+    fn ensure_gpu_mapped(&mut self, eng: &Engine) -> u64 {
+        match &self.kv_full {
+            CachedKvFull::Pinned(p) => p.dev_ptr,
+            CachedKvFull::Registered(r) => r.dev_ptr,
+            CachedKvFull::Pageable(_) => {
+                let old = std::mem::replace(&mut self.kv_full, CachedKvFull::Pageable(Vec::new()));
+                if let CachedKvFull::Pageable(vec) = old {
+                    let reg = eng.gpu.register_host_vec(vec);
+                    let dp = reg.dev_ptr;
+                    self.kv_full = CachedKvFull::Registered(reg);
+                    dp
+                } else {
+                    0
+                }
+            }
+        }
+    }
+
+    /// Ensure this chunk has its compact precomputed `KvPageWht2` summary cached in pinned host RAM.
+    fn ensure_summary(&mut self, eng: &Engine) -> f64 {
+        let cfg = eng.sparse_config();
+        let valid = self.summary.as_ref().is_some_and(|s| {
+            s.page_toks == cfg.page_toks
+                && s.leaders == cfg.leaders
+                && s.use_centroids == cfg.use_centroids
+        });
+        if valid {
+            return 0.0;
+        }
+        let t0 = Instant::now();
+        let dev_ptr = self.ensure_gpu_mapped(eng);
+        let (sk_pinned, mean_pinned) = eng.summarize_host_chunk_wht2(
+            dev_ptr,
+            self.header.n_tokens as usize,
+            cfg.page_toks,
+            cfg.leaders,
+            cfg.use_centroids,
+        );
+        self.summary = Some(ChunkSummaryCache {
+            page_toks: cfg.page_toks,
+            leaders: cfg.leaders,
+            use_centroids: cfg.use_centroids,
+            sk_pinned,
+            mean_pinned,
+        });
+        t0.elapsed().as_secs_f64() * 1e3
+    }
+
+    /// Ensure this chunk has its asymmetric 3-bit planar far-V buffer (`50 B/vec`) packed & pinned.
+    fn ensure_far_v_u3(&mut self, eng: &Engine) -> (u64, f64) {
+        if let Some(ref buf) = self.far_v_u3 {
+            return (buf.dev_ptr, 0.0);
+        }
+        let t0 = Instant::now();
+        let n_full = self.header.n_full as usize;
+        let n_tokens = self.header.n_tokens as usize;
+        let n_pages = n_tokens.div_ceil(128).max(1);
+        let bytes = n_full * NKV * n_pages * FAR_V_U3_PAGE_BYTES;
+        let mut pbuf = eng.gpu.pinned(bytes);
+        pack_far_v_u3_pages(self.kv_full_slice(), n_full, n_tokens, pbuf.as_mut_slice());
+        let dp = pbuf.dev_ptr;
+        self.far_v_u3 = Some(pbuf);
+        (dp, t0.elapsed().as_secs_f64() * 1e3)
     }
 }
 
@@ -542,7 +785,7 @@ impl CachedChunk {
 #[derive(Clone, Debug)]
 pub struct MountStats {
     pub chunk_ids: Vec<String>,
-    pub vram_hit_kind: &'static str, // "full" | "partial" | "cold"
+    pub vram_hit_kind: &'static str, // "full" | "partial" | "cold" | "slab_hit" | "paged"
     pub vram_reused_chunks: usize,
     pub vram_reused_tok: usize,
     pub dma_chunks: usize,
@@ -684,6 +927,199 @@ impl RamCartridgePool {
             }
         }
         Ok((loaded, t0.elapsed().as_secs_f64() * 1e3))
+    }
+
+    /// Precompute compact `KvPageWht2` summary cards (and optional asymmetric 3-bit far-V pages)
+    /// ONCE for every chunk currently resident in CPU RAM so query-time swaps do ZERO summarization
+    /// and ZERO bulk KV DMA. Returns `(chunks_prepared, total_ms, summary_bytes, u3_bytes)`.
+    pub fn precompute_paged_metadata(
+        &mut self,
+        eng: &Engine,
+        far_v_u3: bool,
+    ) -> (usize, f64, usize, usize) {
+        let t0 = Instant::now();
+        let ids: Vec<String> = self
+            .order
+            .iter()
+            .filter(|id| self.cache.contains_key(*id))
+            .cloned()
+            .collect();
+        let mut sum_bytes = 0usize;
+        let mut u3_bytes = 0usize;
+        for id in &ids {
+            let entry = self.cache.get_mut(id).unwrap();
+            entry.ensure_summary(eng);
+            if let Some(ref s) = entry.summary {
+                sum_bytes += s.sk_pinned.len() + s.mean_pinned.as_ref().map(|m| m.len()).unwrap_or(0);
+            }
+            if far_v_u3 {
+                entry.ensure_far_v_u3(eng);
+                if let Some(ref u) = entry.far_v_u3 {
+                    u3_bytes += u.len();
+                }
+            }
+        }
+        (ids.len(), t0.elapsed().as_secs_f64() * 1e3, sum_bytes, u3_bytes)
+    }
+
+    /// Tier-2 Host-RAM Paged-KV mount (Stacked Macro-RAG + MFlashKV-Style):
+    /// keeps all candidate chunks' full WHT-KV4 tensors in host CPU RAM, mounts ONLY their tiny
+    /// precomputed `KvPageWht2` summaries (`~30-140 MiB`) + last-chunk `~1K` local tail into VRAM,
+    /// and lets the GPU's in-graph LRU slab cache lazily gather only missed far pages over PCIe!
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_chunks_paged(
+        &mut self,
+        eng: &Engine,
+        tk: &Tokenizer,
+        header_str: &str,
+        chunk_ids: &[String],
+        slab_pages: usize,
+        far_v_u3: bool,
+    ) -> Result<MountStats, String> {
+        assert!(!chunk_ids.is_empty(), "mount_chunks_paged requires at least 1 chunk");
+        let t_total = Instant::now();
+
+        // 1. Ensure all target chunks are in CPU RAM, GPU-mapped, summarized, and optionally u3-packed
+        let mut disk_load_ms = 0.0;
+        let mut summarize_ms = 0.0;
+        let mut ram_hits = 0usize;
+        let mut ram_misses = 0usize;
+        let protect: HashSet<String> = chunk_ids.iter().cloned().collect();
+        for id in chunk_ids {
+            if !self.cache.contains_key(id) {
+                let spec = self
+                    .specs
+                    .get(id)
+                    .ok_or_else(|| format!("unknown chunk id '{id}'"))?
+                    .clone();
+                let t0 = Instant::now();
+                let (local, _) = ensure_ikv_local(&spec.ikv_path)?;
+                let cart = IkvCartridge::load(&local)?;
+                let bytes = cart.total_bytes();
+                self.evict_if_needed(bytes, &protect);
+                self.tick += 1;
+                let entry = CachedChunk::from_cart(cart, eng, self.pin_ram, spec.pinned, self.tick);
+                self.ram_used += entry.bytes;
+                self.cache.insert(id.clone(), entry);
+                disk_load_ms += t0.elapsed().as_secs_f64() * 1e3;
+                self.total_ram_misses += 1;
+                ram_misses += 1;
+            } else {
+                self.tick += 1;
+                self.cache.get_mut(id).unwrap().last_used = self.tick;
+                self.total_ram_hits += 1;
+                ram_hits += 1;
+            }
+            let entry = self.cache.get_mut(id).unwrap();
+            entry.ensure_gpu_mapped(eng);
+            summarize_ms += entry.ensure_summary(eng);
+            if far_v_u3 {
+                let (_, u3_ms) = entry.ensure_far_v_u3(eng);
+                summarize_ms += u3_ms;
+            }
+        }
+
+        let cfg = eng.sparse_config();
+        let page_toks = cfg.page_toks;
+        let first_stripped = self.cache[&chunk_ids[0]].header.bos_stripped > 0;
+        let hdr_toks = if first_stripped && !header_str.is_empty() {
+            tk.encode(header_str, true)
+        } else {
+            Vec::new()
+        };
+        let header_matches = eng.host_paged_active() && self.vram_header_key == header_str;
+        let exact_hit = header_matches && self.vram_chunks == chunk_ids;
+
+        // Build per-chunk mount descriptors; last chunk splits off trailing [1024..1151] tok into local_kv
+        let n_chunks = chunk_ids.len();
+        let mut specs: Vec<HostPagedMountSpec<'_>> = Vec::with_capacity(n_chunks);
+        let mut last_tail_start = 0usize;
+        for (idx, id) in chunk_ids.iter().enumerate() {
+            let entry = &self.cache[id];
+            let n_tok = entry.header.n_tokens as usize;
+            let n_pages_total = n_tok.div_ceil(page_toks).max(1);
+            let is_last = idx + 1 == n_chunks;
+            let n_pages_far = if is_last {
+                let fp = n_tok.saturating_sub(EXT) / page_toks;
+                last_tail_start = fp * page_toks;
+                fp
+            } else {
+                n_pages_total
+            };
+            let kv_dev_ptr = match &entry.kv_full {
+                CachedKvFull::Pinned(p) => p.dev_ptr,
+                CachedKvFull::Registered(r) => r.dev_ptr,
+                CachedKvFull::Pageable(_) => 0,
+            };
+            let v_u3_dev_ptr = if far_v_u3 {
+                entry.far_v_u3.as_ref().map(|b| b.dev_ptr).unwrap_or(0)
+            } else {
+                0
+            };
+            let sum = entry.summary.as_ref().expect("summary prepared");
+            specs.push(HostPagedMountSpec {
+                kv_dev_ptr,
+                v_u3_dev_ptr,
+                n_tokens: n_tok,
+                n_pages_total,
+                n_pages_far,
+                sk_pinned: &sum.sk_pinned,
+                mean_pinned: sum.mean_pinned.as_ref(),
+            });
+        }
+
+        let last_entry = &self.cache[chunk_ids.last().unwrap()];
+        let (end_pos, summary_dma_ms, summary_dma_bytes, tail_restore_ms, slab_reused) = eng
+            .mount_host_paged_chunks(
+                &specs,
+                &hdr_toks,
+                !header_matches,
+                last_entry.kv_full_src(),
+                last_entry.header.n_tokens as usize,
+                last_tail_start,
+                last_entry.header.swa_len as usize,
+                &last_entry.kv_swa,
+                &last_entry.cs,
+                slab_pages,
+                far_v_u3,
+                exact_hit,
+            )?;
+
+        let total_tok: usize = chunk_ids
+            .iter()
+            .map(|id| self.cache[id].header.n_tokens as usize)
+            .sum();
+        let vram_hit_kind = if slab_reused {
+            self.total_vram_full_hits += 1;
+            "slab_hit"
+        } else {
+            self.total_vram_cold_swaps += 1;
+            "paged"
+        };
+
+        self.vram_header_len = hdr_toks.len();
+        self.vram_header_key = header_str.to_string();
+        self.vram_chunks = chunk_ids.to_vec();
+        self.vram_chunk_starts.clear();
+        self.vram_chunk_ends.clear();
+
+        Ok(MountStats {
+            chunk_ids: chunk_ids.to_vec(),
+            vram_hit_kind,
+            vram_reused_chunks: if slab_reused { n_chunks } else { 0 },
+            vram_reused_tok: if slab_reused { total_tok } else { 0 },
+            dma_chunks: if slab_reused { 0 } else { n_chunks },
+            dma_tok: if slab_reused { 0 } else { total_tok },
+            dma_bytes: summary_dma_bytes,
+            disk_load_ms,
+            dma_ms: summary_dma_ms,
+            summarize_ms,
+            tail_restore_ms,
+            total_mount_ms: t_total.elapsed().as_secs_f64() * 1e3,
+            ram_hits,
+            ram_misses,
+            end_pos,
+        })
     }
 
     fn evict_if_needed(&mut self, need_bytes: usize, protect: &HashSet<String>) {
@@ -1080,5 +1516,80 @@ mod tests {
             1,
         );
         assert_eq!(d.chunk_ids, vec!["core_curated"]);
+    }
+
+    #[test]
+    fn test_f16_roundtrip_and_far_v_u3_bit_exact_expansion() {
+        for &v in &[0.0f32, 1e-4, 0.015625, 0.25, 1.0, 3.5, 12.75, 100.0] {
+            let h = f32_to_f16(v);
+            let back = f16_to_f32(h);
+            let tol = (v * 1e-3).max(1e-6);
+            assert!((back - v).abs() <= tol, "f16 roundtrip failed for {v}: got {back}");
+        }
+
+        // Build a realistic 128-dim Gaussian-like WHT-KV4 vector (`68 B`)
+        let mut rng = 0x1234_5678_9ABC_DEF0u64;
+        let mut next_f = || -> f32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u0 = ((rng >> 40) as f32) / 16777216.0;
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u1 = ((rng >> 40) as f32) / 16777216.0;
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let u2 = ((rng >> 40) as f32) / 16777216.0;
+            (u0 + u1 + u2 - 1.5) * 2.0
+        };
+        let mut orig = [0.0f32; 128];
+        let mut mx = 0.0f32;
+        for x in &mut orig {
+            *x = next_f();
+            mx = mx.max(x.abs());
+        }
+        let sc_in = mx / 7.0;
+        let mut kv4_in = [0u8; 68];
+        let mut orig_kv4 = [0.0f32; 128];
+        for w in 0..16 {
+            let mut word = 0u32;
+            for j in 0..8 {
+                let d = w * 8 + j;
+                let q = (orig[d] / sc_in).round().clamp(-7.0, 7.0) as i32;
+                orig_kv4[d] = q as f32 * sc_in;
+                word |= ((q + 8) as u32 & 0xF) << (j * 4);
+            }
+            kv4_in[w * 4..(w + 1) * 4].copy_from_slice(&word.to_le_bytes());
+        }
+        kv4_in[64..68].copy_from_slice(&sc_in.to_le_bytes());
+
+        // Pack into 3-bit far-V, then simulate the exact CUDA k_slab_gather_wht4 unpacker!
+        let (cw, sc_h) = pack_kv4_vec_to_u3(&kv4_in);
+        let scale = f16_to_f32(sc_h);
+        let sc4 = scale * 0.5f32;
+        let mut expanded = [0.0f32; 128];
+        for g4 in 0..4 {
+            let ws = [cw[g4 * 3], cw[g4 * 3 + 1], cw[g4 * 3 + 2]];
+            for r in 0..4 {
+                for j in 0..8 {
+                    let d_loc = r * 8 + j;
+                    let b = d_loc * 3;
+                    let wi = b >> 5;
+                    let bo = b & 31;
+                    let mut q = (ws[wi] >> bo) & 7;
+                    if bo > 29 {
+                        q |= (ws[wi + 1] << (32 - bo)) & 7;
+                    }
+                    let nib = (q << 1) | 1;
+                    let via_kv4 = (nib as i32 - 8) as f32 * sc4;
+                    let direct_u3 = (q as f32 - 3.5) * scale;
+                    // Bit-exact algebraic equivalence: (2*q+1 - 8) * (scale/2) == (q - 3.5) * scale
+                    assert!((via_kv4 - direct_u3).abs() < 1e-6);
+                    expanded[g4 * 32 + d_loc] = via_kv4;
+                }
+            }
+        }
+        // Check cosine similarity between WHT-KV4 and 3-bit far-V (> 0.985 expected on Gaussian WHT!)
+        let dot: f32 = orig_kv4.iter().zip(expanded.iter()).map(|(a, b)| a * b).sum();
+        let n0: f32 = orig_kv4.iter().map(|a| a * a).sum::<f32>().sqrt();
+        let n1: f32 = expanded.iter().map(|b| b * b).sum::<f32>().sqrt();
+        let cos = dot / (n0 * n1);
+        assert!(cos > 0.985, "expected far-V u3 cosine > 0.985, got {cos:.4}");
     }
 }

@@ -17,7 +17,7 @@ mod unicode_tables;
 use cartridge_pool::{ChunkRouter, CorpusManifest, RamCartridgePool, RouteDecision};
 use cuda::{Event, Gpu};
 use emeans::{IvfAlgo, IvfConfig, IvfMode};
-use engine::{Engine, KvMode, LoopCdConfig, SparseConfig};
+use engine::{Engine, HostPagedSlabStats, KvMode, LoopCdConfig, SparseConfig, SparseLeaderMode};
 use ikv::{bos_absorber_tokens, ensure_ikv_local, fnv1a64, IkvCartridge, DEFAULT_BOS_STRIP};
 use router_v2::{RoutePlan, RouterConfig, RouterMode, RouterV2};
 use sampler::Sampler;
@@ -69,8 +69,12 @@ options:
   --kv4                   Inkling IKV WHT-KV4 orthogonal 4-bit K/V cache (3.76x smaller KV VRAM)
   --sparse                enable KvPageWht2 sparse paged 256K-1M+ attention (auto-enables --kv4)
   --sparse-topk K         retrieved far pages per KV head in --sparse mode (default 64 = 8192 tok)
+  --sparse-leaders M      cross-pass sparse leader mode: 8|4|4p (default 8; 4 = Basin4, 4p = CrossPass4)
   --page-toks N           tokens per KvPageWht2 page (default 128)
   --no-centroids          disable background centroid Pass 3 in --sparse mode
+  --host-paged            Tier-2 Host-RAM Paged-KV slab gather in bench-pool/serve-pool (MFlashKV-style)
+  --slab-pages N          VRAM far-page slab capacity per (slot,head) in --host-paged (default 256, 128..512)
+  --far-v-u3              asymmetric 3-bit uniform far-V compression in --host-paged (keys untouched WHT-KV4)
   --ivf                   enable 2-level e-means hierarchical IVF sparse routing (auto-enables --sparse)
   --ivf-clusters K        IVF cluster count per KV head (default 256, max 512)
   --ivf-nprobe P          IVF clusters probed per decode step (default 32, max 128)
@@ -146,6 +150,9 @@ struct Opts {
     preload: bool,
     max_active_toks: usize,
     top_chunks: usize,
+    host_paged: bool,
+    slab_pages: usize,
+    far_v_u3: bool,
 }
 
 fn parse() -> (String, Opts) {
@@ -191,6 +198,9 @@ fn parse() -> (String, Opts) {
         preload: false,
         max_active_toks: 524_288,
         top_chunks: 2,
+        host_paged: false,
+        slab_pages: 256,
+        far_v_u3: false,
     };
     while let Some(a) = args.next() {
         let mut v = || {
@@ -228,8 +238,32 @@ fn parse() -> (String, Opts) {
                 engine::set_kv_mode(KvMode::Kv4);
             }
             "--sparse-topk" => o.sparse.top_k = v().parse::<usize>().unwrap().clamp(1, 128),
+            "--sparse-leaders" => {
+                let raw = v();
+                o.sparse.leaders = match raw.as_str() {
+                    "8" | "full" | "full8" => SparseLeaderMode::Full8,
+                    "4" | "basin" | "basin4" => SparseLeaderMode::Basin4,
+                    "4p" | "xpass" | "crosspass4" => SparseLeaderMode::CrossPass4,
+                    _ => {
+                        eprintln!("invalid --sparse-leaders '{raw}' (expected 8|4|4p)");
+                        std::process::exit(2);
+                    }
+                };
+            }
             "--page-toks" => o.sparse.page_toks = v().parse().unwrap(),
             "--no-centroids" => o.sparse.use_centroids = false,
+            "--host-paged" => {
+                o.host_paged = true;
+                o.sparse.enabled = true;
+                engine::set_kv_mode(KvMode::Kv4);
+            }
+            "--slab-pages" => o.slab_pages = v().parse::<usize>().unwrap().clamp(128, 512),
+            "--far-v-u3" => {
+                o.far_v_u3 = true;
+                o.host_paged = true;
+                o.sparse.enabled = true;
+                engine::set_kv_mode(KvMode::Kv4);
+            }
             "--ivf" => {
                 o.ivf.enabled = true;
                 o.sparse.enabled = true;
@@ -1737,6 +1771,19 @@ fn bench_router(o: &Opts) {
     }
 }
 
+struct PoolQueryRun {
+    text: String,
+    decision: RouteDecision,
+    plan: Option<RoutePlan>,
+    mstats: cartridge_pool::MountStats,
+    pf_ms: f64,
+    dec_tok_s: f64,
+    gen_tokens: usize,
+    pf_slab: HostPagedSlabStats,
+    dec_slab: HostPagedSlabStats,
+    active_vram_mib: f64,
+}
+
 fn run_pool_query(
     eng: &Engine,
     tk: &Tokenizer,
@@ -1746,9 +1793,13 @@ fn run_pool_query(
     prompt: &str,
     o: &Opts,
     max_toks: usize,
-) -> Result<(String, RouteDecision, Option<RoutePlan>, cartridge_pool::MountStats, f64, f64, usize), String> {
+) -> Result<PoolQueryRun, String> {
     let (decision, plan) = router.route(prompt, pool.vram_resident_ids(), o.max_active_toks, o.top_chunks);
-    let mstats = pool.mount_chunks(eng, tk, hdr, &decision.chunk_ids)?;
+    let mstats = if o.host_paged {
+        pool.mount_chunks_paged(eng, tk, hdr, &decision.chunk_ids, o.slab_pages, o.far_v_u3)?
+    } else {
+        pool.mount_chunks(eng, tk, hdr, &decision.chunk_ids)?
+    };
 
     let mut qtoks = tk.encode("\n\n", false);
     qtoks.extend(tk.encode(prompt, false));
@@ -1758,6 +1809,13 @@ fn run_pool_query(
     let mut sampler = Sampler::new(o.temp, o.top_k, o.top_p, eng.softcap, o.seed.unwrap());
     let first = sess.prefill(&qtoks);
     let pf_ms = sess.stats.prompt_time.as_secs_f64() * 1e3;
+    let pf_slab = if o.host_paged {
+        let s = eng.read_host_paged_stats();
+        eng.reset_host_paged_stats();
+        s
+    } else {
+        HostPagedSlabStats::default()
+    };
 
     let mut out_bytes = Vec::new();
     let mut r = Renderer::new(!o.hide_thinking, o.raw);
@@ -1766,9 +1824,26 @@ fn run_pool_query(
         true
     });
     r.end(&mut out_bytes);
+    let dec_slab = if o.host_paged {
+        eng.read_host_paged_stats()
+    } else {
+        HostPagedSlabStats::default()
+    };
+    let active_vram_mib = eng.active_kv_and_index_vram_bytes() as f64 / (1u64 << 20) as f64;
     let text = String::from_utf8_lossy(&out_bytes).into_owned();
     let dec_tok_s = sess.stats.gen_tokens as f64 / sess.stats.gen_time.as_secs_f64().max(1e-9);
-    Ok((text, decision, plan, mstats, pf_ms, dec_tok_s, sess.stats.gen_tokens))
+    Ok(PoolQueryRun {
+        text,
+        decision,
+        plan,
+        mstats,
+        pf_ms,
+        dec_tok_s,
+        gen_tokens: sess.stats.gen_tokens,
+        pf_slab,
+        dec_slab,
+        active_vram_mib,
+    })
 }
 
 fn bench_pool(o: &Opts) {
@@ -1785,7 +1860,12 @@ fn bench_pool(o: &Opts) {
     engine::set_kv_mode(KvMode::Kv4);
     let mut sp = o.sparse;
     sp.enabled = true;
-    let eng = Engine::load(&o.model, o.ctx);
+    let eff_ctx = if o.host_paged {
+        o.ctx.max(o.max_active_toks + 8192).div_ceil(64) * 64
+    } else {
+        o.ctx
+    };
+    let eng = Engine::load(&o.model, eff_ctx);
     eng.set_sparse(sp);
     if o.ivf.enabled {
         eng.set_ivf(o.ivf);
@@ -1794,12 +1874,28 @@ fn bench_pool(o: &Opts) {
 
     let ram_budget_bytes = (o.ram_budget_gib * (1u64 << 30) as f64) as usize;
     let mut pool = RamCartridgePool::new(manifest, ram_budget_bytes, o.ram_pin);
+    let mode_tag = if o.host_paged {
+        format!(
+            "host-paged(slab={}, leaders={}, cent={}, u3={})",
+            o.slab_pages,
+            sp.leaders.name(),
+            sp.use_centroids,
+            o.far_v_u3
+        )
+    } else {
+        format!(
+            "bulk-dma(leaders={}, cent={})",
+            sp.leaders.name(),
+            sp.use_centroids
+        )
+    };
     println!(
-        "=== bench-pool: '{}' | {} chunks ({} total tok) | {} | boot={:.1} ms (ikv_check={}/{} in {:.1} ms) | RAM budget {:.1} GiB (pin={}) ===",
+        "=== bench-pool: '{}' | {} chunks ({} total tok) | {} | {} | boot={:.1} ms (ikv_check={}/{} in {:.1} ms) | RAM budget {:.1} GiB (pin={}) ===",
         manifest.corpus_name,
         manifest.chunks.len(),
         total_corpus_toks,
         ctx.router.summary_str(),
+        mode_tag,
         ctx.boot_ms,
         ctx.ikv_checked,
         manifest.chunks.len(),
@@ -1824,15 +1920,31 @@ fn bench_pool(o: &Opts) {
             ms,
             gib / (ms / 1e3).max(1e-9),
         );
+        if o.host_paged {
+            let (n_prep, prep_ms, sum_b, u3_b) = pool.precompute_paged_metadata(&eng, o.far_v_u3);
+            println!(
+                "[pool] precomputed host-paged metadata for {n_prep} chunks in {:.1} ms (summaries={:.2} GiB, far_v_u3={:.2} GiB)",
+                prep_ms,
+                sum_b as f64 / (1u64 << 30) as f64,
+                u3_b as f64 / (1u64 << 30) as f64,
+            );
+        }
     }
 
     let queries = load_pool_queries(o);
     let hdr = pool_header_str(o);
     let max_toks = if o.n_set { o.n } else { 384 };
-    println!(
-        "\n{:<24} {:<7} {:>6} {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>7} {:<8} {}",
-        "query_id", "vram", "rt_ms", "dma_ms", "GiB/s", "sum_ms", "pf_ms", "TTFT", "tok/s", "ctx_k", "result", "chunks"
-    );
+    if o.host_paged {
+        println!(
+            "\n{:<24} {:<8} {:>6} {:>7} {:>6} {:>6} {:>7} {:>7} {:>6} {:>7} {:>7} {:<8} {}",
+            "query_id", "vram", "rt_ms", "dma_ms", "pf_ms", "TTFT", "tok/s", "hit%", "vramM", "ctx_k", "fltKB", "result", "chunks"
+        );
+    } else {
+        println!(
+            "\n{:<24} {:<7} {:>6} {:>7} {:>7} {:>7} {:>6} {:>7} {:>7} {:>7} {:<8} {}",
+            "query_id", "vram", "rt_ms", "dma_ms", "GiB/s", "sum_ms", "pf_ms", "TTFT", "tok/s", "ctx_k", "result", "chunks"
+        );
+    }
 
     let mut qa_pass = 0usize;
     let mut qa_total = 0usize;
@@ -1840,20 +1952,37 @@ fn bench_pool(o: &Opts) {
     let mut rt_total = 0usize;
     let mut cat_order: Vec<String> = Vec::new();
     let mut cat_stats: std::collections::HashMap<String, (usize, usize, usize, usize, usize)> =
-        std::collections::HashMap::new(); // (rt_ok, rt_tot, qa_ok, qa_tot, dyn_sum)
+        std::collections::HashMap::new();
     let mut json_rows: Vec<String> = Vec::new();
     let mut dec_speeds: Vec<f64> = Vec::new();
     let mut cold_dma_gbps: Vec<f64> = Vec::new();
     let mut partial_ttfts: Vec<f64> = Vec::new();
     let mut full_ttfts: Vec<f64> = Vec::new();
     let mut all_ttfts: Vec<f64> = Vec::new();
+    let mut vram_mibs: Vec<f64> = Vec::new();
+    let mut tot_dec_hits = 0u64;
+    let mut tot_dec_misses = 0u64;
+    let mut tot_dec_gather_bytes = 0u64;
+    let mut tot_pf_hits = 0u64;
+    let mut tot_pf_misses = 0u64;
+    let mut tot_gen_tokens = 0usize;
     let mut sum_dyn = 0usize;
     let mut sum_active_toks = 0usize;
 
     for q in &queries {
-        let (text, dec, plan, ms, pf_ms, dec_tps, gen_n) =
-            run_pool_query(&eng, &tk, &ctx.router, &mut pool, &hdr, &q.prompt, o, max_toks)
-                .unwrap_or_else(|e| panic!("query {} failed: {e}", q.id));
+        let run = run_pool_query(&eng, &tk, &ctx.router, &mut pool, &hdr, &q.prompt, o, max_toks)
+            .unwrap_or_else(|e| panic!("query {} failed: {e}", q.id));
+        let text = run.text;
+        let dec = run.decision;
+        let plan = run.plan;
+        let ms = run.mstats;
+        let pf_ms = run.pf_ms;
+        let dec_tps = run.dec_tok_s;
+        let gen_n = run.gen_tokens;
+        let pf_slab = run.pf_slab;
+        let dec_slab = run.dec_slab;
+        let active_vram_mib = run.active_vram_mib;
+
         let ttft_ms = dec.route_ms + ms.total_mount_ms + pf_ms;
         let dyn_cnt = dec
             .chunk_ids
@@ -1902,6 +2031,13 @@ fn bench_pool(o: &Opts) {
         ce.4 += dyn_cnt;
         sum_dyn += dyn_cnt;
         sum_active_toks += ms.end_pos;
+        vram_mibs.push(active_vram_mib);
+        tot_dec_hits += dec_slab.slab_hits;
+        tot_dec_misses += dec_slab.slab_misses;
+        tot_dec_gather_bytes += dec_slab.gather_bytes;
+        tot_pf_hits += pf_slab.slab_hits;
+        tot_pf_misses += pf_slab.slab_misses;
+        tot_gen_tokens += gen_n;
 
         let res_tag = if q.must_contain.is_empty() {
             "OK".to_string()
@@ -1915,26 +2051,50 @@ fn bench_pool(o: &Opts) {
         if ms.dma_bytes > 0 {
             cold_dma_gbps.push(ms.dma_gib_s());
         }
-        if ms.vram_hit_kind == "partial" {
+        if ms.vram_hit_kind == "partial" || ms.vram_hit_kind == "paged" {
             partial_ttfts.push(ttft_ms);
-        } else if ms.vram_hit_kind == "full" {
+        } else if ms.vram_hit_kind == "full" || ms.vram_hit_kind == "slab_hit" {
             full_ttfts.push(ttft_ms);
         }
-        println!(
-            "{:<24} {:<7} {:>6.2} {:>7.1} {:>7.2} {:>7.1} {:>6.1} {:>7.1} {:>7.1} {:>6.0}K {:<8} [{}]",
-            q.id,
-            ms.vram_hit_kind,
-            dec.route_ms,
-            ms.dma_ms,
-            ms.dma_gib_s(),
-            ms.summarize_ms,
-            pf_ms,
-            ttft_ms,
-            dec_tps,
-            ms.end_pos as f64 / 1024.0,
-            res_tag,
-            dec.chunk_ids.join(","),
-        );
+        let fault_kib_per_tok = if gen_n > 0 {
+            (dec_slab.gather_bytes as f64 / 1024.0) / gen_n as f64
+        } else {
+            0.0
+        };
+        if o.host_paged {
+            println!(
+                "{:<24} {:<8} {:>6.2} {:>7.1} {:>6.1} {:>6.1} {:>7.1} {:>6.1}% {:>6.0} {:>6.0}K {:>7.0} {:<8} [{}]",
+                q.id,
+                ms.vram_hit_kind,
+                dec.route_ms,
+                ms.dma_ms,
+                pf_ms,
+                ttft_ms,
+                dec_tps,
+                dec_slab.hit_rate_pct(),
+                active_vram_mib,
+                ms.end_pos as f64 / 1024.0,
+                fault_kib_per_tok,
+                res_tag,
+                dec.chunk_ids.join(","),
+            );
+        } else {
+            println!(
+                "{:<24} {:<7} {:>6.2} {:>7.1} {:>7.2} {:>7.1} {:>6.1} {:>7.1} {:>7.1} {:>6.0}K {:<8} [{}]",
+                q.id,
+                ms.vram_hit_kind,
+                dec.route_ms,
+                ms.dma_ms,
+                ms.dma_gib_s(),
+                ms.summarize_ms,
+                pf_ms,
+                ttft_ms,
+                dec_tps,
+                ms.end_pos as f64 / 1024.0,
+                res_tag,
+                dec.chunk_ids.join(","),
+            );
+        }
         if o.router_cfg.explain {
             if let Some(ref p) = plan {
                 println!(
@@ -1966,7 +2126,7 @@ fn bench_pool(o: &Opts) {
             .collect::<Vec<_>>()
             .join(",");
         json_rows.push(format!(
-            "{{\"id\":{},\"category\":{},\"tier\":{},\"expected_chunks\":[{exp_j}],\"vram_hit\":{},\"chunks\":[{chunks_j}],\"dyn_chunks\":{dyn_cnt},\"route_ms\":{:.3},\"disk_ms\":{:.2},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"tail_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2},\"gen_tokens\":{gen_n},\"active_toks\":{},\"qa_ok\":{qa_ok},\"rt_ok\":{rt_ok},\"output\":{}}}",
+            "{{\"id\":{},\"category\":{},\"tier\":{},\"expected_chunks\":[{exp_j}],\"vram_hit\":{},\"chunks\":[{chunks_j}],\"dyn_chunks\":{dyn_cnt},\"route_ms\":{:.3},\"disk_ms\":{:.2},\"dma_ms\":{:.2},\"dma_bytes\":{},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"tail_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2},\"gen_tokens\":{gen_n},\"active_toks\":{},\"active_vram_mib\":{:.1},\"dec_slab_hits\":{},\"dec_slab_misses\":{},\"dec_slab_hit_pct\":{:.2},\"dec_gather_toks\":{},\"dec_gather_bytes\":{},\"pf_slab_hits\":{},\"pf_slab_misses\":{},\"qa_ok\":{qa_ok},\"rt_ok\":{rt_ok},\"output\":{}}}",
             json::json_str(&q.id),
             json::json_str(&q.category),
             json::json_str(tier),
@@ -1974,6 +2134,7 @@ fn bench_pool(o: &Opts) {
             dec.route_ms,
             ms.disk_load_ms,
             ms.dma_ms,
+            ms.dma_bytes,
             ms.dma_gib_s(),
             ms.summarize_ms,
             ms.tail_restore_ms,
@@ -1981,12 +2142,31 @@ fn bench_pool(o: &Opts) {
             ttft_ms,
             dec_tps,
             ms.end_pos,
+            active_vram_mib,
+            dec_slab.slab_hits,
+            dec_slab.slab_misses,
+            dec_slab.hit_rate_pct(),
+            dec_slab.gather_toks,
+            dec_slab.gather_bytes,
+            pf_slab.slab_hits,
+            pf_slab.slab_misses,
             json::json_str(&text),
         ));
     }
 
     let avg = |v: &[f64]| if v.is_empty() { 0.0 } else { v.iter().sum::<f64>() / v.len() as f64 };
+    let max_f = |v: &[f64]| v.iter().copied().fold(0.0f64, f64::max);
     let nq = queries.len().max(1) as f64;
+    let overall_dec_hit_pct = if tot_dec_hits + tot_dec_misses > 0 {
+        100.0 * tot_dec_hits as f64 / (tot_dec_hits + tot_dec_misses) as f64
+    } else {
+        0.0
+    };
+    let overall_fault_kib_tok = if tot_gen_tokens > 0 {
+        (tot_dec_gather_bytes as f64 / 1024.0) / tot_gen_tokens as f64
+    } else {
+        0.0
+    };
     println!("\n=== bench-pool summary ===");
     println!(
         "  Q&A recall        : {qa_pass}/{qa_total} ({:.1}%) | Routing hit: {rt_pass}/{rt_total} ({:.1}%) | avg_dyn={:.2} | avg_ctx={:.1}K",
@@ -2019,7 +2199,25 @@ fn bench_pool(o: &Opts) {
         pool.total_ram_evictions,
     );
     println!(
-        "  VRAM reuse        : full_hits={} partial_hits={} cold_swaps={} | avg DMA {:.2} GiB/s | avg overall TTFT {:.1} ms | avg partial TTFT {:.1} ms | avg full-hit TTFT {:.1} ms | avg decode {:.1} tok/s",
+        "  Active KV+idx VRAM: avg {:.1} MiB | peak {:.1} MiB | mode={mode_tag}",
+        avg(&vram_mibs),
+        max_f(&vram_mibs),
+    );
+    if o.host_paged {
+        let pf_hit_pct = if tot_pf_hits + tot_pf_misses > 0 {
+            100.0 * tot_pf_hits as f64 / (tot_pf_hits + tot_pf_misses) as f64
+        } else {
+            0.0
+        };
+        println!(
+            "  Tier-2 Slab Cache : decode warm hit {:.2}% ({tot_dec_hits} hits / {tot_dec_misses} misses, {:.1} KiB fault DMA/tok) | prefill hit {:.1}%",
+            overall_dec_hit_pct,
+            overall_fault_kib_tok,
+            pf_hit_pct,
+        );
+    }
+    println!(
+        "  VRAM reuse        : full_hits={} partial_hits={} cold_swaps={} | avg DMA {:.2} GiB/s | avg overall TTFT {:.1} ms | avg partial/paged TTFT {:.1} ms | avg full-hit TTFT {:.1} ms | avg decode {:.1} tok/s",
         pool.total_vram_full_hits,
         pool.total_vram_partial_hits,
         pool.total_vram_cold_swaps,
@@ -2031,15 +2229,25 @@ fn bench_pool(o: &Opts) {
     );
     if let Some(ref outp) = o.out_path {
         let body = format!(
-            "{{\"corpus\":{},\"router_kind\":{},\"boot_ms\":{:.2},\"ikv_verify_ms\":{:.2},\"ikv_checked\":{},\"pin_ram\":{},\"qa_pass\":{qa_pass},\"qa_total\":{qa_total},\"rt_pass\":{rt_pass},\"rt_total\":{rt_total},\"avg_dyn_chunks\":{:.3},\"avg_active_toks\":{:.1},\"avg_ttft_ms\":{:.2},\"avg_decode_tok_s\":{:.2},\"results\":[{}]}}\n",
+            "{{\"corpus\":{},\"router_kind\":{},\"mode\":{},\"host_paged\":{},\"slab_pages\":{},\"sparse_leaders\":{},\"use_centroids\":{},\"far_v_u3\":{},\"boot_ms\":{:.2},\"ikv_verify_ms\":{:.2},\"ikv_checked\":{},\"pin_ram\":{},\"qa_pass\":{qa_pass},\"qa_total\":{qa_total},\"rt_pass\":{rt_pass},\"rt_total\":{rt_total},\"avg_dyn_chunks\":{:.3},\"avg_active_toks\":{:.1},\"avg_active_vram_mib\":{:.1},\"peak_active_vram_mib\":{:.1},\"dec_slab_hit_pct\":{:.2},\"dec_fault_kib_per_tok\":{:.2},\"avg_ttft_ms\":{:.2},\"avg_decode_tok_s\":{:.2},\"results\":[{}]}}\n",
             json::json_str(&manifest.corpus_name),
             json::json_str(&ctx.router_kind),
+            json::json_str(&mode_tag),
+            o.host_paged,
+            o.slab_pages,
+            json::json_str(sp.leaders.name()),
+            sp.use_centroids,
+            o.far_v_u3,
             ctx.boot_ms,
             ctx.ikv_verify_ms,
             ctx.ikv_checked,
             o.ram_pin,
             sum_dyn as f64 / nq,
             sum_active_toks as f64 / nq,
+            avg(&vram_mibs),
+            max_f(&vram_mibs),
+            overall_dec_hit_pct,
+            overall_fault_kib_tok,
             avg(&all_ttfts),
             avg(&dec_speeds),
             json_rows.join(",")
@@ -2059,7 +2267,12 @@ fn serve_pool(o: &Opts) {
     engine::set_kv_mode(KvMode::Kv4);
     let mut sp = o.sparse;
     sp.enabled = true;
-    let eng = Engine::load(&o.model, o.ctx);
+    let eff_ctx = if o.host_paged {
+        o.ctx.max(o.max_active_toks + 8192).div_ceil(64) * 64
+    } else {
+        o.ctx
+    };
+    let eng = Engine::load(&o.model, eff_ctx);
     eng.set_sparse(sp);
     if o.ivf.enabled {
         eng.set_ivf(o.ivf);
@@ -2077,6 +2290,15 @@ fn serve_pool(o: &Opts) {
             o.ram_pin,
             ms,
         );
+        if o.host_paged {
+            let (n_prep, prep_ms, sum_b, u3_b) = pool.precompute_paged_metadata(&eng, o.far_v_u3);
+            eprintln!(
+                "[serve-pool] precomputed host-paged metadata for {n_prep} chunks in {:.1} ms (summaries={:.2} GiB, far_v_u3={:.2} GiB)",
+                prep_ms,
+                sum_b as f64 / (1u64 << 30) as f64,
+                u3_b as f64 / (1u64 << 30) as f64,
+            );
+        }
     }
     let hdr = pool_header_str(o);
     let listener = TcpListener::bind(&o.bind).unwrap_or_else(|e| panic!("bind {}: {e}", o.bind));
@@ -2180,7 +2402,14 @@ fn serve_pool(o: &Opts) {
                     }
                 };
                 match run_pool_query(&eng, &tk, &ctx.router, &mut pool, &hdr, &prompt, o, max_toks) {
-                    Ok((text, dec, plan, ms, pf_ms, dec_tps, gen_n)) => {
+                    Ok(run) => {
+                        let text = run.text;
+                        let dec = run.decision;
+                        let plan = run.plan;
+                        let ms = run.mstats;
+                        let pf_ms = run.pf_ms;
+                        let dec_tps = run.dec_tok_s;
+                        let gen_n = run.gen_tokens;
                         let ttft = dec.route_ms + ms.total_mount_ms + pf_ms;
                         let tier = plan.as_ref().map_or("legacy", |p| p.tier.as_str());
                         let chunks_j = dec
@@ -2190,7 +2419,7 @@ fn serve_pool(o: &Opts) {
                             .collect::<Vec<_>>()
                             .join(",");
                         let resp = format!(
-                            "{{\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{gen_n}}},\"pool\":{{\"tier\":{},\"chunks\":[{chunks_j}],\"vram_hit\":{},\"route_ms\":{:.3},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2}}}}}",
+                            "{{\"choices\":[{{\"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{}}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{gen_n}}},\"pool\":{{\"tier\":{},\"chunks\":[{chunks_j}],\"vram_hit\":{},\"route_ms\":{:.3},\"dma_ms\":{:.2},\"dma_gib_s\":{:.2},\"summarize_ms\":{:.2},\"prefill_ms\":{:.2},\"ttft_ms\":{:.2},\"decode_tok_s\":{:.2},\"active_vram_mib\":{:.1},\"dec_slab_hit_pct\":{:.2}}}}}",
                             json::json_str(&text),
                             ms.end_pos,
                             json::json_str(tier),
@@ -2202,6 +2431,8 @@ fn serve_pool(o: &Opts) {
                             pf_ms,
                             ttft,
                             dec_tps,
+                            run.active_vram_mib,
+                            run.dec_slab.hit_rate_pct(),
                         );
                         send_json(stream, "200 OK", &resp);
                     }

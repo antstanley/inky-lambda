@@ -57,6 +57,9 @@ mod imp {
     const CU_STREAM_NON_BLOCKING: c_uint = 1;
     const CU_EVENT_DEFAULT: c_uint = 0;
     const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
+    const CU_MEMHOSTALLOC_PORTABLE: c_uint = 0x01;
+    const CU_MEMHOSTALLOC_DEVICEMAP: c_uint = 0x02;
+    const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
 
     extern "C" {
         fn cuInit(flags: c_uint) -> CUresult;
@@ -77,7 +80,14 @@ mod imp {
         ) -> CUresult;
         fn cuMemAlloc_v2(dptr: *mut CUdeviceptr, bytesize: usize) -> CUresult;
         fn cuMemFree_v2(dptr: CUdeviceptr) -> CUresult;
-        fn cuMemAllocHost_v2(pp: *mut *mut c_void, bytesize: usize) -> CUresult;
+        fn cuMemHostAlloc(pp: *mut *mut c_void, bytesize: usize, flags: c_uint) -> CUresult;
+        fn cuMemHostGetDevicePointer_v2(
+            pdptr: *mut CUdeviceptr,
+            p: *mut c_void,
+            flags: c_uint,
+        ) -> CUresult;
+        fn cuMemHostRegister_v2(p: *mut c_void, bytesize: usize, flags: c_uint) -> CUresult;
+        fn cuMemHostUnregister(p: *mut c_void) -> CUresult;
         fn cuMemFreeHost(p: *mut c_void) -> CUresult;
         fn cuMemcpyHtoDAsync_v2(
             dst: CUdeviceptr,
@@ -175,6 +185,7 @@ mod imp {
 
     pub struct PinnedBuf {
         pub ptr: *mut u8,
+        pub dev_ptr: u64,
         pub len: usize,
     }
 
@@ -196,6 +207,34 @@ mod imp {
                 unsafe {
                     let _ = cuMemFreeHost(self.ptr as *mut c_void);
                 }
+            }
+        }
+    }
+
+    /// Pageable host `Vec<u8>` registered with `CU_MEMHOSTREGISTER_DEVICEMAP` for zero-copy
+    /// GPU PCIe access. Unregisters safely in `Drop` before `data` is freed.
+    pub struct RegisteredHostBuf {
+        pub dev_ptr: u64,
+        registered: bool,
+        data: Vec<u8>,
+    }
+
+    impl RegisteredHostBuf {
+        pub fn len(&self) -> usize {
+            self.data.len()
+        }
+        pub fn as_slice(&self) -> &[u8] {
+            &self.data
+        }
+    }
+
+    impl Drop for RegisteredHostBuf {
+        fn drop(&mut self) {
+            if self.registered && !self.data.is_empty() {
+                unsafe {
+                    let _ = cuMemHostUnregister(self.data.as_mut_ptr() as *mut c_void);
+                }
+                self.registered = false;
             }
         }
     }
@@ -543,10 +582,52 @@ mod imp {
         pub fn pinned(&self, len: usize) -> PinnedBuf {
             let len = len.max(16);
             let mut p: *mut c_void = ptr::null_mut();
-            unsafe { check(cuMemAllocHost_v2(&mut p, len), "cuMemAllocHost") };
+            let mut dptr: CUdeviceptr = 0;
+            unsafe {
+                check(
+                    cuMemHostAlloc(&mut p, len, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP),
+                    "cuMemHostAlloc",
+                );
+                check(
+                    cuMemHostGetDevicePointer_v2(&mut dptr, p, 0),
+                    "cuMemHostGetDevicePointer",
+                );
+            }
             PinnedBuf {
                 ptr: p as *mut u8,
+                dev_ptr: dptr,
                 len,
+            }
+        }
+
+        /// Register an existing pageable `Vec<u8>` for zero-copy GPU PCIe access (UVA device map).
+        pub fn register_host_vec(&self, mut data: Vec<u8>) -> RegisteredHostBuf {
+            if data.is_empty() {
+                return RegisteredHostBuf {
+                    dev_ptr: 0,
+                    registered: false,
+                    data,
+                };
+            }
+            let mut dptr: CUdeviceptr = 0;
+            unsafe {
+                check(
+                    cuMemHostRegister_v2(
+                        data.as_mut_ptr() as *mut c_void,
+                        data.len(),
+                        CU_MEMHOSTREGISTER_DEVICEMAP,
+                    ),
+                    "cuMemHostRegister",
+                );
+                check(
+                    cuMemHostGetDevicePointer_v2(&mut dptr, data.as_mut_ptr() as *mut c_void, 0),
+                    "cuMemHostGetDevicePointer(registered)",
+                );
+            }
+            RegisteredHostBuf {
+                dev_ptr: dptr,
+                registered: true,
+                data,
             }
         }
 
@@ -676,6 +757,32 @@ mod imp {
             copy_bytes: usize,
             n_rows: usize,
         ) {
+            self.upload_strided_from_pinned_at(
+                dst,
+                0,
+                dst_row_bytes,
+                dst_col_off,
+                src,
+                src_row_bytes,
+                src_col_off,
+                copy_bytes,
+                n_rows,
+            );
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_strided_from_pinned_at(
+            &self,
+            dst: &Buf,
+            dst_base_off: usize,
+            dst_row_bytes: usize,
+            dst_col_off: usize,
+            src: &PinnedBuf,
+            src_row_bytes: usize,
+            src_col_off: usize,
+            copy_bytes: usize,
+            n_rows: usize,
+        ) {
             if n_rows == 0 || copy_bytes == 0 {
                 return;
             }
@@ -686,12 +793,12 @@ mod imp {
             );
             assert!(
                 dst_col_off + copy_bytes <= dst_row_bytes
-                    && n_rows * dst_row_bytes <= dst.len,
+                    && dst_base_off + n_rows * dst_row_bytes <= dst.len,
                 "upload_strided_from_pinned dst out of bounds"
             );
             for r in 0..n_rows {
                 let s_off = r * src_row_bytes + src_col_off;
-                let d_off = r * dst_row_bytes + dst_col_off;
+                let d_off = dst_base_off + r * dst_row_bytes + dst_col_off;
                 unsafe {
                     check(
                         cuMemcpyHtoDAsync_v2(
@@ -782,6 +889,23 @@ mod imp {
         pub fn zero_async(&self, dst: &Buf) {
             unsafe {
                 check(cuMemsetD8Async(dst.ptr, 0, dst.len, self.stream), "cuMemsetD8Async");
+            }
+        }
+
+        pub fn memset_u8_range_async(&self, dst: &Buf, off: usize, len: usize, val: u8) {
+            assert!(
+                off.checked_add(len).is_some_and(|end| end <= dst.len),
+                "memset_u8_range_async out of bounds: off={off} len={len} dst.len={}",
+                dst.len
+            );
+            if len == 0 {
+                return;
+            }
+            unsafe {
+                check(
+                    cuMemsetD8Async(dst.ptr + off as u64, val, len, self.stream),
+                    "cuMemsetD8Async(range)",
+                );
             }
         }
 
@@ -881,6 +1005,7 @@ mod imp {
     }
 
     pub struct PinnedBuf {
+        pub dev_ptr: u64,
         data: Vec<u8>,
     }
     impl PinnedBuf {
@@ -892,6 +1017,19 @@ mod imp {
         }
         pub fn as_mut_slice(&mut self) -> &mut [u8] {
             &mut self.data
+        }
+    }
+
+    pub struct RegisteredHostBuf {
+        pub dev_ptr: u64,
+        data: Vec<u8>,
+    }
+    impl RegisteredHostBuf {
+        pub fn len(&self) -> usize {
+            self.data.len()
+        }
+        pub fn as_slice(&self) -> &[u8] {
+            &self.data
         }
     }
 
@@ -955,7 +1093,10 @@ mod imp {
             }
         }
         pub fn pinned(&self, len: usize) -> PinnedBuf {
-            PinnedBuf { data: vec![0; len] }
+            PinnedBuf { dev_ptr: 0, data: vec![0; len] }
+        }
+        pub fn register_host_vec(&self, data: Vec<u8>) -> RegisteredHostBuf {
+            RegisteredHostBuf { dev_ptr: 0, data }
         }
         pub fn upload_at(&self, dst: &Buf, dst_off: usize, src: &[u8]) {
             assert!(
@@ -996,11 +1137,39 @@ mod imp {
             copy_bytes: usize,
             n_rows: usize,
         ) {
+            self.upload_strided_from_pinned_at(
+                dst,
+                0,
+                dst_row_bytes,
+                dst_col_off,
+                src,
+                src_row_bytes,
+                src_col_off,
+                copy_bytes,
+                n_rows,
+            );
+        }
+        #[allow(clippy::too_many_arguments)]
+        pub fn upload_strided_from_pinned_at(
+            &self,
+            dst: &Buf,
+            dst_base_off: usize,
+            dst_row_bytes: usize,
+            dst_col_off: usize,
+            src: &PinnedBuf,
+            src_row_bytes: usize,
+            src_col_off: usize,
+            copy_bytes: usize,
+            n_rows: usize,
+        ) {
             if n_rows == 0 || copy_bytes == 0 {
                 return;
             }
             assert!(src_col_off + copy_bytes <= src_row_bytes && n_rows * src_row_bytes <= src.data.len());
-            assert!(dst_col_off + copy_bytes <= dst_row_bytes && n_rows * dst_row_bytes <= dst.len);
+            assert!(
+                dst_col_off + copy_bytes <= dst_row_bytes
+                    && dst_base_off + n_rows * dst_row_bytes <= dst.len
+            );
         }
         pub fn download_at(&self, src: &Buf, src_off: usize, dst: &mut [u8]) {
             assert!(
@@ -1028,6 +1197,13 @@ mod imp {
             );
         }
         pub fn zero_async(&self, _dst: &Buf) {}
+        pub fn memset_u8_range_async(&self, dst: &Buf, off: usize, len: usize, _val: u8) {
+            assert!(
+                off.checked_add(len).is_some_and(|end| end <= dst.len),
+                "memset_u8_range_async out of bounds: off={off} len={len} dst.len={}",
+                dst.len
+            );
+        }
         pub fn launch<T>(&self, _name: &str, _ptrs: &DevPtrs, _args: &T, _grid: (usize, usize, usize), _block: usize) {}
         pub fn sync(&self) {}
         pub fn capture_graph(&self, _record: impl FnOnce()) -> CudaGraph {
@@ -1037,4 +1213,4 @@ mod imp {
 }
 
 #[allow(unused_imports)]
-pub use imp::{Buf, CudaGraph, Event, Gpu, PinnedBuf};
+pub use imp::{Buf, CudaGraph, Event, Gpu, PinnedBuf, RegisteredHostBuf};

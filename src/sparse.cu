@@ -142,46 +142,60 @@ extern "C" __global__ void k_page_summarize_wht2(DevPtrs D, PageSumWht2Args a) {
 
     const uint64_t k_base = kv4_full_off(s, 0u, g, a.cap, pos0);
     const uint64_t v_base = kv4_full_off(s, 1u, g, a.cap, pos0);
-    const uint64_t pg_idx = ((uint64_t)s * NKV + g) * a.max_pages + lp;
-    PageSkWht2*   dst_sk   = SK + pg_idx;
-    PageMeanWht4* dst_mean = MEAN + pg_idx;
+    // Optional 4-leader compact sketch routing via a.pad0 (0 = backwards-compat 8-leader identity):
+    // nibble `s` gives compact PageSkWht2 slot (0..7), or 0xF for follower slots (skip PageSkWht2).
+    const uint32_t sk_code = (a.pad0 == 0u) ? s : ((a.pad0 >> (s * 4u)) & 0xFu);
+    const bool write_sk    = (sk_code < 8u) && (a.sk_ptr != 0ull);
+    const bool write_mean  = (a.mean_ptr != 0ull);
+    if (!write_sk && !write_mean) return;
+
+    PageSkWht2*   dst_sk   = write_sk ? (SK + ((uint64_t)sk_code * NKV + g) * a.max_pages + lp) : nullptr;
+    PageMeanWht4* dst_mean = write_mean ? (MEAN + ((uint64_t)s * NKV + g) * a.max_pages + lp) : nullptr;
 
     const uint32_t sb_len = max(a.page_toks / WHT2_NSUB, 1u);
     float ksum = 0.0f;
 
-    // 8 sub-block WHT-2bit Lloyd-Max key sketches
-    for (uint32_t sb = 0u; sb < WHT2_NSUB; ++sb) {
-        const uint32_t t0 = sb * sb_len;
-        const uint32_t t1 = min(t0 + sb_len, eff_cnt);
-        if (t1 > t0) {
-            float sbs = 0.0f;
-            for (uint32_t t = t0; t < t1; ++t) {
-                sbs += kv4_unpack_elem(KV + k_base + (uint64_t)t * KV_ROW_ELEMS, tid);
+    if (write_sk) {
+        // 8 sub-block WHT-2bit Lloyd-Max key sketches
+        for (uint32_t sb = 0u; sb < WHT2_NSUB; ++sb) {
+            const uint32_t t0 = sb * sb_len;
+            const uint32_t t1 = min(t0 + sb_len, eff_cnt);
+            if (t1 > t0) {
+                float sbs = 0.0f;
+                for (uint32_t t = t0; t < t1; ++t) {
+                    sbs += kv4_unpack_elem(KV + k_base + (uint64_t)t * KV_ROW_ELEMS, tid);
+                }
+                ksum += sbs;
+                const float sb_mean = sbs / (float)(t1 - t0);
+                const float ss = warp_sum(sb_mean * sb_mean);
+                if (lane == 0) red4[sg] = ss;
+                __syncthreads();
+                const float tot_ss = red4[0] + red4[1] + red4[2] + red4[3];
+                __syncthreads();
+                const float rms = fmaxf(sqrtf(tot_ss * (1.0f / 128.0f)), 1e-7f);
+                const float u = sb_mean / rms;
+                const uint32_t q = (u >= -0.9815988f ? 1u : 0u)
+                                 + (u >=  0.0f       ? 1u : 0u)
+                                 + (u >=  0.9815988f ? 1u : 0u);
+                uint32_t w = q << ((tid & 15) * 2);
+                w |= __shfl_xor_sync(FULL_MASK, w, 1);
+                w |= __shfl_xor_sync(FULL_MASK, w, 2);
+                w |= __shfl_xor_sync(FULL_MASK, w, 4);
+                w |= __shfl_xor_sync(FULL_MASK, w, 8);
+                if ((tid & 15) == 0) dst_sk->k_sk[sb][tid >> 4] = w;
+                if (tid == 0) dst_sk->sc_sk[sb] = __half_as_ushort(__float2half(rms));
+            } else {
+                if ((tid & 15) == 0) dst_sk->k_sk[sb][tid >> 4] = 0u;
+                if (tid == 0) dst_sk->sc_sk[sb] = 0u;
             }
-            ksum += sbs;
-            const float sb_mean = sbs / (float)(t1 - t0);
-            const float ss = warp_sum(sb_mean * sb_mean);
-            if (lane == 0) red4[sg] = ss;
-            __syncthreads();
-            const float tot_ss = red4[0] + red4[1] + red4[2] + red4[3];
-            __syncthreads();
-            const float rms = fmaxf(sqrtf(tot_ss * (1.0f / 128.0f)), 1e-7f);
-            const float u = sb_mean / rms;
-            const uint32_t q = (u >= -0.9815988f ? 1u : 0u)
-                             + (u >=  0.0f       ? 1u : 0u)
-                             + (u >=  0.9815988f ? 1u : 0u);
-            uint32_t w = q << ((tid & 15) * 2);
-            w |= __shfl_xor_sync(FULL_MASK, w, 1);
-            w |= __shfl_xor_sync(FULL_MASK, w, 2);
-            w |= __shfl_xor_sync(FULL_MASK, w, 4);
-            w |= __shfl_xor_sync(FULL_MASK, w, 8);
-            if ((tid & 15) == 0) dst_sk->k_sk[sb][tid >> 4] = w;
-            if (tid == 0) dst_sk->sc_sk[sb] = __half_as_ushort(__float2half(rms));
-        } else {
-            if ((tid & 15) == 0) dst_sk->k_sk[sb][tid >> 4] = 0u;
-            if (tid == 0) dst_sk->sc_sk[sb] = 0u;
+        }
+    } else if (write_mean) {
+        for (uint32_t t = 0u; t < eff_cnt; ++t) {
+            ksum += kv4_unpack_elem(KV + k_base + (uint64_t)t * KV_ROW_ELEMS, tid);
         }
     }
+
+    if (!write_mean) return;
 
     // Page (k_mean4, v_mean4) WHT-4bit background centroids
     float vsum = 0.0f;
@@ -255,8 +269,9 @@ extern "C" __global__ void k_kvprep_wht4_dec(DevPtrs D, KvPrepDecWht4Args a) {
     float* CS         = (float*)D.cs;
     const uint32_t* ctr = (const uint32_t*)D.ctr;
 
-    const uint32_t pos = (a.flags & 2u) ? ctr[0] : a.pos;
-    const float    tau = (a.flags & 2u) ? __uint_as_float(ctr[6]) : a.tau;
+    const uint32_t pos  = (a.flags & 2u) ? ctr[0] : a.pos;
+    const float    tau  = (a.flags & 2u) ? __uint_as_float(ctr[6]) : a.tau;
+    const uint32_t wpos = (a.flags & 4u) ? (pos - ctr[8]) : pos;
 
     const uint32_t g = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -337,8 +352,8 @@ extern "C" __global__ void k_kvprep_wht4_dec(DevPtrs D, KvPrepDecWht4Args a) {
     const float vf = rsqrtf(tot[4] / (float)HD + 1e-6f);
     const float krot = wht128_tg(kx * kf * rsign, tid, sg, lane, wsh);
     const float vrot = wht128_tg(vx * vf * rsign, tid, sg, lane, wsh);
-    kv4_pack_store(krot, KV + kv4_full_off(a.slot_idx, 0u, g, a.cap, pos), !ro_state, tid, sg, lane, wred);
-    kv4_pack_store(vrot, KV + kv4_full_off(a.slot_idx, 1u, g, a.cap, pos), !ro_state, tid, sg, lane, wred);
+    kv4_pack_store(krot, KV + kv4_full_off(a.slot_idx, 0u, g, a.cap, wpos), !ro_state, tid, sg, lane, wred);
+    kv4_pack_store(vrot, KV + kv4_full_off(a.slot_idx, 1u, g, a.cap, wpos), !ro_state, tid, sg, lane, wred);
 }
 
 // -----------------------------------------------------------------------------
@@ -1099,10 +1114,10 @@ extern "C" __global__ void k_score_chunk_pages_wht2(DevPtrs D, ScoreChunkWht2Arg
         const PageSkWht2* sm = SK + head_sk_base + p;
         const float sc = half_bits_to_f32(sm->sc_sk[sb]);
         float best_s = SPARSE_NEG_INF;
+        float4 kv[8];
         if (sc > 0.0f) {
             const uint2 w2 = *(const uint2*)(sm->k_sk[sb] + pp * 2);
             const uint32_t ws[2] = { w2.x, w2.y };
-            float4 kv[8];
             #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const uint32_t u = ws[i];
@@ -1111,8 +1126,12 @@ extern "C" __global__ void k_score_chunk_pages_wht2(DevPtrs D, ScoreChunkWht2Arg
                 kv[i * 4 + 2] = make_float4(lm2_deq((u >> 16) & 3u), lm2_deq((u >> 18) & 3u), lm2_deq((u >> 20) & 3u), lm2_deq((u >> 22) & 3u));
                 kv[i * 4 + 3] = make_float4(lm2_deq((u >> 24) & 3u), lm2_deq((u >> 26) & 3u), lm2_deq((u >> 28) & 3u), lm2_deq((u >> 30) & 3u));
             }
-            for (uint32_t qt = 0u; qt < nt; ++qt) {
-                float acc[3] = {0.0f, 0.0f, 0.0f};
+        }
+        // Keep all 32 warp lanes convergent across __shfl_xor_sync(FULL_MASK, ...) even on partial
+        // final chunk pages where trailing sub-blocks have sc == 0.0f.
+        for (uint32_t qt = 0u; qt < nt; ++qt) {
+            float acc[3] = {0.0f, 0.0f, 0.0f};
+            if (sc > 0.0f) {
                 #pragma unroll
                 for (int h = 0; h < 3; ++h) {
                     const __half2* qp2 = (const __half2*)(&qs_h[qt][h][pp * 32]);
@@ -1125,13 +1144,13 @@ extern "C" __global__ void k_score_chunk_pages_wht2(DevPtrs D, ScoreChunkWht2Arg
                     }
                     acc[h] = a_h;
                 }
-                #pragma unroll
-                for (int h = 0; h < 3; ++h) {
-                    float s = acc[h];
-                    s += __shfl_xor_sync(FULL_MASK, s, 1);
-                    s += __shfl_xor_sync(FULL_MASK, s, 2);
-                    best_s = fmaxf(best_s, s * sc - sinks[qt][h]);
-                }
+            }
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                float s = acc[h];
+                s += __shfl_xor_sync(FULL_MASK, s, 1);
+                s += __shfl_xor_sync(FULL_MASK, s, 2);
+                if (sc > 0.0f) best_s = fmaxf(best_s, s * sc - sinks[qt][h]);
             }
         }
         const float page_s = warp_max(best_s);
@@ -1409,13 +1428,865 @@ extern "C" __global__ void k_attn_sparse_wht2_chunk(DevPtrs D, SparseChunkAttnAr
     }
 }
 
-static_assert(sizeof(PageSkWht2)          == 272, "PageSkWht2 ABI");
-static_assert(sizeof(PageMeanWht4)        == 144, "PageMeanWht4 ABI");
-static_assert(sizeof(PageSumWht2Args)     == 48,  "PageSumWht2Args ABI");
-static_assert(sizeof(KvPrepDecWht4Args)   == 64,  "KvPrepDecWht4Args ABI");
-static_assert(sizeof(ScoreWht2Args)       == 80,  "ScoreWht2Args ABI");
-static_assert(sizeof(SparseAttnWht2Args)  == 88,  "SparseAttnWht2Args ABI");
-static_assert(sizeof(ScoreChunkWht2Args)  == 72,  "ScoreChunkWht2Args ABI");
-static_assert(sizeof(SparseChunkAttnArgs) == 96,  "SparseChunkAttnArgs ABI");
+// -----------------------------------------------------------------------------
+// 6. Tier-2 Host-RAM Paged-KV Slab Cache + In-Graph PCIe Gather (MFlashKV-Style)
+//
+// Clean-room CUDA implementation inspired by MiniMax-M4 MFlashKV and Zack Frank's
+// MFlashKV v2 (inkling-llama-hive, Dec 2026: 4-leader cross-pass sharing, host-RAM
+// paged-KV slab, unbroken CUDA Graph replay, and asymmetric 3-bit far-V compression),
+// stacked underneath inky-lambda's Tier-1 Macro-RAG Router v2 over pre-compiled `.ikv`
+// chunks with ZERO recompilation.
+
+struct PagedChunkDesc {
+    uint64_t kv_base_ptr;    // GPU-accessible pinned/registered host ptr to chunk's kv_full
+    uint64_t v_u3_base_ptr;  // Optional GPU-accessible host ptr to planar 3-bit far-V (0 if WHT-KV4)
+    uint32_t n_tokens;       // Exact token count of this chunk in kv_full
+    uint32_t n_pages;        // ceil(n_tokens / page_toks)
+};
+
+struct SlabMetaHdr {
+    uint32_t page_to_slab_off;   // int32[64 * max_pages]   (-1 = not resident)
+    uint32_t slab_to_page_off;   // int32[64 * slab_pages]  (-1 = empty slot)
+    uint32_t slab_stamp_off;     // uint32[64 * slab_pages] (LRU timestamp, 0 = empty)
+    uint32_t slab_clock_off;     // uint32[64]              (monotonic per-stream clock)
+    uint32_t resolved_slab_off;  // uint32[NKV * 128]       (resolved slab_slot for active topk)
+    uint32_t miss_lp_off;        // uint32[NKV * 128]       (missed logical page IDs)
+    uint32_t miss_slab_off;      // uint32[NKV * 128]       (target slab_slot for each miss)
+    uint32_t miss_cnt_off;       // uint32[NKV]             (number of misses per KV head)
+    uint32_t stats_off;          // uint64[4]: [hits, misses, gather_toks, gather_bytes]
+    uint32_t pad[7];
+};
+
+struct SlabPlanArgs {
+    uint64_t slab_meta_ptr;
+    uint64_t aux_ptr;
+    uint32_t slot_idx;
+    uint32_t max_pages;
+    uint32_t slab_pages;
+    uint32_t topk_off;
+    uint32_t topk_cnt_off;
+    uint32_t sub_idx;
+    uint32_t pad0;
+    uint32_t pad1;
+};
+
+struct SlabGatherArgs {
+    uint64_t slab_kv_ptr;
+    uint64_t slab_meta_ptr;
+    uint64_t chunk_descs_ptr;
+    uint64_t page_meta_ptr;
+    uint32_t slot_idx;
+    uint32_t slab_pages;
+    uint32_t page_toks;
+    uint32_t far_v_u3;
+};
+
+struct SparseAttnPagedArgs {
+    uint64_t mean_ptr;
+    uint64_t aux_ptr;
+    uint64_t slab_kv_ptr;
+    uint64_t slab_meta_ptr;
+    uint64_t page_meta_ptr;
+    uint32_t pos, cap, slot_idx, page_toks;
+    uint32_t nfar, max_pages, mask_words, nsplit;
+    uint32_t slab_pages, local_pos_base, hdr_len, use_centroids;
+    uint32_t q_off, r_off, sink_off, part_off;
+    uint32_t relbias_w, topk_off, topk_cnt_off, ret_mask_off;
+    uint32_t pad0, pad1;
+};
+
+struct SparseChunkAttnPagedArgs {
+    uint64_t mean_ptr;
+    uint64_t aux_ptr;
+    uint64_t slab_kv_ptr;
+    uint64_t slab_meta_ptr;
+    uint64_t page_meta_ptr;
+    uint32_t t_off, t_cnt, p0, cap;
+    uint32_t slot_idx, page_toks, nfar, max_pages;
+    uint32_t mask_words, slab_pages, local_pos_base, hdr_len;
+    uint32_t sub_idx, qp_off, rp_off, sink_off;
+    uint32_t gate_off, out_off, relbias_w, topk_off;
+    uint32_t topk_cnt_off, ret_mask_off, use_centroids, pad0;
+};
+
+// Grid: (NKV, 1, 1), block: 128 threads (4 warps).
+// Exact SMEM LRU slab cache planner: guarantees zero live-page eviction, runs 100% on GPU
+// inside the CUDA Graph, and outputs compact miss lists for parallel PCIe gather.
+extern "C" __global__ void k_slab_plan(DevPtrs D, SlabPlanArgs a) {
+    __shared__ uint32_t s_stamp[512];
+    __shared__ uint32_t s_miss_ri[128];
+    __shared__ uint32_t s_miss_lp[128];
+    __shared__ uint32_t s_n_miss;
+    __shared__ uint32_t s_step;
+    __shared__ uint32_t s_wmin_val[4];
+    __shared__ uint32_t s_wmin_idx[4];
+
+    uint32_t* META       = (uint32_t*)a.slab_meta_ptr;
+    const SlabMetaHdr* H = (const SlabMetaHdr*)META;
+    const uint32_t* AUX  = (const uint32_t*)a.aux_ptr;
+
+    const uint32_t g   = blockIdx.x;
+    const uint32_t st  = a.slot_idx * NKV + g;
+    const uint32_t bg  = a.sub_idx * NKV + g;
+    const uint32_t S   = min(a.slab_pages, 512u);
+    const int tid      = threadIdx.x;
+    const int sg       = tid >> 5;
+    const int lane     = tid & 31;
+
+    int32_t*  page_to_slab  = (int32_t*)(META + H->page_to_slab_off) + (uint64_t)st * a.max_pages;
+    int32_t*  slab_to_page  = (int32_t*)(META + H->slab_to_page_off) + (uint64_t)st * S;
+    uint32_t* slab_stamp    = (META + H->slab_stamp_off) + (uint64_t)st * S;
+    uint32_t* slab_clock    = (META + H->slab_clock_off) + st;
+    uint32_t* resolved_slab = (META + H->resolved_slab_off) + (uint64_t)g * 128u;
+    uint32_t* miss_lp       = (META + H->miss_lp_off) + (uint64_t)g * 128u;
+    uint32_t* miss_slab     = (META + H->miss_slab_off) + (uint64_t)g * 128u;
+    uint32_t* miss_cnt      = (META + H->miss_cnt_off) + g;
+    unsigned long long* stats = (unsigned long long*)(META + H->stats_off);
+
+    const uint32_t topk_cnt = min(AUX[a.topk_cnt_off + bg], 128u);
+    const uint32_t* topk_idx = AUX + a.topk_off + (uint64_t)bg * 128u;
+
+    if (tid == 0) {
+        s_step = (*slab_clock) + 1u;
+        *slab_clock = s_step;
+        s_n_miss = 0u;
+    }
+    for (uint32_t i = tid; i < S; i += 128u) {
+        s_stamp[i] = slab_stamp[i];
+    }
+    __syncthreads();
+    const uint32_t step = s_step;
+
+    // Phase 1: Pin all warm hits with current `step` so they cannot be evicted by misses in this batch.
+    if ((uint32_t)tid < topk_cnt) {
+        const uint32_t lp = topk_idx[tid];
+        const int32_t slot = page_to_slab[lp];
+        if (slot >= 0) {
+            s_stamp[slot] = step;
+            slab_stamp[slot] = step;
+            resolved_slab[tid] = (uint32_t)slot;
+        } else {
+            const uint32_t mi = atomicAdd(&s_n_miss, 1u);
+            s_miss_ri[mi] = (uint32_t)tid;
+            s_miss_lp[mi] = lp;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t n_miss = s_n_miss;
+    if (tid == 0) {
+        *miss_cnt = n_miss;
+        atomicAdd(&stats[0], (unsigned long long)(topk_cnt - n_miss));
+        atomicAdd(&stats[1], (unsigned long long)n_miss);
+    }
+
+    // Phase 2: Exact LRU victim allocation for each miss (empty slots have stamp==0 and fill first).
+    for (uint32_t mi = 0u; mi < n_miss; ++mi) {
+        uint32_t best_v = 0xFFFFFFFFu;
+        uint32_t best_i = 0u;
+        for (uint32_t i = tid; i < S; i += 128u) {
+            uint32_t v = s_stamp[i];
+            if (v == step) v = 0xFFFFFFFFu;
+            if (v < best_v || (v == best_v && i < best_i)) {
+                best_v = v;
+                best_i = i;
+            }
+        }
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            const uint32_t ov = __shfl_xor_sync(FULL_MASK, best_v, off);
+            const uint32_t oi = __shfl_xor_sync(FULL_MASK, best_i, off);
+            if (ov < best_v || (ov == best_v && oi < best_i)) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wmin_val[sg] = best_v;
+            s_wmin_idx[sg] = best_i;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t gv = s_wmin_val[0], gi = s_wmin_idx[0];
+            for (int w = 1; w < 4; ++w) {
+                if (s_wmin_val[w] < gv || (s_wmin_val[w] == gv && s_wmin_idx[w] < gi)) {
+                    gv = s_wmin_val[w];
+                    gi = s_wmin_idx[w];
+                }
+            }
+            const uint32_t ri = s_miss_ri[mi];
+            const uint32_t lp = s_miss_lp[mi];
+            const int32_t old_lp = slab_to_page[gi];
+            if (old_lp >= 0) {
+                page_to_slab[(uint32_t)old_lp] = -1;
+            }
+            slab_to_page[gi] = (int32_t)lp;
+            page_to_slab[lp] = (int32_t)gi;
+            s_stamp[gi]      = step;
+            slab_stamp[gi]   = step;
+            resolved_slab[ri] = gi;
+            miss_lp[mi]       = lp;
+            miss_slab[mi]     = gi;
+        }
+        __syncthreads();
+    }
+}
+
+// Grid: (top_k, NKV, 1), block: 128 threads (4 warps).
+// Coalesced GPU-direct PCIe page-fault gather from pinned/registered host `.ikv` chunks into
+// `vram_slab`. Supports both untouched WHT-KV4 V and asymmetric planar 3-bit far-V (`far_v_u3`)
+// expanded bit-exact into WHT-KV4 slab rows via SMEM.
+extern "C" __global__ void k_slab_gather_wht4(DevPtrs D, SlabGatherArgs a) {
+    __shared__ uint32_t s_vrow[128 * KV_ROW_ELEMS]; // 8,704 B for coalesced 3-bit V expansion
+
+    uint32_t* META                 = (uint32_t*)a.slab_meta_ptr;
+    const SlabMetaHdr* H           = (const SlabMetaHdr*)META;
+    const PagedChunkDesc* CHUNKS   = (const PagedChunkDesc*)a.chunk_descs_ptr;
+    const uint32_t* PAGE_META      = (const uint32_t*)a.page_meta_ptr;
+
+    const uint32_t mi = blockIdx.x;
+    const uint32_t g  = blockIdx.y;
+    const uint32_t n_miss = (META + H->miss_cnt_off)[g];
+    if (mi >= n_miss) return;
+
+    const int tid = threadIdx.x;
+    const uint32_t lp        = (META + H->miss_lp_off)[(uint64_t)g * 128u + mi];
+    const uint32_t slab_slot = (META + H->miss_slab_off)[(uint64_t)g * 128u + mi];
+    const uint32_t pmeta     = PAGE_META[lp];
+    const uint32_t chunk_idx  = pmeta >> 20;
+    const uint32_t local_page = (pmeta >> 8) & 0xFFFu;
+    const uint32_t valid_toks = pmeta & 0xFFu;
+
+    const PagedChunkDesc cd = CHUNKS[chunk_idx];
+    const bool use_u3 = (a.far_v_u3 != 0u) && (cd.v_u3_base_ptr != 0ull) && (a.page_toks == 128u);
+
+    if (tid == 0) {
+        unsigned long long* stats = (unsigned long long*)(META + H->stats_off);
+        atomicAdd(&stats[2], (unsigned long long)valid_toks);
+        const uint64_t k_bytes = (uint64_t)valid_toks * 68ull;
+        const uint64_t v_bytes = use_u3 ? ((uint64_t)valid_toks * 50ull) : ((uint64_t)valid_toks * 68ull);
+        atomicAdd(&stats[3], (unsigned long long)(k_bytes + v_bytes));
+    }
+
+    const uint32_t* SRC_KV = (const uint32_t*)cd.kv_base_ptr;
+    uint32_t* DST_SLAB     = (uint32_t*)a.slab_kv_ptr;
+    const uint32_t slab_cap = a.slab_pages * a.page_toks;
+    const uint32_t n_u32    = valid_toks * KV_ROW_ELEMS;
+
+    // 1. Copy K (always untouched WHT-KV4: 128-byte warp-coalesced PCIe reads -> VRAM)
+    const uint64_t src_k_off = kv4_full_off(a.slot_idx, 0u, g, cd.n_tokens, local_page * a.page_toks);
+    const uint64_t dst_k_off = kv4_full_off(a.slot_idx, 0u, g, slab_cap, slab_slot * a.page_toks);
+    for (uint32_t i = (uint32_t)tid; i < n_u32; i += 128u) {
+        DST_SLAB[dst_k_off + i] = SRC_KV[src_k_off + i];
+    }
+
+    // 2. Copy V (either untouched WHT-KV4, or planar 3-bit far-V expanded bit-exact into WHT-KV4!)
+    const uint64_t dst_v_off = kv4_full_off(a.slot_idx, 1u, g, slab_cap, slab_slot * a.page_toks);
+    if (!use_u3) {
+        const uint64_t src_v_off = kv4_full_off(a.slot_idx, 1u, g, cd.n_tokens, local_page * a.page_toks);
+        for (uint32_t i = (uint32_t)tid; i < n_u32; i += 128u) {
+            DST_SLAB[dst_v_off + i] = SRC_KV[src_v_off + i];
+        }
+    } else {
+        // Planar 3-bit V page layout (6,400 B = 1,600 uint32):
+        //   [0 .. 1536): 12 word planes x 128 tokens (coalesced across tid=0..127!)
+        //   [1536 .. 1600): 128 FP16 scales (256 B)
+        const uint64_t page_lin = ((uint64_t)a.slot_idx * NKV + g) * cd.n_pages + local_page;
+        const uint32_t* v_u3 = (const uint32_t*)cd.v_u3_base_ptr + page_lin * 1600ull;
+        if ((uint32_t)tid < valid_toks) {
+            uint32_t cw[12];
+            #pragma unroll
+            for (int w = 0; w < 12; ++w) {
+                cw[w] = v_u3[(uint32_t)w * 128u + (uint32_t)tid];
+            }
+            const uint16_t sc_h = ((const uint16_t*)(v_u3 + 12u * 128u))[tid];
+            const float sc4 = half_bits_to_f32(sc_h) * 0.5f;
+            uint32_t* out_row = s_vrow + (uint32_t)tid * KV_ROW_ELEMS;
+            #pragma unroll
+            for (int g4 = 0; g4 < 4; ++g4) {
+                const uint32_t ws[3] = { cw[g4 * 3 + 0], cw[g4 * 3 + 1], cw[g4 * 3 + 2] };
+                #pragma unroll
+                for (int r = 0; r < 4; ++r) {
+                    uint32_t nib_w = 0u;
+                    #pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        const uint32_t d  = (uint32_t)(r * 8 + j);
+                        const uint32_t b  = d * 3u;
+                        const uint32_t wi = b >> 5;
+                        const uint32_t bo = b & 31u;
+                        uint32_t q = (ws[wi] >> bo) & 7u;
+                        if (bo > 29u) q |= (ws[wi + 1u] << (32u - bo)) & 7u;
+                        const uint32_t nib = (q << 1) | 1u; // maps q in 0..7 -> {1,3,5,7,9,11,13,15}
+                        nib_w |= nib << (j * 4u);
+                    }
+                    out_row[g4 * 4 + r] = nib_w;
+                }
+            }
+            out_row[16] = __float_as_uint(sc4);
+        }
+        __syncthreads();
+        for (uint32_t i = (uint32_t)tid; i < n_u32; i += 128u) {
+            DST_SLAB[dst_v_off + i] = s_vrow[i];
+        }
+    }
+}
+
+// Grid: (nsplit, NKV, 1), block: 128 threads (4 warps).
+// Split-K sparse decode attention over [local_kv (pinned header + tail + query + gen) |
+// vram_slab (LRU-cached far pages from host RAM) | optional PageMeanWht4 background centroids].
+extern "C" __global__ void k_attn_sparse_wht2_paged(DevPtrs D, SparseAttnPagedArgs a) {
+    __shared__ float4 qs4[3][HD / 4];
+    __shared__ float  rs[3][NREL];
+    __shared__ float  ms_[4][3], ls_[4][3];
+    __shared__ float4 os_[4][3][32];
+
+    const uint8_t* PB        = (const uint8_t*)D.pb;
+    float* A                 = (float*)D.act;
+    const uint32_t* LOCAL_KV = (const uint32_t*)D.kv;
+    const uint32_t* SLAB_KV  = (const uint32_t*)a.slab_kv_ptr;
+    const uint32_t* META     = (const uint32_t*)a.slab_meta_ptr;
+    const SlabMetaHdr* H     = (const SlabMetaHdr*)META;
+    const uint32_t* PAGE_META = (const uint32_t*)a.page_meta_ptr;
+    const PageMeanWht4* MEAN = (const PageMeanWht4*)a.mean_ptr;
+    const uint32_t* AUX      = (const uint32_t*)a.aux_ptr;
+
+    const uint32_t sp = blockIdx.x, g = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int sg   = tid >> 5;
+    const int lane = tid & 31;
+
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        ((float*)qs4[h])[tid] = A[a.q_off + (g * 3u + h) * HD + tid];
+    }
+    if (tid < 48) {
+        const uint32_t h = tid / 16, i = tid % 16, Hq = g * 3u + h;
+        rs[h][i] = A[a.r_off + Hq * NREL + i];
+    }
+    float sink[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) sink[h] = A[a.sink_off + g * 3u + h];
+    __syncthreads();
+
+    const float* relb = (const float*)(PB + a.relbias_w);
+    const uint32_t pos_logical = (a.pad0 & 1u) ? ((const uint32_t*)D.ctr)[0] : a.pos;
+    const uint32_t local_pos   = (pos_logical >= a.local_pos_base) ? (pos_logical - a.local_pos_base) : 0u;
+    const uint32_t n_local     = min(local_pos + 1u, a.cap);
+    const uint32_t topk_cnt    = AUX[a.topk_cnt_off + g];
+    const uint32_t* topk_idx   = AUX + a.topk_off + (uint64_t)g * 128u;
+    const uint32_t* ret_mask   = AUX + a.ret_mask_off + (uint64_t)g * a.mask_words;
+    const uint32_t* resolved   = (META + H->resolved_slab_off) + (uint64_t)g * 128u;
+    const uint64_t head_mean_base = ((uint64_t)a.slot_idx * NKV + g) * a.max_pages;
+
+    const int kk = lane / 4, pp = lane % 4;
+    float m[3] = {SPARSE_NEG_INF, SPARSE_NEG_INF, SPARSE_NEG_INF};
+    float l[3] = {0.0f, 0.0f, 0.0f};
+    float4 o[3] = { make_float4(0,0,0,0), make_float4(0,0,0,0), make_float4(0,0,0,0) };
+    float4 rl[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) rl[h] = *(const float4*)(&rs[h][pp * 4]);
+
+    // ---- Pass 1: Local VRAM Window [0 .. local_pos] (pinned header + tail + query + gen) ----
+    if (n_local > 0u) {
+        const uint64_t k_base = kv4_full_off(a.slot_idx, 0u, g, a.cap, 0u);
+        const uint64_t v_base = kv4_full_off(a.slot_idx, 1u, g, a.cap, 0u);
+        for (uint32_t jb = sp * 32u + sg * 8u; jb < n_local; jb += a.nsplit * 32u) {
+            const uint32_t j = jb + kk;
+            const bool valid = j < n_local;
+            const uint32_t p = min(j, n_local - 1u);
+            float acc[3] = {0.0f, 0.0f, 0.0f};
+            if (valid) {
+                kv4_dot_k32(LOCAL_KV + k_base + (uint64_t)p * KV_ROW_ELEMS, pp, qs4, acc);
+                if (p >= a.hdr_len) {
+                    const uint32_t d = local_pos - p;
+                    if (d < EXT) {
+                        const float4 bb = *(const float4*)(relb + d * NREL + pp * 4);
+                        #pragma unroll
+                        for (int h = 0; h < 3; ++h) acc[h] += dot4(rl[h], bb);
+                    }
+                }
+            }
+            float pr[3];
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                float t = acc[h];
+                t += __shfl_xor_sync(FULL_MASK, t, 1);
+                t += __shfl_xor_sync(FULL_MASK, t, 2);
+                t = valid ? (t - sink[h]) : SPARSE_NEG_INF;
+                const float blk_mx = warp_max(t);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = fmaxf(m[h], blk_mx);
+                    const float sc = (m[h] > SPARSE_NEG_THR) ? __expf(m[h] - mx) : 0.0f;
+                    pr[h] = valid ? __expf(t - mx) : 0.0f;
+                    l[h]  = l[h] * sc + warp_sum(pr[h]) * 0.25f;
+                    m[h]  = mx;
+                    o[h].x *= sc; o[h].y *= sc; o[h].z *= sc; o[h].w *= sc;
+                } else {
+                    pr[h] = 0.0f;
+                }
+            }
+            for (int q2 = 0; q2 < 8; ++q2) {
+                const uint32_t jq = jb + q2;
+                if (jq >= n_local) break;
+                const float4 v = kv4_load_v4(LOCAL_KV + v_base + (uint64_t)jq * KV_ROW_ELEMS, lane);
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    const float pw = __shfl_sync(FULL_MASK, pr[h], q2 * 4);
+                    o[h].x += pw * v.x; o[h].y += pw * v.y; o[h].z += pw * v.z; o[h].w += pw * v.w;
+                }
+            }
+        }
+    }
+
+    // ---- Pass 2: Top-K Retrieved Far Pages from VRAM Slab (exact per-page valid_toks!) ----
+    if (a.nfar > 0u && topk_cnt > 0u) {
+        const uint32_t slab_cap = a.slab_pages * a.page_toks;
+        const uint64_t k_base = kv4_full_off(a.slot_idx, 0u, g, slab_cap, 0u);
+        const uint64_t v_base = kv4_full_off(a.slot_idx, 1u, g, slab_cap, 0u);
+        for (uint32_t ri = sp; ri < topk_cnt; ri += a.nsplit) {
+            const uint32_t lp = topk_idx[ri];
+            const uint32_t slab_slot = resolved[ri];
+            const uint32_t valid_toks = PAGE_META[lp] & 0xFFu;
+            const uint32_t p0 = slab_slot * a.page_toks;
+            for (uint32_t jb = sg * 8u; jb < valid_toks; jb += 32u) {
+                const uint32_t boff = jb + kk;
+                const bool valid = boff < valid_toks;
+                float acc[3] = {0.0f, 0.0f, 0.0f};
+                if (valid) {
+                    kv4_dot_k32(SLAB_KV + k_base + (uint64_t)(p0 + boff) * KV_ROW_ELEMS, pp, qs4, acc);
+                }
+                float pr[3];
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    float t = acc[h];
+                    t += __shfl_xor_sync(FULL_MASK, t, 1);
+                    t += __shfl_xor_sync(FULL_MASK, t, 2);
+                    t = valid ? (t - sink[h]) : SPARSE_NEG_INF;
+                    const float blk_mx = warp_max(t);
+                    if (blk_mx > SPARSE_NEG_THR) {
+                        const float mx = fmaxf(m[h], blk_mx);
+                        const float sc = (m[h] > SPARSE_NEG_THR) ? __expf(m[h] - mx) : 0.0f;
+                        pr[h] = valid ? __expf(t - mx) : 0.0f;
+                        l[h]  = l[h] * sc + warp_sum(pr[h]) * 0.25f;
+                        m[h]  = mx;
+                        o[h].x *= sc; o[h].y *= sc; o[h].z *= sc; o[h].w *= sc;
+                    } else {
+                        pr[h] = 0.0f;
+                    }
+                }
+                for (int q2 = 0; q2 < 8; ++q2) {
+                    const uint32_t bo = jb + q2;
+                    if (bo >= valid_toks) break;
+                    const float4 v = kv4_load_v4(SLAB_KV + v_base + (uint64_t)(p0 + bo) * KV_ROW_ELEMS, lane);
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        const float pw = __shfl_sync(FULL_MASK, pr[h], q2 * 4);
+                        o[h].x += pw * v.x; o[h].y += pw * v.y; o[h].z += pw * v.z; o[h].w += pw * v.w;
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- Pass 3: Non-Retrieved Far Pages' Background Centroids ----
+    if (a.use_centroids != 0u && a.mean_ptr != 0ull && a.nfar > 0u) {
+        const uint32_t p_per_sp = (a.nfar + a.nsplit - 1u) / a.nsplit;
+        const uint32_t lp0 = sp * p_per_sp;
+        const uint32_t lp1 = min(a.nfar, lp0 + p_per_sp);
+        for (uint32_t lb = lp0 + sg * 8u; lb < lp1; lb += 32u) {
+            const uint32_t lp = lb + kk;
+            bool valid = (lp < lp1);
+            if (valid) {
+                const bool in_ret = ((ret_mask[lp >> 5] >> (lp & 31u)) & 1u) != 0u;
+                if (in_ret) valid = false;
+            }
+            float acc[3] = {0.0f, 0.0f, 0.0f};
+            float log_cnt = 0.0f, sc_vm = 0.0f;
+            if (valid) {
+                const PageMeanWht4* sm2 = MEAN + head_mean_base + lp;
+                const float sc_km = half_bits_to_f32(sm2->sc_kmean);
+                const uint4 w4 = *(const uint4*)(sm2->k_mean4 + pp * 4);
+                const uint32_t ws[4] = { w4.x, w4.y, w4.z, w4.w };
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t u = ws[i];
+                    const float4 k0 = make_float4(
+                        (float)((int)( u        & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >>  4) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >>  8) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >> 12) & 0xFu) - 8) * sc_km
+                    );
+                    const float4 k1 = make_float4(
+                        (float)((int)((u >> 16) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >> 20) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >> 24) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >> 28) & 0xFu) - 8) * sc_km
+                    );
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        acc[h] += dot4(qs4[h][pp * 8 + i * 2 + 0], k0)
+                                + dot4(qs4[h][pp * 8 + i * 2 + 1], k1);
+                    }
+                }
+                log_cnt = logf((float)max(sm2->count, 1u));
+                sc_vm   = half_bits_to_f32(sm2->sc_vmean);
+            }
+            float pr[3];
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                float t = acc[h];
+                t += __shfl_xor_sync(FULL_MASK, t, 1);
+                t += __shfl_xor_sync(FULL_MASK, t, 2);
+                t = valid ? (t + log_cnt - sink[h]) : SPARSE_NEG_INF;
+                const float blk_mx = warp_max(t);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = fmaxf(m[h], blk_mx);
+                    const float sc = (m[h] > SPARSE_NEG_THR) ? __expf(m[h] - mx) : 0.0f;
+                    const float p_un = valid ? __expf(t - mx) : 0.0f;
+                    pr[h] = p_un * sc_vm;
+                    l[h]  = l[h] * sc + warp_sum(p_un) * 0.25f;
+                    m[h]  = mx;
+                    o[h].x *= sc; o[h].y *= sc; o[h].z *= sc; o[h].w *= sc;
+                } else {
+                    pr[h] = 0.0f;
+                }
+            }
+            const uint32_t vflag = (valid && (pr[0] != 0.0f || pr[1] != 0.0f || pr[2] != 0.0f)) ? 1u : 0u;
+            for (int q2 = 0; q2 < 8; ++q2) {
+                if (__shfl_sync(FULL_MASK, vflag, q2 * 4) == 0u) continue;
+                const uint32_t qlp = __shfl_sync(FULL_MASK, lp, q2 * 4);
+                const PageMeanWht4* sm2 = MEAN + head_mean_base + qlp;
+                const uint32_t w = sm2->v_mean4[lane >> 1] >> ((lane & 1) * 16);
+                const float4 v = make_float4(
+                    (float)((int)( w        & 0xFu) - 8),
+                    (float)((int)((w >>  4) & 0xFu) - 8),
+                    (float)((int)((w >>  8) & 0xFu) - 8),
+                    (float)((int)((w >> 12) & 0xFu) - 8)
+                );
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    const float pw = __shfl_sync(FULL_MASK, pr[h], q2 * 4);
+                    o[h].x += pw * v.x; o[h].y += pw * v.y; o[h].z += pw * v.z; o[h].w += pw * v.w;
+                }
+            }
+        }
+    }
+
+    // Cross-warp merge -> write split partial into ar.part for k_attn_combine
+    if (lane == 0) {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
+    }
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) os_[sg][h][lane] = o[h];
+    __syncthreads();
+
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        float M = NEG_SENTINEL;
+        #pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2) {
+            if (ms_[s2][h] > SPARSE_NEG_THR) M = fmaxf(M, ms_[s2][h]);
+        }
+        float L = 0.0f, O = 0.0f;
+        #pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2) {
+            if (ms_[s2][h] > SPARSE_NEG_THR) {
+                const float w = __expf(ms_[s2][h] - M);
+                L += w * ls_[s2][h];
+                O += w * ((const float*)os_[s2][h])[tid];
+            }
+        }
+        float* P = A + a.part_off + ((g * 3u + h) * a.nsplit + sp) * (HD + 2);
+        if (tid == 0) { P[0] = M; P[1] = L; }
+        P[2 + tid] = O;
+    }
+}
+
+// Grid: (t_cnt, NKV, 1), block: 128 threads.
+// Sub-block batched prefill sparse attention over [local_kv | vram_slab | optional PageMeanWht4].
+extern "C" __global__ void k_attn_sparse_wht2_chunk_paged(DevPtrs D, SparseChunkAttnPagedArgs a) {
+    __shared__ float4 qs4[3][HD / 4];
+    __shared__ float  rs[3][NREL];
+    __shared__ float  ms_[4][3], ls_[4][3];
+    __shared__ float4 os_[4][3][32];
+    __shared__ float  wsh[HD];
+
+    const uint8_t* PB         = (const uint8_t*)D.pb;
+    float* A                  = (float*)D.act;
+    const uint32_t* LOCAL_KV  = (const uint32_t*)D.kv;
+    const uint32_t* SLAB_KV   = (const uint32_t*)a.slab_kv_ptr;
+    const uint32_t* META      = (const uint32_t*)a.slab_meta_ptr;
+    const SlabMetaHdr* H      = (const SlabMetaHdr*)META;
+    const uint32_t* PAGE_META = (const uint32_t*)a.page_meta_ptr;
+    const PageMeanWht4* MEAN  = (const PageMeanWht4*)a.mean_ptr;
+    const uint32_t* AUX       = (const uint32_t*)a.aux_ptr;
+
+    const uint32_t lt = blockIdx.x, g = blockIdx.y;
+    if (lt >= a.t_cnt) return;
+    const uint32_t t = a.t_off + lt;
+    const int tid  = threadIdx.x;
+    const int sg   = tid >> 5;
+    const int lane = tid & 31;
+
+    const uint32_t pos_logical = a.p0 + t;
+    const uint32_t local_pos   = (pos_logical >= a.local_pos_base) ? (pos_logical - a.local_pos_base) : 0u;
+    const uint32_t n_local     = min(local_pos + 1u, a.cap);
+
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        ((float*)qs4[h])[tid] = A[a.qp_off + (uint64_t)t * (NH * HD) + (g * 3u + h) * HD + tid];
+    }
+    if (tid < 48) {
+        const uint32_t h = tid / 16, i = tid % 16, Hq = g * 3u + h;
+        rs[h][i] = A[a.rp_off + (uint64_t)t * (NH * NREL) + Hq * NREL + i];
+    }
+    float sink[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) sink[h] = A[a.sink_off + (uint64_t)t * NH + g * 3u + h];
+    __syncthreads();
+
+    const float* relb = (const float*)(PB + a.relbias_w);
+    const uint32_t bg        = a.sub_idx * NKV + g;
+    const uint32_t topk_cnt  = (a.nfar > 0u) ? AUX[a.topk_cnt_off + bg] : 0u;
+    const uint32_t* topk_idx = AUX + a.topk_off + (uint64_t)bg * 128u;
+    const uint32_t* ret_mask = AUX + a.ret_mask_off + (uint64_t)bg * a.mask_words;
+    const uint32_t* resolved = (META + H->resolved_slab_off) + (uint64_t)g * 128u;
+    const uint64_t head_mean_base = ((uint64_t)a.slot_idx * NKV + g) * a.max_pages;
+    const uint64_t lk_base = kv4_full_off(a.slot_idx, 0u, g, a.cap, 0u);
+    const uint64_t lv_base = kv4_full_off(a.slot_idx, 1u, g, a.cap, 0u);
+
+    const int kk = lane / 4, pp = lane % 4;
+    float m[3] = {SPARSE_NEG_INF, SPARSE_NEG_INF, SPARSE_NEG_INF};
+    float l[3] = {0.0f, 0.0f, 0.0f};
+    float4 o[3] = { make_float4(0,0,0,0), make_float4(0,0,0,0), make_float4(0,0,0,0) };
+    float4 rl[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) rl[h] = *(const float4*)(&rs[h][pp * 4]);
+
+    // Pass 1: Causal local VRAM window [0 .. local_pos]
+    for (uint32_t jb = sg * 8u; jb < n_local; jb += 32u) {
+        const uint32_t j = jb + kk;
+        const bool valid = j < n_local;
+        const uint32_t p = min(j, n_local - 1u);
+        float acc[3] = {0.0f, 0.0f, 0.0f};
+        if (valid) {
+            kv4_dot_k32(LOCAL_KV + lk_base + (uint64_t)p * KV_ROW_ELEMS, pp, qs4, acc);
+            if (p >= a.hdr_len) {
+                const uint32_t d = local_pos - p;
+                if (d < EXT) {
+                    const float4 bb = *(const float4*)(relb + d * NREL + pp * 4);
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) acc[h] += dot4(rl[h], bb);
+                }
+            }
+        }
+        float pr[3];
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            float scv = acc[h];
+            scv += __shfl_xor_sync(FULL_MASK, scv, 1);
+            scv += __shfl_xor_sync(FULL_MASK, scv, 2);
+            scv = valid ? (scv - sink[h]) : SPARSE_NEG_INF;
+            const float blk_mx = warp_max(scv);
+            if (blk_mx > SPARSE_NEG_THR) {
+                const float mx = fmaxf(m[h], blk_mx);
+                const float sc = (m[h] > SPARSE_NEG_THR) ? __expf(m[h] - mx) : 0.0f;
+                pr[h] = valid ? __expf(scv - mx) : 0.0f;
+                l[h]  = l[h] * sc + warp_sum(pr[h]) * 0.25f;
+                m[h]  = mx;
+                o[h].x *= sc; o[h].y *= sc; o[h].z *= sc; o[h].w *= sc;
+            } else {
+                pr[h] = 0.0f;
+            }
+        }
+        for (int q2 = 0; q2 < 8; ++q2) {
+            const uint32_t jq = jb + q2;
+            if (jq >= n_local) break;
+            const float4 v = kv4_load_v4(LOCAL_KV + lv_base + (uint64_t)jq * KV_ROW_ELEMS, lane);
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                const float pw = __shfl_sync(FULL_MASK, pr[h], q2 * 4);
+                o[h].x += pw * v.x; o[h].y += pw * v.y; o[h].z += pw * v.z; o[h].w += pw * v.w;
+            }
+        }
+    }
+
+    // Pass 2: Top-K retrieved far pages from VRAM slab
+    if (a.nfar > 0u && topk_cnt > 0u) {
+        const uint32_t slab_cap = a.slab_pages * a.page_toks;
+        const uint64_t sk_base = kv4_full_off(a.slot_idx, 0u, g, slab_cap, 0u);
+        const uint64_t sv_base = kv4_full_off(a.slot_idx, 1u, g, slab_cap, 0u);
+        for (uint32_t ri = 0u; ri < topk_cnt; ++ri) {
+            const uint32_t lp = topk_idx[ri];
+            const uint32_t slab_slot = resolved[ri];
+            const uint32_t valid_toks = PAGE_META[lp] & 0xFFu;
+            const uint32_t p0 = slab_slot * a.page_toks;
+            for (uint32_t jb = sg * 8u; jb < valid_toks; jb += 32u) {
+                const uint32_t boff = jb + kk;
+                const bool valid = boff < valid_toks;
+                float acc[3] = {0.0f, 0.0f, 0.0f};
+                if (valid) {
+                    kv4_dot_k32(SLAB_KV + sk_base + (uint64_t)(p0 + boff) * KV_ROW_ELEMS, pp, qs4, acc);
+                }
+                float pr[3];
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    float scv = acc[h];
+                    scv += __shfl_xor_sync(FULL_MASK, scv, 1);
+                    scv += __shfl_xor_sync(FULL_MASK, scv, 2);
+                    scv = valid ? (scv - sink[h]) : SPARSE_NEG_INF;
+                    const float blk_mx = warp_max(scv);
+                    if (blk_mx > SPARSE_NEG_THR) {
+                        const float mx = fmaxf(m[h], blk_mx);
+                        const float sc = (m[h] > SPARSE_NEG_THR) ? __expf(m[h] - mx) : 0.0f;
+                        pr[h] = valid ? __expf(scv - mx) : 0.0f;
+                        l[h]  = l[h] * sc + warp_sum(pr[h]) * 0.25f;
+                        m[h]  = mx;
+                        o[h].x *= sc; o[h].y *= sc; o[h].z *= sc; o[h].w *= sc;
+                    } else {
+                        pr[h] = 0.0f;
+                    }
+                }
+                for (int q2 = 0; q2 < 8; ++q2) {
+                    const uint32_t bo = jb + q2;
+                    if (bo >= valid_toks) break;
+                    const float4 v = kv4_load_v4(SLAB_KV + sv_base + (uint64_t)(p0 + bo) * KV_ROW_ELEMS, lane);
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        const float pw = __shfl_sync(FULL_MASK, pr[h], q2 * 4);
+                        o[h].x += pw * v.x; o[h].y += pw * v.y; o[h].z += pw * v.z; o[h].w += pw * v.w;
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: Non-retrieved far page centroids
+    if (a.use_centroids != 0u && a.mean_ptr != 0ull && a.nfar > 0u) {
+        for (uint32_t lb = sg * 8u; lb < a.nfar; lb += 32u) {
+            const uint32_t lp = lb + kk;
+            bool valid = (lp < a.nfar);
+            if (valid) {
+                const bool in_ret = ((ret_mask[lp >> 5] >> (lp & 31u)) & 1u) != 0u;
+                if (in_ret) valid = false;
+            }
+            float acc[3] = {0.0f, 0.0f, 0.0f};
+            float log_cnt = 0.0f, sc_vm = 0.0f;
+            if (valid) {
+                const PageMeanWht4* sm2 = MEAN + head_mean_base + lp;
+                const float sc_km = half_bits_to_f32(sm2->sc_kmean);
+                const uint4 w4 = *(const uint4*)(sm2->k_mean4 + pp * 4);
+                const uint32_t ws[4] = { w4.x, w4.y, w4.z, w4.w };
+                #pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t u = ws[i];
+                    const float4 k0 = make_float4(
+                        (float)((int)( u        & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >>  4) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >>  8) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >> 12) & 0xFu) - 8) * sc_km
+                    );
+                    const float4 k1 = make_float4(
+                        (float)((int)((u >> 16) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >> 20) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >> 24) & 0xFu) - 8) * sc_km,
+                        (float)((int)((u >> 28) & 0xFu) - 8) * sc_km
+                    );
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) {
+                        acc[h] += dot4(qs4[h][pp * 8 + i * 2 + 0], k0)
+                                + dot4(qs4[h][pp * 8 + i * 2 + 1], k1);
+                    }
+                }
+                log_cnt = logf((float)max(sm2->count, 1u));
+                sc_vm   = half_bits_to_f32(sm2->sc_vmean);
+            }
+            float pr[3];
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                float scv = acc[h];
+                scv += __shfl_xor_sync(FULL_MASK, scv, 1);
+                scv += __shfl_xor_sync(FULL_MASK, scv, 2);
+                scv = valid ? (scv + log_cnt - sink[h]) : SPARSE_NEG_INF;
+                const float blk_mx = warp_max(scv);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = fmaxf(m[h], blk_mx);
+                    const float sc = (m[h] > SPARSE_NEG_THR) ? __expf(m[h] - mx) : 0.0f;
+                    const float p_un = valid ? __expf(scv - mx) : 0.0f;
+                    pr[h] = p_un * sc_vm;
+                    l[h]  = l[h] * sc + warp_sum(p_un) * 0.25f;
+                    m[h]  = mx;
+                    o[h].x *= sc; o[h].y *= sc; o[h].z *= sc; o[h].w *= sc;
+                } else {
+                    pr[h] = 0.0f;
+                }
+            }
+            const uint32_t vflag = (valid && (pr[0] != 0.0f || pr[1] != 0.0f || pr[2] != 0.0f)) ? 1u : 0u;
+            for (int q2 = 0; q2 < 8; ++q2) {
+                if (__shfl_sync(FULL_MASK, vflag, q2 * 4) == 0u) continue;
+                const uint32_t qlp = __shfl_sync(FULL_MASK, lp, q2 * 4);
+                const PageMeanWht4* sm2 = MEAN + head_mean_base + qlp;
+                const uint32_t w = sm2->v_mean4[lane >> 1] >> ((lane & 1) * 16);
+                const float4 v = make_float4(
+                    (float)((int)( w        & 0xFu) - 8),
+                    (float)((int)((w >>  4) & 0xFu) - 8),
+                    (float)((int)((w >>  8) & 0xFu) - 8),
+                    (float)((int)((w >> 12) & 0xFu) - 8)
+                );
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    const float pw = __shfl_sync(FULL_MASK, pr[h], q2 * 4);
+                    o[h].x += pw * v.x; o[h].y += pw * v.y; o[h].z += pw * v.z; o[h].w += pw * v.w;
+                }
+            }
+        }
+    }
+
+    // Pass 4: Merge warps + inverse WHT-128 + Rademacher D + sigmoid gate
+    if (lane == 0) {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) { ms_[sg][h] = m[h]; ls_[sg][h] = l[h]; }
+    }
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) os_[sg][h][lane] = o[h];
+    __syncthreads();
+
+    const float rsign = rademacher_sign(g, (uint32_t)tid);
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const uint32_t Hq = g * 3u + h;
+        float M = 0.0f;
+        #pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2) if (ms_[s2][h] > SPARSE_NEG_THR) M = fmaxf(M, ms_[s2][h]);
+        float L = __expf(-M), O = 0.0f;
+        #pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2) {
+            if (ms_[s2][h] > SPARSE_NEG_THR) {
+                const float w = __expf(ms_[s2][h] - M);
+                L += w * ls_[s2][h];
+                O += w * ((const float*)os_[s2][h])[tid];
+            }
+        }
+        const float o_unrot = wht128_tg(O / L, tid, sg, lane, wsh) * rsign;
+        const uint64_t oi = (uint64_t)t * (NH * HD) + Hq * HD + tid;
+        A[a.out_off + oi] = o_unrot * sigm(A[a.gate_off + oi]);
+    }
+}
+
+static_assert(sizeof(PageSkWht2)               == 272, "PageSkWht2 ABI");
+static_assert(sizeof(PageMeanWht4)             == 144, "PageMeanWht4 ABI");
+static_assert(sizeof(PageSumWht2Args)          == 48,  "PageSumWht2Args ABI");
+static_assert(sizeof(KvPrepDecWht4Args)        == 64,  "KvPrepDecWht4Args ABI");
+static_assert(sizeof(ScoreWht2Args)            == 80,  "ScoreWht2Args ABI");
+static_assert(sizeof(SparseAttnWht2Args)       == 88,  "SparseAttnWht2Args ABI");
+static_assert(sizeof(ScoreChunkWht2Args)       == 72,  "ScoreChunkWht2Args ABI");
+static_assert(sizeof(SparseChunkAttnArgs)      == 96,  "SparseChunkAttnArgs ABI");
+static_assert(sizeof(PagedChunkDesc)           == 24,  "PagedChunkDesc ABI");
+static_assert(sizeof(SlabMetaHdr)              == 64,  "SlabMetaHdr ABI");
+static_assert(sizeof(SlabPlanArgs)             == 48,  "SlabPlanArgs ABI");
+static_assert(sizeof(SlabGatherArgs)           == 48,  "SlabGatherArgs ABI");
+static_assert(sizeof(SparseAttnPagedArgs)      == 128, "SparseAttnPagedArgs ABI");
+static_assert(sizeof(SparseChunkAttnPagedArgs) == 136, "SparseChunkAttnPagedArgs ABI");
 
 #endif // KV4

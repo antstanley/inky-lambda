@@ -327,7 +327,15 @@ In legacy `ChunkRouter` ([src/cartridge_pool.rs](src/cartridge_pool.rs#L331-L397
 ![Router v2 Live 16.74M-Token L40S Benchmark: Complex-30 Ablation & Pareto Frontier](charts/31_router_v2_ablation_and_complex_eval.png)
 *Full experimental design, 9-arm CPU ablations, per-query live L40S matrix (`charts/32_router_v2_boot_and_per_query_30.png`), and failure analysis: [docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md).*
 
-### 6.7 Concurrency Scaling (Single-Stream Pool Today vs. Sparse `SharedPrefix` Tomorrow)
+### 6.7 Stacking Tier-1 Macro-RAG with Tier-2 Host-RAM Paged-KV (MFlashKV v2 Integration)
+
+Inspired by **Zack Frank's [MFlashKV v2 (`inkling-llama-hive`)](https://famelos.com/inkling-hive/inkling-hive-frontier.html)** and **MiniMax-M4 MFlashKV**, `inky-lambda` can also keep routed chunks' full WHT-KV4 tensors in host CPU RAM (`--host-paged --slab-pages 256`) and mount only compact precomputed summaries (`~5.0 ms` DMA vs. `141.2 ms` bulk KV DMA) + a `272 MiB` GPU LRU slab fed via coalesced UVA PCIe gather inside one unbroken CUDA Graph — with **zero `.ikv` recompilation**:
+* **Hero `Stacked 8L k=2 Pool=256` vs. `Bulk-DMA 8L k=2` (`Complex-30`, `16.74M` corpus):** Achieves **`28/30` (93.3%; `30/30` exact query-by-query pass/fail parity)** and **`20/20` (100%)** on `REG-20` while shrinking active KV+index VRAM **`8.16×` avg / `8.82×` peak (`3,709.9 → 454.5 MiB`)**, accelerating cold-swap TTFT **`1.53×` (`289.6 → 189.9 ms`)**, and sustaining **`84.4 tok/s`** (`84.7%` warm slab hit).
+* **Empirical complementarity:** Sweeping Tier-2 from `k=2` (`287K`) to `k=12` (`1.98M` in `1.10 GiB` VRAM, `30/30` routing) confirms both that `8L` dominates `4L-basin` under distractor density (`27/30` vs. `16/30` at `720K`) and that brute-force `1.98M` mounting still crowds `top_k=64` down to `16/30` — proving Tier-1 Macro-RAG selectivity and Tier-2 Host-RAM Paged-KV are strictly complementary. *(Full 22-run study & attribution: [docs/STACKED_MACRO_RAG_MFLASHKV.md](docs/STACKED_MACRO_RAG_MFLASHKV.md).)*
+
+![Stacked Macro-RAG + MFlashKV Pareto Frontier & Scaling Laws](charts/33_stacked_mflashkv_pareto_and_scaling.png)
+
+### 6.8 Concurrency Scaling (Single-Stream Pool Today vs. Sparse `SharedPrefix` Tomorrow)
 
 * **Today (`serve-pool`):** Requests execute serially through one `Engine` slot (`93.4 tok/s`, `~1.5–2.5 s` total per 150-token answer → **`~24–40` req/min per L40S**). Because full-hit reuse (`0 ms` DMA) triggers whenever consecutive requests touch the same chunk, sticky session routing at a load balancer maximizes VRAM hit rates across users.
 * **Tomorrow (`serve-pool` + Multi-Lane Sparse `SharedPrefix`):** Because each active 2-chunk working set occupies only **`~2.2 GiB` KV VRAM** out of `~27.5 GiB` usable L40S VRAM headroom, a single L40S can simultaneously pin **`~10–12` distinct `~160K` chunks (`~2M` tokens) in VRAM** and batch `8–16` concurrent user lanes over shared read-only Split-SoA `KvPageWht2` indices — lifting single-GPU pool throughput from `~93 tok/s` toward **`~200–250+` aggregate `tok/s`** while keeping hot-swap latency under `270 ms`.
@@ -402,4 +410,4 @@ aws s3 sync s3://inky-lambda-models-977033859625-us-east-1/cartridges/inkling-re
 ./inky-lambda bench-emeans -m ./Inkling-2-Mini-Q4_K_M.gguf --kv4 --sparse -c 3201024 -n 3200000 --ivf-clusters 512
 ```
 
-*Detailed raw kernel logs and intermediate tables are preserved in [docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md), [docs/SPARSE_EMEANS_EXPERIMENTS.md](docs/SPARSE_EMEANS_EXPERIMENTS.md), [docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), and [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md).*
+*Detailed raw kernel logs and intermediate tables are preserved in [docs/STACKED_MACRO_RAG_MFLASHKV.md](docs/STACKED_MACRO_RAG_MFLASHKV.md), [docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md), [docs/SPARSE_EMEANS_EXPERIMENTS.md](docs/SPARSE_EMEANS_EXPERIMENTS.md), [docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), and [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md).*
