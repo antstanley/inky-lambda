@@ -5,9 +5,13 @@
 //! environment), multiplexing all concurrent Lambda requests onto a single VRAM-resident
 //! multi-lane GPU scheduler.
 
-use crate::engine::{KvMode, SparseConfig};
+use crate::blake3;
+use crate::engine::{Engine, KvMode, SparseConfig};
+use crate::ikv::{bos_absorber_tokens, fnv1a64, DEFAULT_BOS_STRIP};
 use crate::json::JsonValue;
 use crate::lanes::{spawn_scheduler, InferenceRequest, InferenceResponse, ModelInfo, SchedulerConfig};
+use crate::tokenizer::Tokenizer;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -160,36 +164,88 @@ fn build_chat_prompt(messages: &[JsonValue]) -> (String, String) {
     (system_parts.join("\n"), user_parts.join("\n"))
 }
 
-/// Fetch an oversized prompt (> 6 MB Lambda Invoke limit) directly from S3 into a temporary
-/// file in `/tmp`, read it into memory, and unlink it immediately.
-fn fetch_prompt_s3(uri: &str) -> Result<String, String> {
+/// Download a UTF-8 text object from S3 into `/tmp`, read it into memory, and unlink immediately.
+fn download_text_s3(uri: &str) -> Result<(String, f64), String> {
     if !uri.starts_with("s3://") {
-        return Err(format!("prompt_s3 must be an s3:// URI (got '{uri}')"));
+        return Err(format!("expected an s3:// URI (got '{uri}')"));
     }
+    let t0 = Instant::now();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp = format!("/tmp/prompt_{}_{}.txt", std::process::id(), nanos);
+    let tmp = format!("/tmp/s3_text_{}_{}.txt", std::process::id(), nanos);
     let status = if Command::new("s5cmd").arg("version").output().is_ok() {
         Command::new("s5cmd")
             .args(["cp", uri, &tmp])
             .status()
-            .map_err(|e| format!("failed to spawn s5cmd for prompt_s3: {e}"))?
+            .map_err(|e| format!("failed to spawn s5cmd for {uri}: {e}"))?
     } else {
         Command::new("aws")
             .args(["s3", "cp", "--only-show-errors", uri, &tmp])
             .status()
-            .map_err(|e| format!("failed to spawn aws s3 cp for prompt_s3: {e}"))?
+            .map_err(|e| format!("failed to spawn aws s3 cp for {uri}: {e}"))?
     };
     if !status.success() {
         let _ = std::fs::remove_file(&tmp);
-        return Err(format!("prompt_s3 download failed ({uri}): exit {status}"));
+        return Err(format!("S3 text download failed ({uri}): exit {status}"));
     }
     let res = std::fs::read_to_string(&tmp)
-        .map_err(|e| format!("failed reading downloaded prompt_s3 ({uri}): {e}"));
+        .map_err(|e| format!("failed reading downloaded S3 text ({uri}): {e}"));
     let _ = std::fs::remove_file(&tmp);
-    res
+    res.map(|s| (s, t0.elapsed().as_secs_f64() * 1e3))
+}
+
+/// Fetch an oversized prompt (> 6 MB Lambda Invoke limit) directly from S3.
+fn fetch_prompt_s3(uri: &str) -> Result<String, String> {
+    download_text_s3(uri).map(|(s, _)| s)
+}
+
+/// Upload a local file (e.g., `.ikv` cartridge or JSON receipt) to S3 via `s5cmd` (or `aws s3 cp`).
+fn upload_file_s3(local_path: &str, uri: &str) -> Result<f64, String> {
+    if !uri.starts_with("s3://") {
+        return Err(format!("output_s3 must be an s3:// URI (got '{uri}')"));
+    }
+    let t0 = Instant::now();
+    let status = if Command::new("s5cmd").arg("version").output().is_ok() {
+        Command::new("s5cmd")
+            .args([
+                "cp",
+                "--concurrency",
+                "16",
+                "--part-size",
+                "32",
+                local_path,
+                uri,
+            ])
+            .status()
+            .map_err(|e| format!("failed to spawn s5cmd upload ({uri}): {e}"))?
+    } else {
+        Command::new("aws")
+            .args(["s3", "cp", "--only-show-errors", local_path, uri])
+            .status()
+            .map_err(|e| format!("failed to spawn aws s3 cp upload ({uri}): {e}"))?
+    };
+    if !status.success() {
+        return Err(format!("S3 upload failed ({local_path} -> {uri}): exit {status}"));
+    }
+    Ok(t0.elapsed().as_secs_f64() * 1e3)
+}
+
+/// Check if an exact S3 object key already exists (used for content-addressed idempotency).
+fn s3_object_exists(uri: &str) -> bool {
+    if !uri.starts_with("s3://") {
+        return false;
+    }
+    let out = if Command::new("s5cmd").arg("version").output().is_ok() {
+        Command::new("s5cmd").args(["ls", uri]).output()
+    } else {
+        Command::new("aws").args(["s3", "ls", uri]).output()
+    };
+    match out {
+        Ok(o) => o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty(),
+        Err(_) => false,
+    }
 }
 
 pub fn parse_inference_event(body: &str, default_effort: &str) -> Result<EventKind, String> {
@@ -697,6 +753,7 @@ fn post_lambda_error(api: &str, path: &str, err_type: &str, msg: &str) {
 }
 
 /// Entrypoint for `inky-lambda lambda` running inside AWS Lambda Managed Instances (GPU).
+/// Automatically dispatches into `run_lambda_pack_runtime` when `INKY_MODE=pack`.
 pub fn run_lambda_runtime(
     default_model: &str,
     default_ctx: usize,
@@ -704,6 +761,13 @@ pub fn run_lambda_runtime(
     sparse_flag: SparseConfig,
     ikv_flag: Option<String>,
 ) {
+    if matches!(
+        std::env::var("INKY_MODE").ok().as_deref().map(str::trim),
+        Some("pack" | "PACK")
+    ) {
+        run_lambda_pack_runtime(default_model, default_ctx, kv_mode_flag, sparse_flag);
+        return;
+    }
     let api = std::env::var("AWS_LAMBDA_RUNTIME_API").unwrap_or_else(|_| {
         eprintln!("ERROR: AWS_LAMBDA_RUNTIME_API is not set (expected to run inside AWS Lambda)");
         std::process::exit(2);
@@ -858,6 +922,756 @@ pub fn run_lambda_runtime(
     }
     for w in workers {
         let _ = w.join();
+    }
+}
+
+// =============================================================================
+// AWS Lambda GPU Cartridge Packer Runtime (`inky-lambda lambda-pack` / `INKY_MODE=pack`)
+//
+// Keeps the 16.28 GiB model hot in L40S VRAM across sequential SQS / S3 / direct invocations
+// (`MaxConcurrency=1`), draining bursts of dirty chunks at ~72-75s / ~$0.04 each before
+// scaling back to zero ($0.41/mo idle).
+// =============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackJob {
+    pub message_id: Option<String>,
+    pub chunk_id: String,
+    pub input_s3: String,
+    pub output_s3: String,
+    pub meta_s3: Option<String>,
+    pub content_addressed: bool,
+    pub skip_if_exists: bool,
+    pub bos_strip: usize,
+    pub wrap_prefix: bool,
+    pub effort: String,
+    pub system: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackEventKind {
+    Info,
+    Single(PackJob),
+    Batch {
+        jobs: Vec<PackJob>,
+        is_sqs: bool,
+        deduplicated: usize,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PackReceipt {
+    chunk_id: String,
+    tokens: usize,
+    ikv_bytes: usize,
+    content_hash: u64,
+    source_blake3: String,
+    output_s3: String,
+    meta_s3: Option<String>,
+    skipped: bool,
+    download_ms: f64,
+    prefill_ms: f64,
+    extract_ms: f64,
+    upload_ms: f64,
+    total_ms: f64,
+}
+
+impl PackReceipt {
+    fn to_json_val(&self) -> JsonValue {
+        let mut fields = vec![
+            ("chunk_id".into(), JsonValue::Str(self.chunk_id.clone())),
+            ("tokens".into(), JsonValue::Num(self.tokens as f64)),
+            ("ikv_bytes".into(), JsonValue::Num(self.ikv_bytes as f64)),
+            (
+                "content_hash".into(),
+                JsonValue::Str(format!("{:016x}", self.content_hash)),
+            ),
+            (
+                "source_blake3".into(),
+                JsonValue::Str(self.source_blake3.clone()),
+            ),
+            ("output_s3".into(), JsonValue::Str(self.output_s3.clone())),
+            ("skipped".into(), JsonValue::Bool(self.skipped)),
+            ("download_ms".into(), JsonValue::Num((self.download_ms * 10.0).round() / 10.0)),
+            ("prefill_ms".into(), JsonValue::Num((self.prefill_ms * 10.0).round() / 10.0)),
+            ("extract_ms".into(), JsonValue::Num((self.extract_ms * 10.0).round() / 10.0)),
+            ("upload_ms".into(), JsonValue::Num((self.upload_ms * 10.0).round() / 10.0)),
+            ("total_ms".into(), JsonValue::Num((self.total_ms * 10.0).round() / 10.0)),
+        ];
+        if let Some(ref m) = self.meta_s3 {
+            fields.push(("meta_s3".into(), JsonValue::Str(m.clone())));
+        }
+        JsonValue::Obj(fields)
+    }
+}
+
+/// Decode S3 Event Notification object keys (`+` -> space, `%XX` -> byte).
+pub fn url_decode_s3_key(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                    out.push((hi << 4) | lo);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn stem_from_s3_uri(uri: &str) -> String {
+    let fname = uri.rsplit('/').next().unwrap_or("chunk");
+    fname
+        .strip_suffix(".txt")
+        .or_else(|| fname.strip_suffix(".md"))
+        .unwrap_or(fname)
+        .to_string()
+}
+
+/// Resolve content-addressed or templated `.ikv` S3 output URI.
+pub fn resolve_pack_output_s3(
+    template: &str,
+    chunk_id: &str,
+    content_hash: u64,
+    content_addressed: bool,
+) -> String {
+    let hash_hex = format!("{content_hash:016x}");
+    if template.contains("{hash}") || template.contains("{chunk_id}") {
+        return template
+            .replace("{chunk_id}", chunk_id)
+            .replace("{hash}", &hash_hex);
+    }
+    if template.ends_with('/') {
+        if content_addressed {
+            format!("{template}{chunk_id}.{hash_hex}.ikv")
+        } else {
+            format!("{template}{chunk_id}.ikv")
+        }
+    } else if content_addressed && template.ends_with(".ikv") {
+        let base = template.strip_suffix(".ikv").unwrap();
+        format!("{base}.{hash_hex}.ikv")
+    } else {
+        template.to_string()
+    }
+}
+
+fn join_s3_prefix(prefix: &str, suffix: &str) -> String {
+    if prefix.ends_with('/') {
+        format!("{prefix}{suffix}")
+    } else {
+        format!("{prefix}/{suffix}")
+    }
+}
+
+fn parse_s3_record(
+    rec: &JsonValue,
+    message_id: Option<String>,
+    default_out_prefix: Option<&str>,
+    default_meta_prefix: Option<&str>,
+    default_content_addressed: bool,
+) -> Result<PackJob, String> {
+    let s3 = rec
+        .get("s3")
+        .ok_or_else(|| "S3 record missing 's3' object".to_string())?;
+    let bucket = s3
+        .get("bucket")
+        .and_then(|b| b.get("name"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "S3 record missing bucket.name".to_string())?;
+    let raw_key = s3
+        .get("object")
+        .and_then(|o| o.get("key"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "S3 record missing object.key".to_string())?;
+    let key = url_decode_s3_key(raw_key);
+    let input_s3 = format!("s3://{bucket}/{key}");
+    let chunk_id = stem_from_s3_uri(&input_s3);
+    let out_prefix = default_out_prefix.ok_or_else(|| {
+        "S3 trigger requires INKY_PACK_OUTPUT_S3 env var (e.g. s3://bucket/cartridges/)".to_string()
+    })?;
+    let output_s3 = if out_prefix.ends_with('/') {
+        out_prefix.to_string()
+    } else {
+        format!("{out_prefix}/")
+    };
+    let meta_s3 = default_meta_prefix.map(|p| join_s3_prefix(p, &format!("{chunk_id}.json")));
+    Ok(PackJob {
+        message_id,
+        chunk_id,
+        input_s3,
+        output_s3,
+        meta_s3,
+        content_addressed: default_content_addressed,
+        skip_if_exists: default_content_addressed,
+        bos_strip: DEFAULT_BOS_STRIP,
+        wrap_prefix: false,
+        effort: "none".into(),
+        system: String::new(),
+    })
+}
+
+fn parse_pack_job_obj(
+    payload: &JsonValue,
+    message_id: Option<String>,
+    default_out_prefix: Option<&str>,
+    default_meta_prefix: Option<&str>,
+    default_content_addressed: bool,
+) -> Result<PackJob, String> {
+    let input_s3 = payload
+        .get("input_s3")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| "pack event missing 'input_s3'".to_string())?
+        .to_string();
+    let chunk_id = payload
+        .get("chunk_id")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| stem_from_s3_uri(&input_s3));
+    let content_addressed = payload
+        .get("content_addressed")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(default_content_addressed);
+    let output_s3 = payload
+        .get("output_s3")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| {
+            default_out_prefix.map(|p| {
+                if p.ends_with('/') {
+                    p.to_string()
+                } else {
+                    format!("{p}/")
+                }
+            })
+        })
+        .ok_or_else(|| {
+            "pack event missing 'output_s3' (and INKY_PACK_OUTPUT_S3 is not set)".to_string()
+        })?;
+    let meta_s3 = payload
+        .get("meta_s3")
+        .and_then(JsonValue::as_str)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .or_else(|| default_meta_prefix.map(|p| join_s3_prefix(p, &format!("{chunk_id}.json"))));
+    let skip_if_exists = payload
+        .get("skip_if_exists")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(content_addressed);
+    let wrap_prefix = payload
+        .get("wrap_prefix")
+        .and_then(JsonValue::as_bool)
+        .unwrap_or(false);
+    let bos_strip = payload
+        .get("bos_strip")
+        .and_then(JsonValue::as_usize)
+        .unwrap_or(if wrap_prefix { 0 } else { DEFAULT_BOS_STRIP });
+    let effort = payload
+        .get("effort")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("none")
+        .to_string();
+    let system = payload
+        .get("system")
+        .and_then(JsonValue::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    Ok(PackJob {
+        message_id,
+        chunk_id,
+        input_s3,
+        output_s3,
+        meta_s3,
+        content_addressed,
+        skip_if_exists,
+        bos_strip,
+        wrap_prefix,
+        effort,
+        system,
+    })
+}
+
+/// Parse a direct pack JSON, SQS batch (with automatic in-batch `chunk_id` deduplication),
+/// or direct S3 `ObjectCreated` event notification.
+pub fn parse_pack_event(
+    body: &str,
+    default_out_prefix: Option<&str>,
+    default_meta_prefix: Option<&str>,
+    default_content_addressed: bool,
+) -> Result<PackEventKind, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return Ok(PackEventKind::Info);
+    }
+    let root = JsonValue::parse(trimmed)?;
+    let payload = if let Some(inner) = root.get("body").and_then(JsonValue::as_str) {
+        JsonValue::parse(inner)?
+    } else {
+        root
+    };
+    if payload.get("action").and_then(JsonValue::as_str) == Some("info") {
+        return Ok(PackEventKind::Info);
+    }
+
+    if let Some(records) = payload.get("Records").and_then(JsonValue::as_arr) {
+        let mut is_sqs = false;
+        let mut raw_jobs: Vec<PackJob> = Vec::with_capacity(records.len());
+        for rec in records {
+            if let Some(sqs_body) = rec.get("body").and_then(JsonValue::as_str) {
+                is_sqs = true;
+                let mid = rec
+                    .get("messageId")
+                    .and_then(JsonValue::as_str)
+                    .map(String::from);
+                let inner = JsonValue::parse(sqs_body)
+                    .map_err(|e| format!("invalid JSON in SQS record body: {e}"))?;
+                if let Some(s3_recs) = inner.get("Records").and_then(JsonValue::as_arr) {
+                    for s3r in s3_recs {
+                        raw_jobs.push(parse_s3_record(
+                            s3r,
+                            mid.clone(),
+                            default_out_prefix,
+                            default_meta_prefix,
+                            default_content_addressed,
+                        )?);
+                    }
+                } else {
+                    raw_jobs.push(parse_pack_job_obj(
+                        &inner,
+                        mid,
+                        default_out_prefix,
+                        default_meta_prefix,
+                        default_content_addressed,
+                    )?);
+                }
+            } else if rec.get("s3").is_some() {
+                raw_jobs.push(parse_s3_record(
+                    rec,
+                    None,
+                    default_out_prefix,
+                    default_meta_prefix,
+                    default_content_addressed,
+                )?);
+            } else {
+                raw_jobs.push(parse_pack_job_obj(
+                    rec,
+                    None,
+                    default_out_prefix,
+                    default_meta_prefix,
+                    default_content_addressed,
+                )?);
+            }
+        }
+
+        // Deduplicate by chunk_id within the batch (keeping the LAST/newest message per chunk_id!)
+        let mut last_idx_by_chunk: HashMap<String, usize> = HashMap::with_capacity(raw_jobs.len());
+        for (i, j) in raw_jobs.iter().enumerate() {
+            last_idx_by_chunk.insert(j.chunk_id.clone(), i);
+        }
+        let mut jobs = Vec::with_capacity(last_idx_by_chunk.len());
+        let mut deduplicated = 0usize;
+        for (i, j) in raw_jobs.into_iter().enumerate() {
+            if last_idx_by_chunk.get(&j.chunk_id) == Some(&i) {
+                jobs.push(j);
+            } else {
+                deduplicated += 1;
+            }
+        }
+        return Ok(PackEventKind::Batch {
+            jobs,
+            is_sqs,
+            deduplicated,
+        });
+    }
+
+    let job = parse_pack_job_obj(
+        &payload,
+        None,
+        default_out_prefix,
+        default_meta_prefix,
+        default_content_addressed,
+    )?;
+    Ok(PackEventKind::Single(job))
+}
+
+fn effort_val_str(e: &str) -> String {
+    match e.trim() {
+        "none" | "0" => "0".into(),
+        "minimal" => "0.1".into(),
+        "low" => "0.2".into(),
+        "medium" => "0.7".into(),
+        "high" => "0.9".into(),
+        "xhigh" | "max" => "0.99".into(),
+        other => other.to_string(),
+    }
+}
+
+fn execute_pack_job(eng: &Engine, tk: &Tokenizer, job: &PackJob) -> Result<PackReceipt, String> {
+    let t_total = Instant::now();
+    let (doc_text, download_ms) = download_text_s3(&job.input_s3)?;
+    let content_hash = fnv1a64(doc_text.as_bytes());
+    let source_blake3 = blake3::to_hex(&blake3::hash(doc_text.as_bytes()));
+    let resolved_out = resolve_pack_output_s3(
+        &job.output_s3,
+        &job.chunk_id,
+        content_hash,
+        job.content_addressed,
+    );
+
+    // Content-addressed idempotency: skip GPU prefill if this exact hash is already packed in S3!
+    if job.skip_if_exists && s3_object_exists(&resolved_out) {
+        return Ok(PackReceipt {
+            chunk_id: job.chunk_id.clone(),
+            tokens: 0,
+            ikv_bytes: 0,
+            content_hash,
+            source_blake3,
+            output_s3: resolved_out,
+            meta_s3: job.meta_s3.clone(),
+            skipped: true,
+            download_ms,
+            prefill_ms: 0.0,
+            extract_ms: 0.0,
+            upload_ms: 0.0,
+            total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+        });
+    }
+
+    let doc_toks = if job.wrap_prefix {
+        let mut v = tk.encode(
+            &format!(
+                "<|message_system|><|content_text|>Thinking effort level: {}<|end_message|>",
+                effort_val_str(&job.effort)
+            ),
+            true,
+        );
+        if !job.system.is_empty() {
+            v.extend(tk.encode("<|message_system|><|content_text|>", true));
+            v.extend(tk.encode(&job.system, false));
+            v.extend(tk.encode("<|end_message|>", true));
+        }
+        v.extend(tk.encode("<|message_system|><|content_text|>", true));
+        v.extend(tk.encode(&doc_text, false));
+        v.extend(tk.encode("<|end_message|>", true));
+        v
+    } else {
+        tk.encode(&doc_text, false)
+    };
+    if doc_toks.is_empty() {
+        return Err(format!("chunk '{}' encoded to 0 tokens", job.chunk_id));
+    }
+
+    let absorber = bos_absorber_tokens(tk, job.bos_strip);
+    let mut full_toks = Vec::with_capacity(absorber.len() + doc_toks.len());
+    full_toks.extend_from_slice(&absorber);
+    full_toks.extend_from_slice(&doc_toks);
+    if full_toks.len() + 2 > eng.max_ctx {
+        return Err(format!(
+            "chunk '{}' ({} tok + {} bos_strip) exceeds INKY_CTX={}",
+            job.chunk_id,
+            doc_toks.len(),
+            job.bos_strip,
+            eng.max_ctx
+        ));
+    }
+
+    let t_pf = Instant::now();
+    eng.reset();
+    eng.set_tokens(0, &full_toks);
+    eng.reserve_fresh(full_toks.len() + 1, false);
+    eng.ensure_batch(full_toks.len().min(eng.chunk));
+    let mut p0 = 0usize;
+    while p0 < full_toks.len() {
+        let t = (full_toks.len() - p0).min(eng.chunk);
+        eng.encode_prefill(p0, t, false, false);
+        p0 += t;
+    }
+    eng.gpu.sync();
+    let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+
+    let t_ex = Instant::now();
+    let cart = eng.extract_ikv(
+        job.bos_strip,
+        doc_toks.len(),
+        &doc_toks,
+        content_hash,
+        job.bos_strip as u32,
+        job.chunk_id.clone(),
+    );
+    let ikv_bytes = cart.total_bytes();
+    eng.release_batch();
+    eng.reset();
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let local_ikv = format!("/tmp/pack_{}_{}.ikv", std::process::id(), nanos);
+    cart.save(&local_ikv)?;
+    drop(cart);
+    let extract_ms = t_ex.elapsed().as_secs_f64() * 1e3;
+
+    let upload_res = upload_file_s3(&local_ikv, &resolved_out);
+    let _ = std::fs::remove_file(&local_ikv);
+    let upload_ms = upload_res?;
+
+    let receipt = PackReceipt {
+        chunk_id: job.chunk_id.clone(),
+        tokens: doc_toks.len(),
+        ikv_bytes,
+        content_hash,
+        source_blake3,
+        output_s3: resolved_out,
+        meta_s3: job.meta_s3.clone(),
+        skipped: false,
+        download_ms,
+        prefill_ms,
+        extract_ms,
+        upload_ms,
+        total_ms: t_total.elapsed().as_secs_f64() * 1e3,
+    };
+
+    if let Some(ref meta_uri) = job.meta_s3 {
+        let local_meta = format!("/tmp/pack_meta_{}_{}.json", std::process::id(), nanos);
+        std::fs::write(&local_meta, receipt.to_json_val().to_json())
+            .map_err(|e| format!("write temp receipt {local_meta}: {e}"))?;
+        let m_res = upload_file_s3(&local_meta, meta_uri);
+        let _ = std::fs::remove_file(&local_meta);
+        m_res?;
+    }
+
+    eprintln!(
+        "[inky-lambda][pack] '{}' -> {} | {} tok | {:.1} MiB | pf {:.2}s ({:.0} tok/s) | up {:.2}s | tot {:.2}s",
+        receipt.chunk_id,
+        receipt.output_s3,
+        receipt.tokens,
+        receipt.ikv_bytes as f64 / (1u64 << 20) as f64,
+        receipt.prefill_ms / 1e3,
+        full_toks.len() as f64 / (receipt.prefill_ms / 1e3).max(1e-6),
+        receipt.upload_ms / 1e3,
+        receipt.total_ms / 1e3,
+    );
+    Ok(receipt)
+}
+
+/// Entrypoint for `inky-lambda lambda-pack` (or `inky-lambda lambda` with `INKY_MODE=pack`).
+/// Keeps `Inkling-2-Mini` warm in VRAM (`MaxConcurrency=1` recommended) and drains SQS / S3 / direct
+/// cartridge pack jobs sequentially with zero per-chunk model reload overhead.
+pub fn run_lambda_pack_runtime(
+    default_model: &str,
+    default_ctx: usize,
+    kv_mode_flag: KvMode,
+    sparse_flag: SparseConfig,
+) {
+    let api = std::env::var("AWS_LAMBDA_RUNTIME_API").unwrap_or_else(|_| {
+        eprintln!("ERROR: AWS_LAMBDA_RUNTIME_API is not set (expected to run inside AWS Lambda)");
+        std::process::exit(2);
+    });
+    let model_path = std::env::var("INKY_MODEL_PATH").unwrap_or_else(|_| {
+        if std::env::var("INKY_MODEL_S3").is_ok() {
+            "/tmp/model.gguf".into()
+        } else {
+            default_model.into()
+        }
+    });
+    let s3_uri = std::env::var("INKY_MODEL_S3").ok().filter(|s| !s.is_empty());
+    let ctx: usize = std::env::var("INKY_CTX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|c| c.max(64).div_ceil(64) * 64)
+        .unwrap_or(default_ctx.max(327_680));
+    let mut sparse = sparse_flag;
+    if !matches!(
+        std::env::var("INKY_SPARSE").ok().as_deref(),
+        Some("0" | "false" | "FALSE")
+    ) {
+        sparse.enabled = true;
+    }
+    let kv_mode = if sparse.enabled
+        || matches!(
+            std::env::var("INKY_KV4").ok().as_deref(),
+            Some("1" | "true" | "TRUE")
+        )
+    {
+        KvMode::Kv4
+    } else if matches!(
+        std::env::var("INKY_KV8").ok().as_deref(),
+        Some("1" | "true" | "TRUE")
+    ) {
+        KvMode::Kv8
+    } else {
+        kv_mode_flag
+    };
+    let default_out_prefix = std::env::var("INKY_PACK_OUTPUT_S3")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let default_meta_prefix = std::env::var("INKY_PACK_META_S3")
+        .ok()
+        .filter(|s| !s.is_empty());
+    let default_content_addressed = matches!(
+        std::env::var("INKY_PACK_CONTENT_ADDRESSED").ok().as_deref(),
+        Some("1" | "true" | "TRUE")
+    );
+
+    let t_init = Instant::now();
+    let (local_path, s3_ms) = match ensure_model_local(&model_path, s3_uri.as_deref()) {
+        Ok(x) => x,
+        Err(e) => {
+            eprintln!("[inky-lambda][pack] init error: {e}");
+            post_lambda_error(&api, "/2018-06-01/runtime/init/error", "ModelDownloadError", &e);
+            std::process::exit(1);
+        }
+    };
+
+    let t_load = Instant::now();
+    let mut eng = Engine::load_with(&local_path, ctx, kv_mode);
+    let tk = Tokenizer::load(&eng.g);
+    if s3_uri.is_some() {
+        if std::fs::remove_file(&local_path).is_ok() {
+            eng.g.release_backing(false);
+        } else {
+            eng.g.release_backing(true);
+        }
+    } else {
+        eng.g.release_backing(true);
+    }
+    if sparse.enabled {
+        eng.set_sparse(sparse);
+    }
+    let vram_load_ms = t_load.elapsed().as_secs_f64() * 1e3;
+    let gpu_name = eng.gpu.info.name.clone();
+
+    eprintln!(
+        "[inky-lambda][pack] ready in {:.2}s (s3={:.1}s, vram={:.1}s) | GPU={gpu_name} | ctx={ctx} | kv={} | sparse={}",
+        t_init.elapsed().as_secs_f64(),
+        s3_ms / 1e3,
+        vram_load_ms / 1e3,
+        kv_mode.name(),
+        sparse.enabled,
+    );
+
+    loop {
+        let next = match http_request(
+            &api,
+            "GET",
+            "/2018-06-01/runtime/invocation/next",
+            None,
+            &[],
+        ) {
+            Ok(r) if r.status == 200 => r,
+            Ok(r) => {
+                eprintln!("[inky-lambda][pack] unexpected /next status {}", r.status);
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(e) => {
+                eprintln!("[inky-lambda][pack] /next error: {e}");
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+        };
+        let Some(req_id) = next.header("lambda-runtime-aws-request-id") else {
+            eprintln!("[inky-lambda][pack] missing Lambda-Runtime-Aws-Request-Id");
+            continue;
+        };
+        let body_str = String::from_utf8_lossy(&next.body);
+        let resp: Result<String, String> = match parse_pack_event(
+            &body_str,
+            default_out_prefix.as_deref(),
+            default_meta_prefix.as_deref(),
+            default_content_addressed,
+        ) {
+            Ok(PackEventKind::Info) => Ok(JsonValue::Obj(vec![
+                ("mode".into(), JsonValue::Str("pack".into())),
+                ("gpu".into(), JsonValue::Str(gpu_name.clone())),
+                ("max_ctx".into(), JsonValue::Num(ctx as f64)),
+                ("kv_mode".into(), JsonValue::Str(kv_mode.name().into())),
+                ("sparse".into(), JsonValue::Bool(sparse.enabled)),
+                ("s3_download_ms".into(), JsonValue::Num(s3_ms)),
+                ("vram_load_ms".into(), JsonValue::Num(vram_load_ms)),
+            ])
+            .to_json()),
+            Ok(PackEventKind::Single(job)) => {
+                execute_pack_job(&eng, &tk, &job).map(|r| r.to_json_val().to_json())
+            }
+            Ok(PackEventKind::Batch {
+                jobs,
+                is_sqs,
+                deduplicated,
+            }) => {
+                let mut packed = Vec::with_capacity(jobs.len());
+                let mut failures = Vec::new();
+                for job in &jobs {
+                    match execute_pack_job(&eng, &tk, job) {
+                        Ok(r) => packed.push(r.to_json_val()),
+                        Err(e) => {
+                            eprintln!("[inky-lambda][pack] FAILED '{}': {e}", job.chunk_id);
+                            if let Some(ref mid) = job.message_id {
+                                failures.push(JsonValue::Obj(vec![(
+                                    "itemIdentifier".into(),
+                                    JsonValue::Str(mid.clone()),
+                                )]));
+                            } else {
+                                failures.push(JsonValue::Obj(vec![
+                                    ("chunk_id".into(), JsonValue::Str(job.chunk_id.clone())),
+                                    ("error".into(), JsonValue::Str(e)),
+                                ]));
+                            }
+                        }
+                    }
+                }
+                let mut obj = vec![
+                    ("packed".into(), JsonValue::Arr(packed)),
+                    ("deduplicated".into(), JsonValue::Num(deduplicated as f64)),
+                ];
+                if is_sqs {
+                    obj.push(("batchItemFailures".into(), JsonValue::Arr(failures)));
+                } else if !failures.is_empty() {
+                    obj.push(("failures".into(), JsonValue::Arr(failures)));
+                }
+                Ok(JsonValue::Obj(obj).to_json())
+            }
+            Err(e) => Err(e),
+        };
+
+        match resp {
+            Ok(json) => {
+                let path = format!("/2018-06-01/runtime/invocation/{req_id}/response");
+                if let Err(e) = http_request(&api, "POST", &path, Some(json.as_bytes()), &[]) {
+                    eprintln!("[inky-lambda][pack] response POST error: {e}");
+                }
+            }
+            Err(e) => {
+                let path = format!("/2018-06-01/runtime/invocation/{req_id}/error");
+                post_lambda_error(&api, &path, "PackError", &e);
+            }
+        }
     }
 }
 
@@ -1139,5 +1953,74 @@ mod tests {
             read_bounded_line(&mut cur, MAX_HTTP_HEADER_LINE_BYTES),
             Err(BodyReadError::TooLarge(_))
         ));
+    }
+
+    #[test]
+    fn test_parse_pack_events_direct_sqs_dedup_and_s3() {
+        // 1. Direct pack job + content-addressed hash substitution
+        let direct = r#"{"chunk_id":"expanded_kv_quant_01","input_s3":"s3://b/in/c1.txt","output_s3":"s3://b/out/{chunk_id}.{hash}.ikv","content_addressed":true}"#;
+        match parse_pack_event(direct, None, None, false).unwrap() {
+            PackEventKind::Single(j) => {
+                assert_eq!(j.chunk_id, "expanded_kv_quant_01");
+                assert_eq!(j.bos_strip, DEFAULT_BOS_STRIP);
+                assert!(j.content_addressed);
+                assert!(j.skip_if_exists);
+                assert_eq!(
+                    resolve_pack_output_s3(&j.output_s3, &j.chunk_id, 0x0123_4567_89ab_cdef, true),
+                    "s3://b/out/expanded_kv_quant_01.0123456789abcdef.ikv"
+                );
+            }
+            other => panic!("expected Single, got {other:?}"),
+        }
+
+        // 2. SQS batch with duplicate chunk_id -> keeps ONLY the newest message for that chunk!
+        let sqs = r#"{
+            "Records": [
+                {"messageId":"m1","body":"{\"chunk_id\":\"chunk_a\",\"input_s3\":\"s3://b/in/v1.txt\",\"output_s3\":\"s3://b/out/\"}"},
+                {"messageId":"m2","body":"{\"chunk_id\":\"chunk_b\",\"input_s3\":\"s3://b/in/b.txt\",\"output_s3\":\"s3://b/out/\"}"},
+                {"messageId":"m3","body":"{\"chunk_id\":\"chunk_a\",\"input_s3\":\"s3://b/in/v2.txt\",\"output_s3\":\"s3://b/out/\"}"}
+            ]
+        }"#;
+        match parse_pack_event(sqs, None, Some("s3://b/meta"), true).unwrap() {
+            PackEventKind::Batch {
+                jobs,
+                is_sqs,
+                deduplicated,
+            } => {
+                assert!(is_sqs);
+                assert_eq!(deduplicated, 1);
+                assert_eq!(jobs.len(), 2);
+                assert_eq!(jobs[0].chunk_id, "chunk_b");
+                assert_eq!(jobs[0].message_id.as_deref(), Some("m2"));
+                assert_eq!(jobs[1].chunk_id, "chunk_a");
+                assert_eq!(jobs[1].message_id.as_deref(), Some("m3"));
+                assert_eq!(jobs[1].input_s3, "s3://b/in/v2.txt");
+                assert_eq!(jobs[1].meta_s3.as_deref(), Some("s3://b/meta/chunk_a.json"));
+            }
+            other => panic!("expected SQS Batch, got {other:?}"),
+        }
+
+        // 3. Direct S3 Event Notification with URL-encoded key (`+` and `%2F`)
+        let s3_ev = r#"{
+            "Records": [{
+                "s3": {
+                    "bucket": {"name": "my-bucket"},
+                    "object": {"key": "staging%2Fmy+chunk.txt"}
+                }
+            }]
+        }"#;
+        match parse_pack_event(s3_ev, Some("s3://my-bucket/ikv"), None, true).unwrap() {
+            PackEventKind::Batch { jobs, is_sqs, .. } => {
+                assert!(!is_sqs);
+                assert_eq!(jobs.len(), 1);
+                assert_eq!(jobs[0].chunk_id, "my chunk");
+                assert_eq!(jobs[0].input_s3, "s3://my-bucket/staging/my chunk.txt");
+                assert_eq!(
+                    resolve_pack_output_s3(&jobs[0].output_s3, "chunk_x", 0xdeadbeef, true),
+                    "s3://my-bucket/ikv/chunk_x.00000000deadbeef.ikv"
+                );
+            }
+            other => panic!("expected S3 Batch, got {other:?}"),
+        }
     }
 }

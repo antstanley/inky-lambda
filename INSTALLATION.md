@@ -196,6 +196,23 @@ python3 tools/niah_ladder.py --target lambda --function inky-lambda-gpu \
 ./deploy/lambda/destroy.sh --region us-east-1 --profile inky-playground --destroy-vpc
 ```
 
+### 6.1 Event-Driven Serverless `.ikv` Packing Pipeline (`--mode pack`)
+
+The exact same `40.6 MB` OCI container also runs as a Scale-to-Zero GPU cartridge packer (`INKY_MODE=pack` / `inky-lambda lambda-pack`, `MaxConcurrency=1`), triggered by debounced SQS FIFO / S3 events (`~74 s` / `~$0.043` per warm `160K` chunk):
+
+```bash
+./deploy/lambda/deploy.sh \
+  --region us-east-1 --profile inky-playground \
+  --mode pack \
+  --image-uri <account>.dkr.ecr.us-east-1.amazonaws.com/inky-lambda:latest \
+  --model-s3 s3://<bucket>/Inkling-2-Mini-Q4_K_M.gguf \
+  --pack-output-s3 s3://<bucket>/cartridges/full_105/ \
+  --pack-meta-s3 s3://<bucket>/cartridges/full_105/_meta/ \
+  --pack-content-addressed --accel-gib 48 --max-envs 4 --min-envs 0
+```
+
+See **[docs/LAMBDA_PACK_PIPELINE.md](docs/LAMBDA_PACK_PIPELINE.md)** and **[tools/pack_coordinator.py](tools/pack_coordinator.py)** for the full S3 → CPU Debouncer → SQS FIFO → GPU Pack Lambda → `router.idx` Publisher architecture and cost model.
+
 ---
 
 ## 7. Regenerating Benchmark Charts

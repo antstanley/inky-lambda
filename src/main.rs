@@ -40,7 +40,8 @@ commands:
   bench             greedy prefill + decode throughput benchmark (supports --sparse & --ikv)
   bench-lanes       multi-lane concurrent throughput & tail-latency benchmark (supports --ikv)
   serve             OpenAI-compatible multi-lane HTTP server (/v1/chat/completions)
-  lambda            AWS Lambda Managed Instances (GPU) multi-concurrency runtime
+  lambda            AWS Lambda Managed Instances (GPU) runtime (infer, or pack via INKY_MODE=pack)
+  lambda-pack       AWS Lambda Managed Instances (GPU) .ikv cartridge packer (SQS/S3/direct events)
   check --ref P     verify logits position-by-position against tools/ref_logits.cpp
   prof              per-kernel-class GPU timing breakdown (via CUDA Events)
   bench-emeans      benchmark e-means vs balanced vs Lloyd IVF clustering & decode routing
@@ -2326,6 +2327,7 @@ fn main() {
             first_ikv,
         ),
         "lambda" => lambda::run_lambda_runtime(&o.model, o.ctx, kv_mode, o.sparse, first_ikv),
+        "lambda-pack" => lambda::run_lambda_pack_runtime(&o.model, o.ctx, kv_mode, o.sparse),
         "check" => check(&o),
         "debug" => debug(&o),
         "prof" => prof(&o),

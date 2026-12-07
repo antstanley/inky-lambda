@@ -140,7 +140,7 @@ On live `g6e.8xlarge` L40S hardware over all `16.74M` tokens, **Full Router v2 d
 | **[BENCHMARKS.md](BENCHMARKS.md)** & **[PHASE6_OUTCOME.md](PHASE6_OUTCOME.md)** | Phases 2b → 5 → 6 CUDA kernel, `WHT-KV4`, `512K` sparse, `.ikv`, `SharedPrefix` & Lambda cold-start benchmarks. |
 | **[LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)** & **[SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)** | Full `64K → 3.25M` (`99.4%` VRAM) NIAH ladders, local NVMe load timings & physical `3.33M` OOM cliff. |
 | **[COST_ANALYSIS.md](COST_ANALYSIS.md)** & **[NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md)** | Verified AWS unit pricing, Lambda vs. Spot TCO break-even (`77.4%`), payload density transport walls & sparse selectivity math. |
-| **[docs/](docs/)** | Detailed lab logs ([ROUTER_V2](docs/ROUTER_V2_EXPERIMENTS.md), [SPARSE_EMEANS](docs/SPARSE_EMEANS_EXPERIMENTS.md), [CHUNKED_RAM_HOTLOAD](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), [LMI_GPU_CARTRIDGE_SHARING](docs/LMI_GPU_CARTRIDGE_SHARING.md)) + historical [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md). |
+| **[docs/](docs/)** | Detailed lab logs ([ROUTER_V2](docs/ROUTER_V2_EXPERIMENTS.md), [LAMBDA_PACK_PIPELINE](docs/LAMBDA_PACK_PIPELINE.md), [SPARSE_EMEANS](docs/SPARSE_EMEANS_EXPERIMENTS.md), [CHUNKED_RAM_HOTLOAD](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), [LMI_GPU_CARTRIDGE_SHARING](docs/LMI_GPU_CARTRIDGE_SHARING.md)) + historical [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md). |
 | **[eval/](eval/)**, **[data/](data/README.md)**, **[charts/](charts/)** | Frozen `REG-20` & `Complex-30` eval suites, **34 canonical CSVs**, and **40 reproducible 200-DPI PNG charts** (`tools/generate_charts.py`). |
 
 <details>

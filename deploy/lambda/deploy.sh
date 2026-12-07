@@ -41,6 +41,15 @@ MAX_CONCURRENCY=8
 MAX_ENVS=1
 MIN_ENVS=0
 TIMEOUT_S=900
+MODE="infer"
+PACK_OUTPUT_S3=""
+PACK_META_S3=""
+PACK_CONTENT_ADDRESSED=0
+SQS_QUEUE_ARN=""
+FN_NAME_SET=0
+MAX_CONC_SET=0
+CTX_SET=0
+MEM_SET=0
 KV8=0
 KV4=0
 SPARSE=0
@@ -54,18 +63,23 @@ while [[ $# -gt 0 ]]; do
     --profile)         PROFILE="$2"; shift 2 ;;
     --vpc-name)        VPC_NAME="$2"; shift 2 ;;
     --cp-name)         CP_NAME="$2"; shift 2 ;;
-    --function-name)   FN_NAME="$2"; shift 2 ;;
+    --function-name)   FN_NAME="$2"; FN_NAME_SET=1; shift 2 ;;
     --image-uri)       IMAGE_URI="$2"; shift 2 ;;
     --model-s3)        MODEL_S3="$2"; shift 2 ;;
     --ikv-s3)          IKV_S3="$2"; shift 2 ;;
-    --ctx)             CTX_LEN="$2"; shift 2 ;;
+    --mode)            MODE="$2"; shift 2 ;;
+    --pack-output-s3)  PACK_OUTPUT_S3="$2"; shift 2 ;;
+    --pack-meta-s3)    PACK_META_S3="$2"; shift 2 ;;
+    --pack-content-addressed) PACK_CONTENT_ADDRESSED=1; shift ;;
+    --sqs-queue-arn)   SQS_QUEUE_ARN="$2"; shift 2 ;;
+    --ctx)             CTX_LEN="$2"; CTX_SET=1; shift 2 ;;
     --chunk)           CHUNK_SIZE="$2"; shift 2 ;;
     --types)           INSTANCE_TYPES="$2"; shift 2 ;;
     --max-vcpu)        MAX_VCPU="$2"; shift 2 ;;
-    --memory-mb)       MEMORY_MB="$2"; shift 2 ;;
+    --memory-mb)       MEMORY_MB="$2"; MEM_SET=1; shift 2 ;;
     --mem-per-vcpu)    MEM_PER_VCPU="$2"; shift 2 ;;
     --accel-gib)       ACCEL_GIB="$2"; shift 2 ;;
-    --max-concurrency) MAX_CONCURRENCY="$2"; shift 2 ;;
+    --max-concurrency) MAX_CONCURRENCY="$2"; MAX_CONC_SET=1; shift 2 ;;
     --max-envs)        MAX_ENVS="$2"; shift 2 ;;
     --min-envs)        MIN_ENVS="$2"; shift 2 ;;
     --timeout)         TIMEOUT_S="$2"; shift 2 ;;
@@ -80,6 +94,24 @@ while [[ $# -gt 0 ]]; do
       exit 2 ;;
   esac
 done
+
+if [[ "$MODE" != "infer" && "$MODE" != "pack" ]]; then
+  echo "Error: --mode must be 'infer' or 'pack' (got '$MODE')." >&2
+  exit 2
+fi
+if [[ "$MODE" == "pack" ]]; then
+  [[ "$FN_NAME_SET" == "0" ]]  && FN_NAME="inky-lambda-gpu-pack"
+  [[ "$MAX_CONC_SET" == "0" ]] && MAX_CONCURRENCY=1
+  [[ "$CTX_SET" == "0" ]]      && CTX_LEN=327680
+  [[ "$MEM_SET" == "0" ]]      && MEMORY_MB=16384
+  KV4=1
+  SPARSE=1
+  EXEC_ROLE_NAME="inky-lambda-lmi-pack-exec-role"
+  if [[ -z "$PACK_OUTPUT_S3" ]]; then
+    echo "Error: --mode pack requires --pack-output-s3 s3://<bucket>/<prefix>/" >&2
+    exit 2
+  fi
+fi
 
 for bin in aws jq; do
   if ! command -v "$bin" >/dev/null 2>&1; then
@@ -114,6 +146,17 @@ if [[ -n "$IKV_S3" ]]; then
   if [[ "$IKV_BUCKET" != "$MODEL_BUCKET" ]]; then
     S3_BUCKETS+=("$IKV_BUCKET")
   fi
+fi
+PACK_WRITE_BUCKETS=()
+if [[ -n "$PACK_OUTPUT_S3" ]]; then
+  OUT_BUCKET=$(extract_s3_bucket "$PACK_OUTPUT_S3" "--pack-output-s3")
+  S3_BUCKETS+=("$OUT_BUCKET")
+  PACK_WRITE_BUCKETS+=("$OUT_BUCKET")
+fi
+if [[ -n "$PACK_META_S3" ]]; then
+  META_BUCKET=$(extract_s3_bucket "$PACK_META_S3" "--pack-meta-s3")
+  S3_BUCKETS+=("$META_BUCKET")
+  PACK_WRITE_BUCKETS+=("$META_BUCKET")
 fi
 echo "Deploying AWS Lambda Managed Instances (GPU) in $REGION (account $ACCOUNT_ID)..."
 
@@ -172,18 +215,43 @@ aws "${AWS_ARGS[@]}" iam attach-role-policy \
   --policy-arn "arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole"
 
 S3_RESOURCES=$(printf '%s\n' "${S3_BUCKETS[@]}" | jq -R . | jq -s '[.[] | ("arn:aws:s3:::" + .), ("arn:aws:s3:::" + . + "/*")] | unique')
-S3_POLICY=$(jq -n --argjson res "$S3_RESOURCES" '{
-  Version: "2012-10-17",
-  Statement: [{
-    Effect: "Allow",
-    Action: ["s3:GetObject", "s3:ListBucket"],
-    Resource: $res
-  }]
-}')
+if [[ "$MODE" == "pack" ]]; then
+  WRITE_RES=$(printf '%s\n' "${PACK_WRITE_BUCKETS[@]}" | jq -R . | jq -s '[.[] | ("arn:aws:s3:::" + . + "/*")] | unique')
+  S3_POLICY=$(jq -n --argjson rres "$S3_RESOURCES" --argjson wres "$WRITE_RES" '{
+    Version: "2012-10-17",
+    Statement: [
+      { Effect: "Allow", Action: ["s3:GetObject", "s3:ListBucket"], Resource: $rres },
+      { Effect: "Allow", Action: ["s3:PutObject"], Resource: $wres }
+    ]
+  }')
+else
+  S3_POLICY=$(jq -n --argjson res "$S3_RESOURCES" '{
+    Version: "2012-10-17",
+    Statement: [{
+      Effect: "Allow",
+      Action: ["s3:GetObject", "s3:ListBucket"],
+      Resource: $res
+    }]
+  }')
+fi
 aws "${AWS_ARGS[@]}" iam put-role-policy \
   --role-name "$EXEC_ROLE_NAME" \
   --policy-name "inky-lambda-s3-model-read" \
   --policy-document "$S3_POLICY"
+if [[ -n "$SQS_QUEUE_ARN" ]]; then
+  SQS_POLICY=$(jq -n --arg q "$SQS_QUEUE_ARN" '{
+    Version: "2012-10-17",
+    Statement: [{
+      Effect: "Allow",
+      Action: ["sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"],
+      Resource: $q
+    }]
+  }')
+  aws "${AWS_ARGS[@]}" iam put-role-policy \
+    --role-name "$EXEC_ROLE_NAME" \
+    --policy-name "inky-lambda-sqs-consumer" \
+    --policy-document "$SQS_POLICY"
+fi
 EXEC_ROLE_ARN="arn:aws:iam::${ACCOUNT_ID}:role/${EXEC_ROLE_NAME}"
 
 echo "Waiting 10s for IAM role propagation..."
@@ -250,6 +318,7 @@ CP_FN_CFG=$(jq -n \
    }}')
 
 ENV_JSON=$(jq -n \
+  --arg mode "$MODE" \
   --arg s3 "$MODEL_S3" \
   --arg ikv "$IKV_S3" \
   --arg ctx "$CTX_LEN" \
@@ -257,8 +326,12 @@ ENV_JSON=$(jq -n \
   --arg kv4 "$KV4" \
   --arg sparse "$SPARSE" \
   --arg chunk "$CHUNK_SIZE" \
+  --arg pack_out "$PACK_OUTPUT_S3" \
+  --arg pack_meta "$PACK_META_S3" \
+  --arg pack_ca "$PACK_CONTENT_ADDRESSED" \
   '{Variables: (
       {
+        INKY_MODE: $mode,
         INKY_MODEL_S3: $s3,
         INKY_MODEL_PATH: "/tmp/model.gguf",
         INKY_IKV_S3: $ikv,
@@ -267,7 +340,11 @@ ENV_JSON=$(jq -n \
         INKY_KV4: $kv4,
         INKY_SPARSE: $sparse,
         INKY_EFFORT: "low"
-      } + (if $chunk != "" then {INK_CHUNK: $chunk} else {} end)
+      }
+      + (if $chunk != "" then {INK_CHUNK: $chunk} else {} end)
+      + (if $pack_out != "" then {INKY_PACK_OUTPUT_S3: $pack_out} else {} end)
+      + (if $pack_meta != "" then {INKY_PACK_META_S3: $pack_meta} else {} end)
+      + (if $pack_ca == "1" then {INKY_PACK_CONTENT_ADDRESSED: "1"} else {} end)
    )}')
 
 wait_last_update_successful() {
