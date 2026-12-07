@@ -1,6 +1,6 @@
 # Installation, Build & Deployment Guide (`inky-lambda`)
 
-> Looking for the story of the experiments, architecture evolution, and live AWS benchmark results? See **[README.md](README.md)** and **[EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md)**.
+> Looking for the story of the experiments, architecture evolution, and live AWS benchmark results? See **[README.md](README.md)** and **[EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md)**. Need help picking an AWS GPU instance (`g6e`, `gr6`/`g6`, `g5`) or RAM/NVMe budget? See **[SIZING_GUIDE.md](SIZING_GUIDE.md)**.
 
 `inky-lambda` is a **zero-dependency** (`libc = "0.2"` only) Rust + CUDA binary with embedded multi-architecture fatbins (`sm_75` T4, `sm_86` A10G, `sm_89` L4/L40S + `compute_89` PTX forward-compatibility).
 

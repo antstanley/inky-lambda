@@ -134,6 +134,7 @@ On live `g6e.8xlarge` L40S hardware over all `16.74M` tokens, **Full Router v2 d
 | Document / Directory | What You'll Find Inside |
 | :--- | :--- |
 | **[INSTALLATION.md](INSTALLATION.md)** | Full build, Spot EC2, AWS Lambda GPU, `.ikv` packing, Router v2 `build-index`/`serve-pool`, and chart-generation guide. |
+| **[SIZING_GUIDE.md](SIZING_GUIDE.md)** | AWS hardware & instance sizing across `g6e` (L40S), `gr6`/`g6` (L4), and `g5` (A10G) for `1M–100M+` RAM/NVMe pools, serverless packing, and `3.25M` single contexts. |
 | **[EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md)** | Cohesive cross-benchmark narrative, 9 systemic findings (`xref_01..08`), limitations & production deployment playbook. |
 | **[MACRO_RAG_KV_CARTRIDGES.md](MACRO_RAG_KV_CARTRIDGES.md)** | Master writeup of Lossless #3 (`4.79×`), `e-means` IVF tradeoffs, `16.74M`-token CPU-RAM hot-loading & exact chunk scaling laws (`25`–`30`). |
 | **[docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md)** | Router v2 + `IRX1` binary index design, `Complex-30` zero-filename + 2-hop eval suite, 9-arm CPU ablations & 6-arm live L40S results (`31`, `32`). |

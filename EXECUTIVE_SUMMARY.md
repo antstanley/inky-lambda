@@ -196,6 +196,7 @@ To make responsible production decisions, every impressive benchmark number abov
 
 | Resource | Purpose |
 | :--- | :--- |
+| **[SIZING_GUIDE.md](SIZING_GUIDE.md)** | **AWS hardware & instance sizing guide:** choosing `g6e` (L40S), `gr6`/`g6` (L4), and `g5` (A10G) across `1M–100M+` RAM/NVMe pools, serverless `lambda-pack`, and `3.25M` contexts. |
 | **[MACRO_RAG_KV_CARTRIDGES.md](MACRO_RAG_KV_CARTRIDGES.md)** | **Master Macro-RAG in KV Space writeup:** Lossless #3 (`4.79×`), `e-means` IVF tradeoffs, `16.74M`-token / 105-chunk CPU-RAM direct-DMA hot-loading, and exact chunked cartridge scaling laws (`25`–`30`, `xref_08`). |
 | [BENCHMARKS.md](BENCHMARKS.md) | Master BEFORE/AFTER report (Phases 2b → 5 → 6 → 3.25M) with 11 embedded charts (`01`, `03`–`11`, `13`). |
 | [LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md) | 15m Sync (`1.15M`), 30m Sync (`1.92M`), and 90m Async (`3.25M`, `14/14` PASS) scaling study (`12`, `13`). |
