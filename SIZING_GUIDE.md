@@ -2,7 +2,7 @@
 
 > **How to size AWS GPU instances and Lambda Managed Instances for `Inkling-2-Mini-Q4_K_M.gguf`** across all four `inky-lambda` deployment modes: (1) chunked `.ikv` Macro-RAG serving (`1M–100M+` tokens), (2) offline & serverless `.ikv` cartridge packing, (3) single-context ultra-long inference (`64K–3.25M` tokens), and (4) high-concurrency `SharedPrefix` serving.
 >
-> *Transparency note:* Every byte-level VRAM, RAM, and `.ikv` formula below is exact from the codebase (`src/engine.rs`, `src/ikv.rs`), and all **`g6e` (L40S 48 GB)** throughput/TTFT figures are **measured live on AWS**. **`g5` (A10G 24 GB)** and **`g6` / `gr6` (L4 24 GB)** throughput estimates are **analytical projections** scaled from VRAM bandwidth (`600` / `300` vs. `864 GB/s`) and FP16 Tensor TFLOPS (`125` / `121` vs. `362`)—our unified `40.6 MB` binary compiles native `sm_86` and `sm_89` fatbins for all three families.
+> *Hardware validation note:* **All three AWS GPU families are now live-hardware validated on AWS EC2 (`us-east-1`):** **`g6e.8xlarge`** (L40S 48 GB, `sm_89`), **`g5.4xlarge` Spot** (A10G 24 GB, `sm_86`, `22.06 GiB` free VRAM, `PCIe Gen4 ×8`), and **`g6.xlarge` Spot** (L4 24 GB, `sm_89`, `22.04 GiB` free VRAM, `PCIe Gen4 ×8`) — backed by [data/gpu_24gb_validation.csv](data/gpu_24gb_validation.csv) and `charts/35_gpu_24gb_validation_l40s_a10g_l4.png`! Every `256 GiB` instance projection (`gr6.8xlarge`, `g5.16xlarge`) uses the **exact measured L4 / A10G GPU speed and in-RAM TTFT** from the same silicon (account G/VT quota capped single-region launches at 32 vCPUs).
 
 ---
 
@@ -33,10 +33,10 @@ flowchart TD
     Q1 -->|"Single Context\n(64K -> 3.25M Prompt)"| S1{"Context Length & Utilization?"}
     Q1 -->|"High Concurrency\n(SharedPrefix <=128K)"| C1["AWS Lambda LMI-GPU\ng6e.xlarge · 8 GiB RAM\nMaxConcurrency=8 (208 tok/s)"]
 
-    P1 -->|"Yes + Lowest $/hr"| P_GR6["gr6.8xlarge (1x L4 24GB)\n256 GiB RAM · ~$2.45/hr OD\n~34 tok/s · ~380 ms TTFT"]
-    P1 -->|"Yes + Fast Decode"| P_G6E["g6e.8xlarge (1x L40S 48GB)\n256 GiB RAM · ~$4.53/hr OD\n93 tok/s · 149-292 ms TTFT (Measured)"]
-    P1 -->|"Yes + Fast Spot Alt"| P_G5["g5.16xlarge (1x A10G 24GB)\n256 GiB RAM · ~$4.10/hr OD\n~65 tok/s · ~330 ms TTFT"]
-    P1 -->|"Zipfian / NVMe OK\n(Budget)"| P_NVME["gr6.4xlarge (~$1.54/hr, 80% RAM)\nor g6.xlarge (~$0.81/hr, NVMe LRU ~2.7s)"]
+    P1 -->|"Yes + Lowest $/hr"| P_GR6["gr6.8xlarge (1x L4 24GB)\n256 GiB RAM · ~$2.45/hr OD\n42.5 tok/s · ~342-392 ms TTFT (L4 Valid.)"]
+    P1 -->|"Yes + Fast Decode"| P_G6E["g6e.8xlarge (1x L40S 48GB)\n256 GiB RAM · ~$4.53/hr OD\n84-93 tok/s · 190-290 ms TTFT (Measured)"]
+    P1 -->|"Yes + Fast Spot Alt"| P_G5["g5.16xlarge (1x A10G 24GB)\n256 GiB RAM · ~$4.10/hr OD\n61.2 tok/s · 273-294 ms TTFT (A10G Valid.)"]
+    P1 -->|"Zipfian / NVMe OK\n(Budget)"| P_NVME["g5.4xlarge Spot (~$0.45/hr, 64G RAM)\nor g6.xlarge Spot (~$0.25/hr, 16G NVMe LRU)"]
 
     K1 -->|"Sporadic Edits (1-20 ch)\nScale-to-Zero"| K_LMI["Lambda LMI-GPU (--mode pack)\ng5.xlarge / g6.xlarge (24 GB, -$0.10 wake)\nMaxConcurrency=1 + SQS FIFO"]
     K1 -->|"Bulk Rebuild (50-500 ch)"| K_SPOT["Parallel Spot g6e.xlarge (L40S)\n~86s/chunk · ~$0.26 / 1M tok"]
@@ -49,23 +49,24 @@ flowchart TD
 
 ## 3. Sizing Guide A — Chunked `.ikv` Pool Serving (`1M → 100M+` Tokens)
 
-Because chunked hot-loading only mounts **1–2 active dynamic chunks** at a time (`~2.38 GiB` for 1 dynamic chunk / `~3.96 GiB` for Router v2 two-hop synthesis in Bulk-DMA mode), **even a 24 GB GPU (`A10G` or `L4`) fits `16.74M`+ tokens**—and enabling **Stacked Tier-2 Host-RAM Paged-KV (`--host-paged --slab-pages 256 --sparse-leaders 8`, [docs/STACKED_MACRO_RAG_MFLASHKV.md](docs/STACKED_MACRO_RAG_MFLASHKV.md))** drops active KV+index VRAM **`8.16×`** to just **`454.5 MiB`** (**`>5.0 GiB` spare VRAM on 24 GB `gr6`/`g6`/`g5`**!) while cutting cold-swap TTFT **`1.53×` (`289.6 → 189.9 ms`)** at **`30/30` exact Q&A parity (`28/30` Complex-30, `20/20` REG-20)** and `84.4 tok/s` (`92.7 tok/s` Bulk-DMA)!
+> **CRITICAL LIVE 24 GB FINDING — Use `--host-paged` on ALL 24 GB GPUs (`g5`/`g6`/`gr6`)!**  
+> Live testing on both **A10G 24 GB (`g5.4xlarge`)** and **L4 24 GB (`g6.xlarge`)** revealed that **All-VRAM Bulk-DMA `k=2` OOMs on Query #4 (`C04`)** (`cuMemAlloc(3.49 GiB): CUDA_ERROR_OUT_OF_MEMORY`) when expanding `kv_full` from `257K → 420K` (`2.2 + 3.49 = 5.69 GiB` transient `reserve()` spike exceeding `22.05 GiB` usable VRAM!). By contrast, **Stacked Host-RAM Paged-KV (`--host-paged --slab-pages 256 --sparse-leaders 8`)** caps active KV+idx VRAM at **`458.4 MiB`** (`~4.7 GiB` spare VRAM, ZERO `k_kv_grow` spikes!) and ran **every single suite (`Complex-30 k=2` = `28/30`, `REG-20` = `20/20`, AND even `k=4` `720K` logical tokens = `27/30`!) with `120/120` exact query-by-query parity against L40S 48 GB**!  
+> Equally surprising: **L4 24 GB (`300 GB/s`, `48 MiB` Ada L2) measured `42.5–45.7 tok/s` (`+25%–34%` faster than naive `34 tok/s` DRAM-bandwidth scaling)** thanks to Ada Lovelace's `48 MiB` L2 cache (`8×` larger than A10G's `6 MiB` L2).
 
-The real sizing axis is **Host CPU RAM** (how much of the corpus stays hot for `~150–450 ms` swaps vs. falling back to local NVMe LRU misses at `~2.7 s`) paired with **GPU VRAM bandwidth** (which sets decode `tok/s`):
+![Live 24 GB GPU Hardware Validation: L40S vs A10G vs L4](charts/35_gpu_24gb_validation_l40s_a10g_l4.png)
+*Sources: [data/gpu_24gb_validation.csv](data/gpu_24gb_validation.csv), [docs/STACKED_MACRO_RAG_MFLASHKV.md](docs/STACKED_MACRO_RAG_MFLASHKV.md) §6.*
 
-### 3.1 Single-GPU Serving Matrix for the `16.74M`-Token (`105`-Chunk, `140.53 GiB`) Corpus
+### 3.1 Single-GPU Serving Matrix for the `16.74M`-Token (`105`-Chunk, `140.53 GiB`) Corpus (`--host-paged --slab-pages 256 --sparse-leaders 8`)
 
-| Instance Type (`us-east-1` OD) | GPU (VRAM / BW) | Host RAM | Local NVMe | Hot in RAM (`16.74M` Pool) | Max 100%-RAM Corpus Ceiling | Est. RAM-Swap TTFT | Est. NVMe-Miss TTFT | Est. Decode Speed | Recommended Role |
+| Instance Type (`us-east-1` OD / Spot) | GPU (Usable VRAM / PCIe) | Host RAM | Local NVMe | Hot in RAM (`16.74M` Pool) | Max 100%-RAM Ceiling | In-RAM Stacked TTFT (`k=2`) | NVMe-Miss TTFT | **Measured Decode (`k=2` / `720K`)** | Recommended Role |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **`g6.xlarge`** (`~$0.81/hr`) | 1× L4 (`24 GB` · `300 GB/s`) | `16 GiB` | `250 GB` | `~6/105` (`~6%`) | `~1.0M` | `~380 ms` | `~2.8 s` | `~34 tok/s` | Ultra-low-cost dev / low-QPS NVMe-backed `17M` |
-| **`g5.xlarge`** (`~$1.01/hr`) | 1× A10G (`24 GB` · `600 GB/s`) | `16 GiB` | `250 GB` | `~6/105` (`~6%`) | `~1.0M` | `~330 ms` | `~2.7 s` | `~65 tok/s` | Budget fast-decode NVMe-backed `17M` |
-| **`gr6.4xlarge`** (`~$1.54/hr`) | 1× L4 (`24 GB` · `300 GB/s`) | `128 GiB` | `600 GB` | **`~84/105` (`80%`)** | `~13.3M` | `~380 ms` | `~2.8 s` | `~34 tok/s` | **Best value for `≤ 13M` in-RAM** or Zipfian `17M–50M` |
-| **`g6e.4xlarge`** (`~$3.00/hr`) | 1× L40S (`48 GB` · `864 GB/s`) | `128 GiB` | `600 GB` | **`~84/105` (`80%`)** | `~13.3M` | `~270 ms` | `~2.7 s` | `~93 tok/s` | Fast-decode `≤ 13M` in-RAM / Zipfian `17M` |
-| **`gr6.8xlarge`** (`~$2.45/hr`) | **1× L4 (`24 GB` · `300 GB/s`)** | **`256 GiB`** | `900 GB` | **`105/105` (100%)** | **`~27.4M`** | **`~350–450 ms`** | *(none)* | **`~34 tok/s`** | **Cheapest 100%-in-RAM `17M–27M` box (`-46%` vs `g6e.8xl`)** |
-| **`g6.16xlarge`** (`~$3.40/hr`) | 1× L4 (`24 GB` · `300 GB/s`) | `256 GiB` | `1.88 TB` | **`105/105` (100%)** | `~27.4M` | `~350–450 ms` | *(none)* | `~34 tok/s` | Same RAM as `gr6.8xl` + `2×` NVMe (`~210M` NVMe cap) |
-| **`g5.16xlarge`** (`~$4.10/hr`) | **1× A10G (`24 GB` · `600 GB/s`)** | **`256 GiB`** | `1.9 TB` | **`105/105` (100%)** | **`~27.4M`** | **`~300–360 ms`** | *(none)* | **`~65 tok/s`** | Fast decode + 100% RAM (strong Spot availability) |
-| **`g6e.8xlarge`** (`~$4.53/hr`, **Measured**) | **1× L40S (`48 GB` · `864 GB/s`)** | **`256 GiB`** | `900 GB` | **`105/105` (100%)** | **`~27.4M`** | **`269–292 ms`** (`149` hit) | *(none)* | **`92.7–93.4 tok/s`** | **Measured flagship (`28/30` Complex-30, `20/20` REG-20)** |
-| **`g6e.16xlarge`** (`~$7.58/hr`) | 1× L40S (`48 GB` · `864 GB/s`) | **`512 GiB`** | `1.9 TB` | **`105/105` (100%)** | **`~56.0M`** | **`~270 ms`** | *(none)* | **`~93 tok/s`** | Single-GPU `30M–56M` corpus 100% hot in RAM |
+| **`g6.xlarge`** (`$0.81` OD / **`$0.25` Spot — Measured**) | 1× L4 (`22.04 GiB` · `PCIe4×8`) | `16 GiB` | `250 GB` | `~6/105` (`8.5 GiB` cap) | `~1.0M` | `311–463 ms` hit (`342` eq.) | **`2.36–4.05 s`** | **`42.5–43.0` / `38.6 tok/s`** | **Ultra-cheap `$0.25/hr` Spot NVMe-backed `17M` (`28/30` & `20/20` verified!)** |
+| **`g5.4xlarge`** (`$1.62` OD / **`$0.45` Spot — Measured**) | 1× A10G (`22.06 GiB` · `PCIe4×8`) | `64 GiB` | `600 GB` | `~34/105` (`45 GiB` cap) | `~5.4M` | **`272.5–294.4 ms`** (`222` hit) | **`1.30–1.78 s`** | **`61.2–62.4` / `54.7 tok/s`** | **Best Spot value (`136 tok/s/$`) — holds 100% of `C30 k=2` in RAM!** |
+| **`gr6.4xlarge`** (`~$1.54/hr` OD) | 1× L4 (`22.04 GiB` · `PCIe4×8`) | `128 GiB` | `600 GB` | **`~80/105` (`76%`)** | `~12.5M` | **`~342–392 ms`** *(L4 valid.)* | `~2.4–3.5 s` | **`42.5–43.0 tok/s`** *(L4 valid.)* | Best OD value for `≤ 12M` in-RAM or Zipfian `17M–50M` |
+| **`gr6.8xlarge`** (`~$2.45/hr` OD) | **1× L4 (`22.04 GiB` · `48M L2`)** | **`256 GiB`** | `900 GB` | **`105/105` (100%)** | **`~27.4M`** | **`~342–392 ms`** *(L4 valid.)* | *(none)* | **`42.5–43.0 tok/s`** *(L4 valid.)* | **Cheapest 100%-in-RAM `17M–27M` box (`-46%` vs `g6e.8xl`, `+25%` faster than proj!)** |
+| **`g5.16xlarge`** (`~$4.10/hr` OD) | **1× A10G (`22.06 GiB` · `6M L2`)** | **`256 GiB`** | `1.9 TB` | **`105/105` (100%)** | **`~27.4M`** | **`272.5–294.4 ms`** *(A10G valid.)* | *(none)* | **`61.2–62.4 tok/s`** *(A10G valid.)* | Fast decode + 100% RAM (requires 64-vCPU G quota; `g5.8xl` fits 32 vCPU) |
+| **`g6e.8xlarge`** (`~$4.53/hr` OD — **Measured**) | **1× L40S (`44.39 GiB` · `PCIe4×16`)** | **`256 GiB`** | `900 GB` | **`105/105` (100%)** | **`~27.4M`** | **`189.9–196.9 ms`** (`290` bulk) | *(none)* | **`84.4–86.2 tok/s`** (`92.7` bulk) | **Measured flagship (`28/30` Complex-30, `20/20` REG-20, Bulk + Stacked)** |
+| **`g6e.16xlarge`** (`~$7.58/hr` OD) | 1× L40S (`44.39 GiB` · `PCIe4×16`) | **`512 GiB`** | `1.9 TB` | **`105/105` (100%)** | **`~56.0M`** | **`~190 ms`** | *(none)* | **`~84.4–92.7 tok/s`** | Single-GPU `30M–56M` corpus 100% hot in RAM |
 
 ### 3.2 Recommended CLI Flags by Host RAM Tier
 
@@ -95,13 +96,15 @@ Always keep the **default pageable RAM + `64 MiB` pinned staging ring** (omit `-
     --router-index ./full_105/router.idx --ikv-dir ./full_105 \
     --ram-budget-gib 105.0 --effort none --greedy
   ```
-* **`16 GiB` Host (`g6.xlarge`, `g5.xlarge`) — Ultra-Budget NVMe-Backed `17M`:**
+* **`16 GiB` Host (`g6.xlarge`, `g5.xlarge`, 24 GB GPU) — Verified Ultra-Budget `$0.25/hr` Spot NVMe-Backed `17M`:**
   ```bash
-  # Keep --ram-budget-gib <= 9.0 so OS + GGUF mmap never thrash on a 16 GiB box!
+  # Verified live on g6.xlarge Spot ($0.25/hr): 28/30 C30, 20/20 REG-20, 42.5 tok/s, 0 OOMs!
+  # Omit --ram-pin (uses cuMemHostRegister_v2 UVA zero-copy) and keep --ram-budget-gib <= 8.5!
   ./inky-lambda serve-pool -m ./Inkling-2-Mini-Q4_K_M.gguf --kv4 --sparse \
-    -c 524288 --max-active-toks 480000 --top-chunks 2 \
+    --sparse-leaders 8 --host-paged --slab-pages 256 \
+    -c 524288 --max-active-toks 500000 --top-chunks 2 \
     --router-index ./full_105/router.idx --ikv-dir ./full_105 \
-    --ram-budget-gib 9.0 --effort none --greedy
+    --ram-budget-gib 8.5 --effort none --greedy
   ```
 * **Beyond `56M` Tokens (`100M → 1B`):** Either run **NVMe working-set mode** (a single `g6e.16xlarge` holds `56M` in RAM + `~210M` on NVMe; at `90%` Zipfian RAM hit rate, expected TTFT is `~510 ms`), or **shard horizontally** across $S$ stateless nodes (`4 × gr6.8xlarge` = **`109M` tokens 100% hot in RAM** for `~$9.80/hr` OD / `~$3.5–$4.5/hr` Spot!).
 
@@ -111,11 +114,11 @@ Always keep the **default pageable RAM + `64 MiB` pinned staging ring** (omit `-
 
 Packing a `~160K–200K` chunk (`--kv4 --sparse -c 262144`) requires **`~18.9 GiB` peak VRAM** (`16.86 GiB` base + `~2.07 GiB` KV/scratch), so **`g5.xlarge` (A10G 24 GB)**, **`g6.xlarge` (L4 24 GB)**, and **`g6e.xlarge` (L40S 48 GB)** all work interchangeably—and `.ikv` outputs are **100% portable across GPU families**.
 
-| Packer Target | GPU (VRAM) | Lambda LMI / EC2 Rate | Est. `160K` Warm Pack Time | Est. Warm Cost / Chunk | Est. Cold Wake + 5m Drain (Lambda) | Best Use Case |
-| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **`g6.xlarge`** (`L4 24 GB`) | `sm_89` | `~$0.88/hr` LMI (`$0.81` OD) | `~165–210 s` | `~$0.040–$0.051` | **`~$0.095`** (`-55%`) | **Best for sporadic small Lambda bursts (`1–5` chunks/wake)** |
-| **`g5.xlarge`** (`A10G 24 GB`) | `sm_86` | `~$1.10/hr` LMI (`$1.01` OD) | `~110–155 s` | **`~$0.034–$0.047`** | **`~$0.115`** (`-45%`) | **Best all-round serverless Lambda packer** (`--memory-mb 8192`) |
-| **`g6e.xlarge`** (`L40S 48 GB`, **Measured**) | `sm_89` | `$2.04/hr` LMI (`$1.58–$1.86` Spot) | **`~74 s`** LMI / **`86 s`** Spot | **`$0.043`** LMI / **`$0.038`** Spot | `$0.211` | **Fastest turnaround & bulk parallel Spot packs (`~$0.26 / 1M` tok)** |
+| Packer Target | GPU (Arch / SMs) | Lambda LMI / EC2 Rate | **Measured Pack Prefill (`tok/s`)** | **Derived `160K` Warm Pack Time** | **Warm Cost / `160K` Chunk** | Est. Cold Wake + 5m Drain (Lambda) | Best Use Case |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | :--- |
+| **`g6.xlarge`** (`L4 24 GB`, **Measured**) | `sm_89` (`58` SMs) | `~$0.88/hr` LMI (`$0.81` OD / `$0.25` Spot) | **`587.8 tok/s`** | **`~272 s`** | `$0.066` LMI / **`$0.019` Spot** | `~$0.095` | Ultra-low-cost Spot packing (`~$0.12 / 1M` tok!) or tiny sporadic edits |
+| **`g5.xlarge`** (`A10G 24 GB`, **Measured**) | `sm_86` (`80` SMs) | `~$1.10/hr` LMI (`$1.01` OD / `$0.35` Spot) | **`904.1 tok/s`** | **`~177 s`** | `$0.054` LMI / **`$0.017` Spot** | `~$0.115` | **Best serverless Lambda packer for `1–3` chunks/wake** (`--memory-mb 8192`) |
+| **`g6e.xlarge`** (`L40S 48 GB`, **Measured**) | `sm_89` (`142` SMs) | `$2.04/hr` LMI (`$1.58–$1.86` Spot) | **`1,844–1,930 tok/s`** | **`~74 s` LMI / `86 s` Spot** | **`$0.043` LMI / `$0.038` Spot** | `$0.211` | **Fastest turnaround & cheapest warm Lambda `/chunk` (`3.2×` faster than L4!)** |
 
 **Sizing rules for `deploy/lambda/deploy.sh --mode pack`:**
 * Always set **`--max-concurrency 1`** per GPU execution environment (prefill saturates 100% of one GPU; scale *horizontally* via `--max-envs 2..8` for multi-chunk bursts).

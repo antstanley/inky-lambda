@@ -9,10 +9,10 @@ By the end of the run, that same `~40.6 MB` zero-dependency binary was serving:
 * **`16.74 million` live searchable tokens (`23,811` notes, `105` pre-compiled `.ikv` cartridges, `140.53 GiB`) on ONE GPU (`5.15×` past physical L40S VRAM)** via **Router v2 (`IRX1` BLAKE3 binary index)** stacked with **MFlashKV-style Tier-2 Host-RAM Paged-KV** (`--host-paged`, zero `.ikv` recompilation)—delivering **`28/30` (93.3%; `100%` conditional, `30/30` exact parity with all-VRAM Bulk-DMA)** live Q&A on `Complex-30` and **`20/20` (100%)** on `REG-20` in just **`454.5 MiB` active KV+index VRAM (`8.16×` less avg / `8.82×` less peak)** at **`189.9 ms` cold-swap TTFT (`1.53×` faster)** and **`84.4 tok/s`** (`92.7 tok/s` in all-VRAM Bulk-DMA mode).
 
 > **Want to build, run, or deploy on AWS?** All build, EC2 Spot, Lambda GPU, `.ikv` cartridge, and Router v2 commands live in **[INSTALLATION.md](INSTALLATION.md)**.  
-> **Want the complete cross-benchmark synthesis?** Read **[EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md)**, backed by **36 canonical CSVs** in [data/](data/README.md) and **42 reproducible PNG charts** in `charts/`.
+> **Want the complete cross-benchmark synthesis?** Read **[EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md)**, backed by **37 canonical CSVs** in [data/](data/README.md) and **43 reproducible PNG charts** in `charts/`.
 
 ![inky-lambda Headline Gains Across Experiments](charts/01_headline_gains.png)
-*All 42 charts in this repository are reproducibly generated from [data/](data/README.md) via `uv run tools/generate_charts.py`.*
+*All 43 charts in this repository are reproducibly generated from [data/](data/README.md) via `uv run tools/generate_charts.py`.*
 
 ---
 
@@ -129,7 +129,8 @@ Inspired by **Zack Frank's [MFlashKV v2 / `inkling-llama-hive`](https://famelos.
 Across **22 controlled live L40S (`g6e.8xlarge`) experiments** (`4` `3.19M prof` runs + `18` `16.74M`-token pool arms), stacking unlocked a new Pareto frontier and surfaced three crisp scientific findings:
 * **Hero Stacked `8L k=2 Pool=256` (`Arm 15`) matches all-VRAM Bulk-DMA (`Arm 1`) `30/30` query-for-query (`28/30 = 93.3%` Complex-30, `20/20 = 100%` REG-20):** Slashes active KV+index VRAM **`8.16×` avg / `8.82×` peak** (`3,709.9 / 4,052.5 MiB → 454.5 / 459.4 MiB`, freeing `>5.0 GiB` on 24 GB L4/A10G GPUs!) and cuts cold-swap TTFT **`1.53×`** (`289.6 → 189.9 ms`, shrinking `141.2 ms` bulk KV DMA **`28.2×`** to `5.0 ms` precomputed summary DMA) while sustaining **`84.4 tok/s`** (`84.7%` warm slab hit inside one unbroken CUDA Graph).
 * **4-leader cross-pass basin-lock sharing (`--sparse-leaders 4`) speeds up `3.19M prof` `score_pg` `2.05×` (`3.150 → 1.538 ms`, lifting decode `71.4 → 80.6 tok/s`, or `88.5 tok/s` with `3.06×` smaller index without centroids)**—and confirms `Basin4` beats `CrossPass4` (`27/30` vs. `26/30` bulk at `k=2`), while exposing a sharp **distractor-crowding cliff past `k=2`** (`4L` collapses to `16/30` at `k=4` / `720K` as `L11p2` locks prematurely onto distractors, whereas `8L` recovers **`27/30` (+36.7 pp)** in `547 MiB` VRAM).
-* **Tier-2 Paged-KV cannot replace Tier-1 Macro-RAG:** Mounting `k=12` chunks (`1.98M` logical tokens in just `1.10 GiB` VRAM) reaches `30/30` (100%) routing yet still drops to `16/30` (`8L`) / `11/30` (`4L`) under fixed `top_k=64` (`0.41%` coverage). Stacking selective Tier-1 Macro-RAG (`k=2`) with compact Tier-2 Host-RAM Paged-KV strictly dominates either alone. *(Details & full attribution: [docs/STACKED_MACRO_RAG_MFLASHKV.md](docs/STACKED_MACRO_RAG_MFLASHKV.md).)*
+* **Tier-2 Paged-KV cannot replace Tier-1 Macro-RAG:** Mounting `k=12` chunks (`1.98M` logical tokens in just `1.10 GiB` VRAM) reaches `30/30` (100%) routing yet still drops to `16/30` (`8L`) / `11/30` (`4L`) under fixed `top_k=64` (`0.41%` coverage). Stacking selective Tier-1 Macro-RAG (`k=2`) with compact Tier-2 Host-RAM Paged-KV strictly dominates either alone.
+* **Live 24 GB GPU Hardware Validation (`A10G sm_86` on `g5.4xlarge` Spot + `L4 sm_89` on `g6.xlarge` Spot, `us-east-1`):** Live testing proved that All-VRAM Bulk-DMA `k=2` **OOMs on Query #4 (`C04`)** on BOTH 24 GB GPUs (`3.49 GiB` `reserve()` growth spike > `22.05 GiB` usable VRAM), whereas **Stacked Host-RAM Paged-KV passes EVERY suite (`28/30` `C30 k=2`, `20/20` `REG-20`, AND `27/30` `720K` `k=4`!) with `120/120` exact query parity and `~4.7 GiB` spare VRAM** — hitting **`61.2–62.4 tok/s`** on A10G (`273 ms` in-RAM TTFT) and **`42.5–43.0 tok/s`** on L4 (**`+25%–34%` faster than naive DRAM-BW scaling** thanks to L4's `48 MiB` Ada L2, even running all `16.74M` tokens on a `$0.25/hr` `16 GiB` RAM `g6.xlarge` Spot box!). *(Details & full attribution: [docs/STACKED_MACRO_RAG_MFLASHKV.md](docs/STACKED_MACRO_RAG_MFLASHKV.md), [SIZING_GUIDE.md](SIZING_GUIDE.md).)*
 
 ![Stacked Macro-RAG + MFlashKV Pareto Frontier & Scaling Laws](charts/33_stacked_mflashkv_pareto_and_scaling.png)
 
@@ -139,7 +140,7 @@ Across **22 controlled live L40S (`g6e.8xlarge`) experiments** (`4` `3.19M prof`
 
 * **Sparse `SharedPrefix` for Multi-Lane Serving (`k_attn_lanes`):** Today, multi-lane `SharedPrefix` runs *dense* attention over the shared prefix (`21–32 tok/s` on `684K` vs. `88–93 tok/s` sparse). Wiring one shared read-only Split-SoA `KvPageWht2` index (`143 MiB` @ `684K`) into `k_attn_lanes` is the #1 next engine upgrade to unlock `8–48` concurrent users over `684K+` cartridges or hot-swapped RAM pools on a single L40S ([docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md)).
 * **Zero-Lexical-Overlap Semantic Routing:** Router v2 solved deep-body, `camelCase`, OKF hub, and 2-hop lexical routing (`28/30`), while purely conceptual paraphrases sharing zero stems—or shared-entity clauses like `C21`—would benefit from fusing a compact dense note-embedding or VRAM-resident `e-means` subblock KV-centroid scorer.
-* **Remaining Verification Matrix:** Live `g5`/`g6` (`24 GB`) runs, multi-depth (`0.05..0.95`) RULER evals at `1M–3.25M`, and three post-audit GPU checks (`R2-01` 2-lane non-prefix sparse, `R2-04` `--slice` KL, `--use_fast_math` SASS).
+* **Remaining Verification Matrix:** Multi-depth (`0.05..0.95`) RULER evals at `1M–3.25M` and three post-audit GPU checks (`R2-01` 2-lane non-prefix sparse, `R2-04` `--slice` KL, `--use_fast_math` SASS). *(24 GB `g5` A10G & `g6` L4 live validation completed — see [SIZING_GUIDE.md](SIZING_GUIDE.md) and [docs/STACKED_MACRO_RAG_MFLASHKV.md §6](docs/STACKED_MACRO_RAG_MFLASHKV.md#6-live-24-gb-gpu-hardware-validation-nvidia-a10g-sm_86--l4-sm_89)!)*
 
 ---
 
@@ -157,7 +158,7 @@ Across **22 controlled live L40S (`g6e.8xlarge`) experiments** (`4` `3.19M prof`
 | **[LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)** & **[SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)** | Full `64K → 3.25M` (`99.4%` VRAM) NIAH ladders, local NVMe load timings & physical `3.33M` OOM cliff. |
 | **[COST_ANALYSIS.md](COST_ANALYSIS.md)** & **[NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md)** | Verified AWS unit pricing, Lambda vs. Spot TCO break-even (`77.4%`), payload density transport walls & sparse selectivity math. |
 | **[docs/](docs/)** | Detailed lab logs ([STACKED_MACRO_RAG_MFLASHKV](docs/STACKED_MACRO_RAG_MFLASHKV.md), [ROUTER_V2](docs/ROUTER_V2_EXPERIMENTS.md), [LAMBDA_PACK_PIPELINE](docs/LAMBDA_PACK_PIPELINE.md), [SPARSE_EMEANS](docs/SPARSE_EMEANS_EXPERIMENTS.md), [CHUNKED_RAM_HOTLOAD](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), [LMI_GPU_CARTRIDGE_SHARING](docs/LMI_GPU_CARTRIDGE_SHARING.md)) + historical [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md). |
-| **[eval/](eval/)**, **[data/](data/README.md)**, **[charts/](charts/)** | Frozen `REG-20` & `Complex-30` eval suites, **36 canonical CSVs**, and **42 reproducible 200-DPI PNG charts** (`tools/generate_charts.py`). |
+| **[eval/](eval/)**, **[data/](data/README.md)**, **[charts/](charts/)** | Frozen `REG-20` & `Complex-30` eval suites, **37 canonical CSVs**, and **43 reproducible 200-DPI PNG charts** (`tools/generate_charts.py`). |
 
 <details>
 <summary><strong>Source Tree Layout (Zero External Crates Beyond <code>libc = "0.2"</code>)</strong></summary>

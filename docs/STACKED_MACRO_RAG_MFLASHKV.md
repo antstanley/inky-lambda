@@ -160,7 +160,32 @@ Comparing `Pool=256` vs. `Pool=512` at `k=4` (`721K` tokens):
 
 ---
 
-## 6. Production Impact & Recommended Commands
+## 6. Live 24 GB GPU Hardware Validation (NVIDIA A10G `sm_86` & L4 `sm_89`)
+
+To verify that our VRAM compression genuinely unlocks 24 GB AWS GPUs (rather than relying on analytical projections), we ran the exact same `16.74M`-token `105`-chunk validation matrix live on **both** AWS 24 GB GPU families in `us-east-1` (`$0.00/GB` S3 VPC Gateway pull):
+- **NVIDIA A10G 24 GB (`g5.4xlarge` Spot, `~$0.45/hr`, `us-east-1c`):** `22.06 GiB` usable free VRAM, `sm_86` (`80` SMs), `600 GB/s` GDDR6, `6 MiB` L2, **`PCIe Gen4 ×8`**, `64 GiB` RAM, `600 GB` NVMe (`pin=false` via `cuMemHostRegister_v2` UVA zero-copy; 2-pass runs hold all 28 `Complex-30` chunks / 12 `REG-20` chunks 100% in RAM on Pass 2 for exact `g5.16xlarge`-equivalent timings).
+- **NVIDIA L4 24 GB (`g6.xlarge` Spot, `~$0.25/hr`, `us-east-1d`):** `22.04 GiB` usable free VRAM, `sm_89` (`58` SMs), `300 GB/s` GDDR6, **`48 MiB` L2**, **`PCIe Gen4 ×8`**, `16 GiB` RAM (`--ram-budget-gib 8.5` NVMe-LRU), `250 GB` NVMe (`pin=false` UVA zero-copy).
+
+### 6.1 Three-GPU Live Hardware Matrix (`L40S 48 GB` vs. `A10G 24 GB` vs. `L4 24 GB`)
+
+| GPU / Instance | Usable VRAM & PCIe | Bulk-DMA `8L k=2` (`Complex-30`) | **HERO Stacked `8L k=2 Pool=256` (`Complex-30`)** | **HERO Stacked `REG-20`** | **Stacked `8L k=4` (`720K`!)** | `256K / 512K prof` (`8L` / `4L`) | `53K` Pack Prefill |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **L40S 48 GB** (`g6e.8xl`, `sm_89`) | `44.39 GiB` · `PCIe4×16` | **`28/30`**, `4,053 MiB` pk, `289.6 ms`, `92.7 tok/s` | **`28/30`**, `459.4 MiB` pk, **`189.9 ms`**, **`84.4 tok/s`** (`84.7%` hit) | **`20/20`**, `196.9 ms`, **`86.2 tok/s`** (`88.0%`) | **`27/30`**, `550.3 MiB`, `240.3 ms`, **`75.7 tok/s`** | `93.0 / 89.5 tok/s` | `1,930 tok/s` (`~83 s/160K`) |
+| **A10G 24 GB** (`g5.4xl` Spot, `sm_86`) | `22.06 GiB` · `PCIe4×8` | **❌ OOM on `C04`!** (`cuMemAlloc(3.49 GiB)` spike) | **`28/30`** *(30/30 parity!)*, **`458.4 MiB`** pk, **`272.5 ms`** RAM, **`61.2 tok/s`** (`84.7%`) | **`20/20`**, **`294.4 ms`** RAM (`222` hit), **`62.4 tok/s`** (`88.0%`) | **`27/30`** *(30/30 parity!)*, `541.5 MiB`, **`54.7 tok/s`** (`73.5%`) | **`65.7 / 62.6 tok/s`** (`65.8` @ `4L`) | **`904.1 tok/s`** (`~177 s/160K`) |
+| **L4 24 GB** (`g6.xl` Spot, `sm_89`) | `22.04 GiB` · `PCIe4×8` | **❌ OOM on `C04`!** (`cuMemAlloc(3.49 GiB)` spike) | **`28/30`** *(30/30 parity!)*, **`458.4 MiB`** pk, **`341.5 ms`** eq. (`4.05 s` NVMe), **`42.5 tok/s`** (`84.7%`) | **`20/20`**, **`367.8 ms`** hit (`392.2` eq.), **`43.0 tok/s`** (`88.0%`) | **`27/30`** *(30/30 parity!)*, `541.5 MiB`, **`38.6 tok/s`** (`73.5%`) | **`45.7 / 44.0 tok/s`** (`45.9` @ `4L`) | **`587.8 tok/s`** (`~272 s/160K`) |
+
+![Live 24 GB GPU Hardware Validation: L40S vs A10G vs L4](../charts/35_gpu_24gb_validation_l40s_a10g_l4.png)
+*Figure 3 — Live 3-GPU validation across L40S 48 GB, A10G 24 GB (`g5.4xlarge` Spot), and L4 24 GB (`g6.xlarge` Spot). Source: [`data/gpu_24gb_validation.csv`](../data/gpu_24gb_validation.csv).*
+
+### 6.2 Four Critical Insights Only Live 24 GB Testing Could Expose
+1. **Bulk-DMA `k=2` actually OOMs on BOTH 24 GB GPUs (`C04`):** Expanding `kv_full` from `257K` (`~2.2 GiB`) → `420K` (`3.49 GiB`) during partial-hit `Engine::reserve()` creates a `2.2 + 3.49 = 5.69 GiB` transient VRAM spike that immediately crashes both A10G (`22.06 GiB`) and L4 (`22.04 GiB`) with `CUDA_ERROR_OUT_OF_MEMORY`. **Stacked Host-RAM Paged-KV (`458.4 MiB` flat cap, zero `k_kv_grow` spikes) is therefore mandatory for reliable two-hop (`k=2`) and `k=4` (`720K`) `16.74M`-token serving on 24 GB GPUs.**
+2. **`120/120` Exact Cross-Architecture Parity:** Across `L40S` (`sm_89`), `A10G` (`sm_86`), and `L4` (`sm_89`), Hero Stacked `k=2` (`30/30` parity × 2 GPUs), Stacked `k=4` `720K` (`30/30` parity × 2 GPUs), and `REG-20` (`20/20` × 2 GPUs) matched **every single query pass/fail and slab warm-hit rate (`84.7%` / `88.0%` / `73.5%`) to `0.0%`**.
+3. **The L4 Ada `48 MiB` L2 Cache Bonus (`+25%–34%` Faster Than DRAM-Bandwidth Scaling):** Naive DRAM-bandwidth scaling (`300 / 864 GB/s`) predicted `~32–34 tok/s` for L4. Live testing measured **`42.5–45.7 tok/s`** (`50.4%` of L40S speed on just `34.7%` of L40S DRAM bandwidth!) because L4 shares Ada Lovelace's **`48 MiB` L2 cache** (`8×` larger than A10G's `6 MiB` L2), absorbing `PageMeanWht4` centroids and active MoE traffic out of L2.
+4. **Zero-`--ram-pin` UVA Registration Works on Tiny `$0.25/hr` `16 GiB` Hosts:** Without `--ram-pin`, `cuMemHostRegister_v2(DEVICEMAP)` achieved `9.7–10.8 GiB/s` over AWS's `PCIe Gen4 ×8` links and cleanly served all `16.74M` tokens (`105` chunks on local `250 GB` NVMe) inside an `8.5 GiB` RAM budget on **`g6.xlarge` Spot (`$0.25/hr`)** with zero host or GPU OOMs (`170 tok/s per $/hr`!).
+
+---
+
+## 7. Production Impact & Recommended Commands
 
 Stacking Tier-1 Macro-RAG + Tier-2 Host-RAM Paged-KV transforms hardware sizing on **24 GB AWS GPUs (`gr6.8xlarge` L4 / `g5.16xlarge` A10G)** — cutting active KV+index VRAM from `~3.7–4.1 GiB` (`~1.4 GiB` headroom on 24 GB) down to **`~455 MiB`** (**`>5.0 GiB` spare VRAM**, even on `k=2..k=4` multi-hop queries!).
 

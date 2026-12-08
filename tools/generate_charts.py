@@ -3741,6 +3741,162 @@ def chart_34_stacked_mflashkv_slab_and_per_query_30() -> Path:
     return save(fig, "34_stacked_mflashkv_slab_and_per_query_30.png")
 
 
+# ---------------------------------------------------------------------------
+# 35. Live 24 GB GPU Validation: L40S (48 GB) vs A10G (24 GB) vs L4 (24 GB)
+# ---------------------------------------------------------------------------
+def chart_35_gpu_24gb_validation_l40s_a10g_l4() -> Path:
+    rows = load_csv("gpu_24gb_validation.csv")
+    by_gw = {(r["gpu"], r["workload"]): r for r in rows}
+
+    fig, axes = plt.subplots(2, 2, figsize=(15.4, 9.8))
+    fig.subplots_adjust(top=0.875, bottom=0.075, left=0.065, right=0.975, hspace=0.38, wspace=0.25)
+
+    gpus = ["L40S 48GB", "A10G 24GB", "L4 24GB"]
+    g_lbls = ["L40S 48 GB\n(g6e.8xl · sm_89\n864 GB/s · 48M L2)",
+              "A10G 24 GB\n(g5.4xl Spot · sm_86\n600 GB/s · 6M L2)",
+              "L4 24 GB\n(g6.xl Spot · sm_89\n300 GB/s · 48M L2)"]
+    gx = np.arange(3)
+
+    # --- Panel A: 24 GB VRAM Wall (Bulk-DMA k=2 OOM vs Stacked k=2 & k=4) ---
+    ax = axes[0, 0]
+    base_gib = 16.86
+    # Bulk peak during reserve() growth (257K -> 420K): 2.2 + 3.49 = 5.69 GiB on 24GB (OOM!) vs 3.96 GiB steady on 48GB
+    bulk_tot = [base_gib + 4052.5 / 1024.0, base_gib + 5.69, base_gib + 5.69]
+    stk2_tot = [base_gib + float(by_gw[(g, "stacked_8l_k2_c30")]["peak_kv_idx_mib"]) / 1024.0 for g in gpus]
+    stk4_tot = [base_gib + float(by_gw[(g, "stacked_8l_k4_c30")]["peak_kv_idx_mib"]) / 1024.0 for g in gpus]
+
+    ax.bar(gx - 0.25, bulk_tot, width=0.23, color=[C["slate"], C["crimson"], C["crimson"]],
+           label="Bulk-DMA 8L k=2 (reserve() peak)")
+    ax.bar(gx,        stk2_tot, width=0.23, color=C["emerald"], label="HERO Stacked 8L k=2 (28/30, 30/30 parity)")
+    ax.bar(gx + 0.25, stk4_tot, width=0.23, color=C["blue"],    label="Stacked 8L k=4 720K (27/30, 30/30 parity)")
+    ax.axhline(22.05, color=C["crimson"], ls="--", lw=1.4, label="24 GB GPU Usable VRAM Ceiling (22.05 GiB)")
+
+    for i in range(3):
+        if i == 0:
+            ax.text(gx[i] - 0.25, bulk_tot[i] + 0.35, f"{bulk_tot[i]:.1f}G\nPASS", ha="center", va="bottom",
+                    fontsize=7.0, fontweight="bold", color=C["slate"])
+        else:
+            ax.text(gx[i] - 0.25, bulk_tot[i] + 0.35, "22.6G\nOOM C04!", ha="center", va="bottom",
+                    fontsize=7.2, fontweight="bold", color=C["crimson"])
+        ax.text(gx[i],        stk2_tot[i] + 0.35, f"{stk2_tot[i]:.2f}G\n28/30", ha="center", va="bottom",
+                fontsize=7.0, fontweight="bold", color=C["emerald"])
+        ax.text(gx[i] + 0.25, stk4_tot[i] + 0.35, f"{stk4_tot[i]:.2f}G\n27/30", ha="center", va="bottom",
+                fontsize=7.0, fontweight="bold", color=C["blue"])
+
+    ax.annotate("Stacked leaves ~4.7 GiB free\non BOTH 24 GB GPUs (0 OOMs!)",
+                xy=(2.0, 19.6), xytext=(1.25, 28.0), fontsize=7.2, fontweight="bold", color=C["emerald"],
+                arrowprops=dict(arrowstyle="->", color=C["emerald"], lw=1.1),
+                bbox=dict(boxstyle="round,pad=0.22", fc="#ECFDF5", ec=C["emerald"]))
+    ax.set_xticks(gx)
+    ax.set_xticklabels(g_lbls, fontsize=7.8)
+    ax.set_ylim(0, 33.5)
+    ax.set_ylabel("Peak Total GPU VRAM Usage (GiB)")
+    ax.set_title("A. Live 24 GB VRAM Wall: Bulk k=2 OOMs vs. Stacked Passes")
+    ax.legend(loc="upper left", fontsize=6.7, framealpha=0.95)
+    style_ax(ax, "y")
+
+    # --- Panel B: Measured Decode tok/s vs Naive DRAM Bandwidth Projection ---
+    ax = axes[0, 1]
+    d_prof = [float(by_gw[(g, "prof_256k_8l")]["decode_tok_s"]) for g in gpus]
+    d_stk2 = [float(by_gw[(g, "stacked_8l_k2_c30")]["decode_tok_s"]) for g in gpus]
+    d_stk4 = [float(by_gw[(g, "stacked_8l_k4_c30")]["decode_tok_s"]) for g in gpus]
+    d_proj = [93.0, 93.0 * (600.0 / 864.0), 93.0 * (300.0 / 864.0)]  # Naive DRAM-BW scaling from L40S
+
+    ax.bar(gx - 0.25, d_prof, width=0.23, color=C["navy"],    label="Measured 256K prof (8L)")
+    ax.bar(gx,        d_stk2, width=0.23, color=C["emerald"], label="Measured HERO Stacked 8L k=2 (C30)")
+    ax.bar(gx + 0.25, d_stk4, width=0.23, color=C["teal"],    label="Measured Stacked 8L k=4 (720K)")
+    ax.plot(gx, d_proj, "--D", color=C["orange"], lw=1.8, ms=6.5, label="Naive DRAM-BW Scaling (300/600/864 GB/s)")
+
+    for i in range(3):
+        ax.text(gx[i] - 0.25, d_prof[i] + 1.5, f"{d_prof[i]:.1f}", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=C["navy"])
+        if i == 1:
+            ax.text(gx[i], d_stk2[i] - 5.5, f"{d_stk2[i]:.1f}", ha="center", va="top", fontsize=7.4, fontweight="bold", color="#FFFFFF")
+        else:
+            ax.text(gx[i], d_stk2[i] + 1.5, f"{d_stk2[i]:.1f}", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=C["emerald"])
+        ax.text(gx[i] + 0.25, d_stk4[i] + 1.5, f"{d_stk4[i]:.1f}", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=C["teal"])
+
+    ax.annotate("L4 Ada 48 MiB L2 Bonus!\n42.5-45.7 tok/s measured vs.\n32.3 tok/s naive BW (+34%!)",
+                xy=(1.96, 33.8), xytext=(1.15, 76.0), fontsize=7.3, fontweight="bold", color=C["orange"],
+                arrowprops=dict(arrowstyle="->", color=C["orange"], lw=1.1),
+                bbox=dict(boxstyle="round,pad=0.22", fc="#FFF7ED", ec=C["orange"]))
+    ax.set_xticks(gx)
+    ax.set_xticklabels(g_lbls, fontsize=7.8)
+    ax.set_ylim(0, 118)
+    ax.set_ylabel("Decode Throughput (tok/s)")
+    ax.set_title("B. Measured Decode Speed vs. Naive DRAM-BW Scaling")
+    ax.legend(loc="upper right", fontsize=6.9, framealpha=0.95)
+    style_ax(ax, "y")
+
+    # --- Panel C: Measured In-RAM TTFT (Hero Stacked k=2) & Cartridge Packing Speed ---
+    ax = axes[1, 0]
+    ttft_c30 = [float(by_gw[(g, "stacked_8l_k2_c30")]["in_ram_ttft_ms"]) for g in gpus]
+    ttft_r20 = [float(by_gw[(g, "stacked_8l_k2_reg20")]["in_ram_ttft_ms"]) for g in gpus]
+    pack_tps = [float(by_gw[(g, "pack_prefill")]["pack_prefill_tok_s"]) for g in gpus]
+
+    ax.bar(gx - 0.19, ttft_c30, width=0.35, color=C["blue"], label="In-RAM TTFT: Complex-30 k=2 (ms)")
+    ax.bar(gx + 0.19, ttft_r20, width=0.35, color=C["teal"], label="In-RAM TTFT: REG-20 k=2 (ms)")
+    for i in range(3):
+        ax.text(gx[i] - 0.19, ttft_c30[i] + 8, f"{ttft_c30[i]:.0f}ms", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=C["blue"])
+        ax.text(gx[i] + 0.19, ttft_r20[i] + 8, f"{ttft_r20[i]:.0f}ms", ha="center", va="bottom", fontsize=7.5, fontweight="bold", color=C["teal"])
+    ax.set_ylim(0, 520)
+    ax.set_ylabel("In-RAM Hero Stacked TTFT (ms)", color=C["blue"])
+    ax.set_xticks(gx)
+    ax.set_xticklabels(g_lbls, fontsize=7.8)
+    ax.set_title("C. Measured In-RAM Stacked TTFT & Cartridge Pack Speed")
+    style_ax(ax, "y")
+
+    ax_p = ax.twinx()
+    ax_p.spines["top"].set_visible(False)
+    ax_p.plot(gx, pack_tps, "-o", color=C["purple"], lw=2.2, ms=7.2, label="Measured Pack Prefill (tok/s)")
+    for i, pt in enumerate(pack_tps):
+        sec160 = 160000.0 / pt
+        ax_p.text(gx[i], pt + 85, f"{pt:.0f} t/s\n(~{sec160:.0f}s/160K)", ha="center", va="bottom",
+                  fontsize=7.1, fontweight="bold", color=C["purple"],
+                  bbox=dict(boxstyle="round,pad=0.14", fc="#FFFFFF", ec="none", alpha=0.85))
+    ax_p.set_ylim(0, 2450)
+    ax_p.set_ylabel("Cartridge Pack Prefill Speed (tok/s)", color=C["purple"])
+    ax_p.tick_params(axis="y", colors=C["purple"])
+
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax_p.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=6.9, framealpha=0.95)
+
+    # --- Panel D: 16.74M-Token Serving Cost-Efficiency Across AWS 24 GB & 48 GB Instances ---
+    ax = axes[1, 1]
+    insts = [
+        ("g6e.8xlarge\n(L40S 48G\n256G RAM)",  4.53, 84.4, C["navy"],    "100% RAM\n(Measured)"),
+        ("g5.16xlarge\n(A10G 24G\n256G RAM)",  4.10, 61.2, C["blue"],    "100% RAM\n(GPU Valid.)"),
+        ("gr6.8xlarge\n(L4 24G\n256G RAM)",    2.45, 42.5, C["emerald"], "100% RAM\n(GPU Valid.)"),
+        ("g5.4xlarge*\n(A10G 24G\n64G Spot)",  0.45, 61.2, C["teal"],    "NVMe-LRU\n(Measured)"),
+        ("g6.xlarge*\n(L4 24G\n16G Spot)",     0.25, 42.5, C["orange"],  "NVMe-LRU\n(Measured)"),
+    ]
+    ix = np.arange(len(insts))
+    tps_per_dollar = [tps / hr for _, hr, tps, _, _ in insts]
+    cols = [c for _, _, _, c, _ in insts]
+    ax.bar(ix, tps_per_dollar, width=0.58, color=cols)
+    for i, (_, hr, tps, col, tag) in enumerate(insts):
+        val = tps_per_dollar[i]
+        ax.text(ix[i], val + 4.5, f"{val:.1f} t/s/$\n({tps:.0f}t/s @ ${hr:.2f})", ha="center", va="bottom",
+                fontsize=6.6, fontweight="bold", color=col)
+        ax.text(ix[i], val * 0.5, tag, ha="center", va="center",
+                fontsize=6.2, fontweight="bold", color="#FFFFFF")
+
+    ax.set_xticks(ix)
+    ax.set_xticklabels([n for n, _, _, _, _ in insts], fontsize=7.4)
+    ax.set_ylim(0, 205)
+    ax.set_ylabel("Decode Throughput per Dollar (tok/s per $/hr)")
+    ax.set_title("D. 16.74M-Token Serving Efficiency (OD 100%-RAM & *Spot NVMe)")
+    style_ax(ax, "y")
+
+    set_header(
+        fig,
+        "Live 24 GB GPU Hardware Validation: NVIDIA L40S (48 GB) vs. A10G (24 GB) vs. L4 (24 GB)",
+        "Bulk-DMA k=2 OOMs on BOTH 24 GB GPUs at Query #4 (C04); Stacked Host-RAM Paged-KV achieves 120/120 exact parity at 458 MiB VRAM (42.5-61.2 tok/s)",
+        "data/gpu_24gb_validation.csv",
+    )
+    return save(fig, "35_gpu_24gb_validation_l40s_a10g_l4.png")
+
+
 def main() -> None:
     generators = [
         chart_01_headline_gains,
@@ -3777,6 +3933,7 @@ def main() -> None:
         chart_32_router_v2_boot_and_per_query_30,
         chart_33_stacked_mflashkv_pareto_and_scaling,
         chart_34_stacked_mflashkv_slab_and_per_query_30,
+        chart_35_gpu_24gb_validation_l40s_a10g_l4,
         xref_01_lambda_vs_spot_clock_paradox,
         xref_02_linear_scaling_laws,
         xref_03_vram_envelope_multi_gpu,

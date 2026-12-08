@@ -7,7 +7,7 @@
 > - **`$0.28–$0.65 / 1M` input tokens** (3×–15× below commercial frontier APIs), **`$0.41 / month` idle**, and **67%–99.4% monthly TCO savings** vs. 24/7 Spot EC2 below **`77.4%` utilization**.
 
 ![inky-lambda Headline Gains Across Phases](charts/01_headline_gains.png)
-*All 42 charts in this repository are reproducibly generated from 36 canonical CSV datasets in [data/](data/README.md) via `uv run tools/generate_charts.py`.*
+*All 43 charts in this repository are reproducibly generated from 37 canonical CSV datasets in [data/](data/README.md) via `uv run tools/generate_charts.py`.*
 
 ---
 
@@ -154,7 +154,7 @@ To make responsible production decisions, every impressive benchmark number abov
    - Full-depth ("Lost-in-the-Middle" `0.05..0.95`) and RULER-style multi-needle + near-miss distractor evaluations have **not yet been run** at `1M–3.25M`.
 2. **Physical Single-GPU Ceiling & Unbenchmarked Smaller GPUs:**
    - A single `48 GB` L40S hits hard physical `CUDA_ERROR_OUT_OF_MEMORY` at **`3.33M` tokens** (`~3.30M` wall) for a *single monolithic context*. Chunked CPU-RAM hot-loading now bypasses this wall for modular corpora (`16.74M` verified / `~27M` cap on `g6e.8xlarge`), while single-context `>3.25M` still requires multi-GPU sharding or an `80 GB` H100/A100 (`~7M+` projected).
-   - `g5` (A10G 24 GB), `g6` (L4 24 GB), and `g4dn` (T4 16 GB) fatbin targets compile into the single `40.6 MB` binary, but all live benchmarks in this repo were captured exclusively on **`g6e` (L40S 48 GB)**; smaller-GPU capacities in [data/aws_gpu_targets.csv](data/aws_gpu_targets.csv) are analytical projections.
+   - **Live 24 GB GPU hardware validation completed (`g5` A10G `sm_86` & `g6` L4 `sm_89`):** Live AWS Spot testing on `g5.4xlarge` (A10G 24 GB) and `g6.xlarge` (L4 24 GB) proved that All-VRAM Bulk-DMA `k=2` OOMs on Query #4 (`C04`, `3.49 GiB` growth spike > `22.05 GiB` usable VRAM), while **Stacked Host-RAM Paged-KV passes `100%` of suites (`28/30` `C30 k=2`, `20/20` `REG-20`, `27/30` `720K` `k=4`, `120/120` exact parity) with `~4.7 GiB` spare VRAM** at **`61.2–62.4 tok/s`** (A10G) and **`42.5–43.0 tok/s`** (L4, `+25%–34%` above naive DRAM scaling via its `48 MiB` Ada L2); see [data/gpu_24gb_validation.csv](data/gpu_24gb_validation.csv) and [SIZING_GUIDE.md](SIZING_GUIDE.md). `g4dn` (T4 16 GB) remains unsupported for `Q4_K_M` (`16.28 GiB`).
 3. **Dense Multi-Lane `SharedPrefix` Bottleneck & Lexical Router Scope:**
    - On large cartridges (`684K+`), multi-lane `SharedPrefix` (`k_attn_lanes`) still executes dense attention (`21.0 tok/s` 1L / `32.0 tok/s` 4L agg vs. `88.0–93.4 tok/s` sparse). Until a shared read-only Split-SoA `KvPageWht2` index is wired into `k_attn_lanes`, high-concurrency `SharedPrefix` excels up to `~64K–128K` while `684K+` favors single-stream sparse or chunked RAM pooling.
    - Router v2 (`src/router_v2.rs` + `src/blake3.rs`) now reaches **`28/30` (93.3%)** live zero-filename & two-hop cross-chunk Q&A recall across `23,811` notes, closing deep-body, `camelCase`, and OKF hub blind spots. Purely paraphrased conceptual queries with zero lexical overlap still require a hybrid dense-embedding or `e-means` subblock KV-centroid secondary scorer; blind-stitched chunks also target modular corpora rather than single tightly woven novels.
@@ -212,5 +212,5 @@ To make responsible production decisions, every impressive benchmark number abov
 | [docs/SPARSE_EMEANS_EXPERIMENTS.md](docs/SPARSE_EMEANS_EXPERIMENTS.md) | Detailed lab log: Lossless #3 Split-SoA kernels, `e-means` GPU clustering & `nprobe` recall tables, monolithic `684K`/`1.36M` `.ikv`. |
 | [docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md) | Detailed lab log: 10-chunk `1.52M` (`g6e.xlarge`) + full 105-chunk `16.74M` (`g6e.8xlarge`) runs & S3 cartridge manifests. |
 | [docs/LMI_GPU_CARTRIDGE_SHARING.md](docs/LMI_GPU_CARTRIDGE_SHARING.md) | AWS Lambda LMI-GPU multi-function vs. multi-concurrency `.ikv` sharing analysis & tiered cache patterns. |
-| [data/README.md](data/README.md) | Catalog of all **36 raw CSV datasets** backing every table and chart. |
-| [tools/generate_charts.py](tools/generate_charts.py) | Self-contained, reproducible Python (`matplotlib` + `numpy`) generator producing all **42 PNGs** in `charts/`. |
+| [data/README.md](data/README.md) | Catalog of all **37 raw CSV datasets** backing every table and chart. |
+| [tools/generate_charts.py](tools/generate_charts.py) | Self-contained, reproducible Python (`matplotlib` + `numpy`) generator producing all **43 PNGs** in `charts/`. |

@@ -1,0 +1,22 @@
+gpu,instance,arch,usable_vram_gib,dram_bw_gbs,l2_mib,pcie,workload,status,ctx_toks,qa_pass,qa_total,peak_kv_idx_mib,in_ram_ttft_ms,nvme_lru_ttft_ms,decode_tok_s,pack_prefill_tok_s,decode_slab_hit_pct,notes
+L40S 48GB,g6e.8xlarge,sm_89,44.39,864,48,PCIe4x16,prof_256k_8l,PASS,256000,,,2224.0,,,93.0,,,Lossless #3 Split-SoA baseline (Act IV)
+L40S 48GB,g6e.8xlarge,sm_89,44.39,864,48,PCIe4x16,prof_512k_8l,PASS,512000,,,4352.0,,,89.5,,,Lossless #3 Split-SoA baseline (Act IV)
+L40S 48GB,g6e.8xlarge,sm_89,44.39,864,48,PCIe4x16,pack_prefill,PASS,160000,,,2070.0,,,,1930.0,,Measured ~160K chunk spot pack (~86s)
+L40S 48GB,g6e.8xlarge,sm_89,44.39,864,48,PCIe4x16,bulk_8l_k2_c30,PASS,287218,28,30,4052.5,289.6,,92.7,,,All-VRAM Bulk-DMA control (4.05 GiB peak KV+idx)
+L40S 48GB,g6e.8xlarge,sm_89,44.39,864,48,PCIe4x16,stacked_8l_k2_c30,PASS,287218,28,30,459.4,189.9,,84.4,,84.73,HERO Stacked 8L k=2 Pool=256 (8.82x less peak VRAM)
+L40S 48GB,g6e.8xlarge,sm_89,44.39,864,48,PCIe4x16,stacked_8l_k4_c30,PASS,720839,27,30,550.3,240.4,,75.7,,73.52,Stacked 8L k=4 Pool=256 (721K logical tokens)
+L40S 48GB,g6e.8xlarge,sm_89,44.39,864,48,PCIe4x16,stacked_8l_k2_reg20,PASS,218612,20,20,436.4,197.0,,86.2,,87.95,HERO Stacked REG-20 (20/20 = 100%)
+A10G 24GB,g5.4xlarge (Spot),sm_86,22.06,600,6,PCIe4x8,prof_256k_8l,PASS,256000,,,2224.0,,,65.7,,,step=15.23ms score_pg=0.63ms (matches 65 tok/s est)
+A10G 24GB,g5.4xlarge (Spot),sm_86,22.06,600,6,PCIe4x8,prof_512k_8l,PASS,512000,,,4352.0,,,62.6,,,step=15.98ms score_pg=1.21ms; 4L=65.8 tok/s
+A10G 24GB,g5.4xlarge (Spot),sm_86,22.06,600,6,PCIe4x8,pack_prefill,PASS,53382,,,600.0,,,,904.1,,53.4K tok packed in 59.05s prefill (~177s / 160K chunk)
+A10G 24GB,g5.4xlarge (Spot),sm_86,22.06,600,6,PCIe4x8,bulk_8l_k2_c30,OOM_Q4,257000,3,30,3575.0,,,65.7,,,OOM on C04: cuMemAlloc(3.49 GiB) during reserve() 257K->420K spike
+A10G 24GB,g5.4xlarge (Spot),sm_86,22.06,600,6,PCIe4x8,stacked_8l_k2_c30,PASS,287218,28,30,458.4,272.5,1778.3,61.2,,84.73,30/30 exact parity vs L40S; ~4.7 GiB spare VRAM; pin=false UVA
+A10G 24GB,g5.4xlarge (Spot),sm_86,22.06,600,6,PCIe4x8,stacked_8l_k4_c30,PASS,720839,27,30,541.5,339.8,4173.1,54.7,,73.52,30/30 parity vs L40S at 721K logical on 24GB GPU (impossible in Bulk)
+A10G 24GB,g5.4xlarge (Spot),sm_86,22.06,600,6,PCIe4x8,stacked_8l_k2_reg20,PASS,218612,20,20,432.2,294.4,1299.8,62.4,,87.95,20/20 = 100%; 222-267 ms slab hit TTFT
+L4 24GB,g6.xlarge (Spot),sm_89,22.04,300,48,PCIe4x8,prof_256k_8l,PASS,256000,,,2224.0,,,45.7,,,step=21.86ms; +34% faster than 34 tok/s DRAM est (48 MiB Ada L2!)
+L4 24GB,g6.xlarge (Spot),sm_89,22.04,300,48,PCIe4x8,prof_512k_8l,PASS,512000,,,4352.0,,,44.0,,,step=22.72ms score_pg=2.06ms; 4L=45.9 tok/s
+L4 24GB,g6.xlarge (Spot),sm_89,22.04,300,48,PCIe4x8,pack_prefill,PASS,53382,,,600.0,,,,587.8,,53.4K tok packed in 90.83s prefill (~272s / 160K chunk)
+L4 24GB,g6.xlarge (Spot),sm_89,22.04,300,48,PCIe4x8,bulk_8l_k2_c30,OOM_Q4,257000,3,30,3575.0,,,44.8,,,OOM on C04: cuMemAlloc(3.49 GiB) during reserve() 257K->420K spike
+L4 24GB,g6.xlarge (Spot),sm_89,22.04,300,48,PCIe4x8,stacked_8l_k2_c30,PASS,287218,28,30,458.4,341.5,4051.2,42.5,,84.73,30/30 exact parity vs L40S; +25% faster than 34 tok/s proj; 8.5 GiB RAM LRU
+L4 24GB,g6.xlarge (Spot),sm_89,22.04,300,48,PCIe4x8,stacked_8l_k4_c30,PASS,720839,27,30,541.5,395.9,13636.6,38.7,,73.52,30/30 parity vs L40S at 721K logical on $0.25/hr 16 GiB RAM g6.xlarge!
+L4 24GB,g6.xlarge (Spot),sm_89,22.04,300,48,PCIe4x8,stacked_8l_k2_reg20,PASS,218612,20,20,432.2,392.2,2355.3,43.0,,87.95,20/20 = 100%; 311-463 ms slab hit TTFT; 6 clean LRU evictions
