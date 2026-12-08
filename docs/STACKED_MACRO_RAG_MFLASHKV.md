@@ -108,7 +108,7 @@ All 22 experiments ran live on an AWS **`g6e.8xlarge`** (`1× NVIDIA L40S 48 GB 
 | **Arm 2** | C30 | Bulk-DMA `4L-basin` `k=2` | `287.2K` | `28/30` | `27/30 (90.0%)` | `3,675.9 / 4,018.5 MiB` | `2.5 + 141.4 + 2.9 + 127.2` | `278.6 ms` | `96.0` | — | `0` |
 | **Arm 3** | C30 | Bulk-DMA `4L-xpass` `k=2` | `287.2K` | `28/30` | `26/30 (86.7%)` | `3,675.9 / 4,018.5 MiB` | `2.5 + 141.4 + 3.0 + 127.1` | `278.5 ms` | `96.0` | — | `0` |
 | **Arm 4** | C30 | Bulk-DMA `4L-basin` No-Cent `k=2` | `287.2K` | `28/30` | `25/30 (83.3%)` | `3,639.9 / 3,982.5 MiB` | `2.5 + 141.4 + 1.0 + 124.4` | `273.9 ms` | **`97.6`** | — | `0` |
-| **Arm 15 ⭐** | **C30** | **HERO Stacked `8L` `k=2` `Pool=256`** | **`287.2K`** | **`28/30`** | **`28/30 (93.3%)`** | **`454.5 / 459.4 MiB`** | **`3.3 + 5.0 + 6.4 + 172.8`** | **`189.9 ms`** | **`84.4`** | **`84.7%`** | **`10,580`** |
+| **Arm 15 ⭐** | **C30** | **HERO (*HEadline/RecOmmended*) Stacked `8L` `k=2` `Pool=256`** | **`287.2K`** | **`28/30`** | **`28/30 (93.3%)`** | **`454.5 / 459.4 MiB`** | **`3.3 + 5.0 + 6.4 + 172.8`** | **`189.9 ms`** | **`84.4`** | **`84.7%`** | **`10,580`** |
 | **Arm 16** | C30 | Stacked `8L` `k=2` `Pool=256` `--far-v-u3` | `287.2K` | `28/30` | `26/30 (86.7%)` | `454.5 / 459.4 MiB` | `3.7 + 5.0 + 6.9 + 170.3` | `188.4 ms` | `85.3` | `84.2%` | **`9,508`** (`-10.1%`) |
 | **Arm 5** | C30 | Stacked `4L-basin` `k=2` `Pool=256` | `287.2K` | `28/30` | `24/30 (80.0%)` | **`423.2 / 426.5 MiB`** | `2.3 + 3.4 + 5.5 + 161.5` | **`175.1 ms`** | `87.3` | `84.9%` | `10,467` |
 | **Arm 7** | C30 | **Stacked `8L` `k=4` `Pool=256`** | `720.8K` | `29/30` | **`27/30 (90.0%)`** | **`546.8 / 550.3 MiB`** | `2.2 + 12.4 + 5.5 + 217.9` | `240.3 ms` | `75.7` | `73.5%` | `18,369` |
@@ -130,7 +130,7 @@ All 22 experiments ran live on an AWS **`g6e.8xlarge`** (`1× NVIDIA L40S 48 GB 
 
 ## 5. Five Core Empirical Findings
 
-### Finding 1 — Hero Stacked `8L k=2 Pool=256` Matches All-VRAM Bulk `30/30` at `8.16×` Less VRAM & `1.53×` Faster TTFT
+### Finding 1 — HERO (*HEadline/RecOmmended*) Stacked `8L k=2 Pool=256` Matches All-VRAM Bulk `30/30` at `8.16×` Less VRAM & `1.53×` Faster TTFT
 Comparing **Arm 1 (`Bulk-DMA 8L k=2`)** directly against **Arm 15 (`Stacked 8L k=2 Pool=256`)** on identical Router v2 chunks:
 - **Exact Quality Parity:** **`28/30` (93.3%; `28/28 = 100%` conditional)** on `Complex-30` with **`30/30` identical per-query pass/fail agreement** (exact same 2 unrouted misses `C07` and `C21`; `6/6` deep-body, `5/6` camelCase, `6/6` hub-credit, `5/6` two-hop multi-chunk, `6/6` adversarial), and **`20/20` (100.0%)** on `REG-20` (`Arm 18`).
 - **`8.16×` Avg / `8.82×` Peak VRAM Reduction:** Active KV+index VRAM collapses from **`3,709.9 / 4,052.5 MiB`** to **`454.5 / 459.4 MiB`** (`272 MiB` slab + `116 MiB` summaries + `34 MiB` `local_kv` + `42.5 MiB` SWA — flat regardless of how many chunks sit in host RAM!).
