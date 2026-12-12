@@ -1,5 +1,6 @@
 mod blake3;
 mod cartridge_pool;
+mod chat_codec;
 mod cuda;
 mod emeans;
 mod engine;
@@ -2381,7 +2382,7 @@ fn serve_pool(o: &Opts) {
                         let mt = v
                             .get("max_tokens")
                             .and_then(json::JsonValue::as_f64)
-                            .map(|x| (x as usize).clamp(1, 2048))
+                            .map(|x| (x as usize).clamp(1, 16384))
                             .unwrap_or(if o.n_set { o.n } else { 384 });
                         let p = if let Some(msgs) = v.get("messages").and_then(json::JsonValue::as_arr) {
                             msgs.iter()
