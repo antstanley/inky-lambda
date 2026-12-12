@@ -868,6 +868,21 @@ impl RamCartridgePool {
         &self.vram_chunks
     }
 
+    pub fn vram_header_len(&self) -> usize {
+        self.vram_header_len
+    }
+
+    /// Clear cached VRAM prefix residency metadata after an unprefixed turn (`use_prefix = false`)
+    /// resets or overwrites `eng.kv_full`, ensuring the next prefixed turn remounts cleanly even
+    /// in non-host-paged Bulk-DMA mode.
+    pub fn invalidate_vram(&mut self) {
+        self.vram_header_len = 0;
+        self.vram_chunks.clear();
+        self.vram_chunk_starts.clear();
+        self.vram_chunk_ends.clear();
+        self.vram_header_key.clear();
+    }
+
     pub fn ram_used_bytes(&self) -> usize {
         self.ram_used
     }
@@ -1591,5 +1606,26 @@ mod tests {
         let n1: f32 = expanded.iter().map(|b| b * b).sum::<f32>().sqrt();
         let cos = dot / (n0 * n1);
         assert!(cos > 0.985, "expected far-V u3 cosine > 0.985, got {cos:.4}");
+    }
+
+    #[test]
+    fn test_pool_invalidate_vram_clears_header_and_chunks() {
+        let m = sample_manifest();
+        let mut pool = RamCartridgePool::new(&m, 1 << 30, false);
+        pool.vram_header_len = 16;
+        pool.vram_header_key = "hdr".into();
+        pool.vram_chunks = vec!["core_curated".into()];
+        pool.vram_chunk_starts = vec![16];
+        pool.vram_chunk_ends = vec![35016];
+
+        assert_eq!(pool.vram_header_len(), 16);
+        assert_eq!(pool.vram_resident_ids(), &["core_curated".to_string()]);
+
+        pool.invalidate_vram();
+        assert_eq!(pool.vram_header_len(), 0);
+        assert!(pool.vram_resident_ids().is_empty());
+        assert!(pool.vram_header_key.is_empty());
+        assert!(pool.vram_chunk_starts.is_empty());
+        assert!(pool.vram_chunk_ends.is_empty());
     }
 }

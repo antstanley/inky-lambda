@@ -8,8 +8,8 @@
 //! and unlink-before-evict zero-writeback cold start.
 
 use crate::chat_codec::{
-    encode_chat_segments, invariant_cartridge_header, render_inkling_chat, ChatMessage,
-    EmittedToolCall, InklingStreamDecoder, StreamEvent,
+    effort_value, encode_chat_segments, invariant_cartridge_header, render_inkling_chat,
+    ChatMessage, EmittedToolCall, InklingStreamDecoder, StreamEvent,
 };
 use crate::engine::{
     BatchLane, Engine, KvMode, LaneState, LoopCdConfig, SparseConfig, MAX_BATCH_LANES,
@@ -73,6 +73,14 @@ pub struct PoolTelemetry {
     pub dec_slab_hit_pct: Option<f64>,
 }
 
+fn finite_non_neg_rounded(v: f64, scale: f64) -> f64 {
+    if v.is_finite() {
+        (v.max(0.0) * scale).round() / scale
+    } else {
+        0.0
+    }
+}
+
 impl PoolTelemetry {
     pub fn to_json_val(&self) -> JsonValue {
         let mut fields = vec![
@@ -85,6 +93,7 @@ impl PoolTelemetry {
                 JsonValue::Arr(
                     self.chunks
                         .iter()
+                        .filter(|c| !c.is_empty())
                         .take(8)
                         .map(|c| JsonValue::Str(c.clone()))
                         .collect(),
@@ -93,15 +102,15 @@ impl PoolTelemetry {
             ("vram_hit".into(), JsonValue::Str(self.vram_hit.clone())),
             (
                 "ttft_ms".into(),
-                JsonValue::Num((self.ttft_ms.max(0.0) * 10.0).round() / 10.0),
+                JsonValue::Num(finite_non_neg_rounded(self.ttft_ms, 10.0)),
             ),
             (
                 "decode_tok_s".into(),
-                JsonValue::Num((self.decode_tok_s.max(0.0) * 100.0).round() / 100.0),
+                JsonValue::Num(finite_non_neg_rounded(self.decode_tok_s, 100.0)),
             ),
             (
                 "active_vram_mib".into(),
-                JsonValue::Num((self.active_vram_mib.max(0.0) * 10.0).round() / 10.0),
+                JsonValue::Num(finite_non_neg_rounded(self.active_vram_mib, 10.0)),
             ),
         ];
         if let Some(ref tier) = self.tier {
@@ -110,29 +119,29 @@ impl PoolTelemetry {
         if let Some(v) = self.route_ms {
             fields.push((
                 "route_ms".into(),
-                JsonValue::Num((v.max(0.0) * 1000.0).round() / 1000.0),
+                JsonValue::Num(finite_non_neg_rounded(v, 1000.0)),
             ));
         }
         if let Some(v) = self.s3_fetch_ms {
             fields.push((
                 "s3_fetch_ms".into(),
-                JsonValue::Num((v.max(0.0) * 10.0).round() / 10.0),
+                JsonValue::Num(finite_non_neg_rounded(v, 10.0)),
             ));
         }
         if let Some(v) = self.dma_ms {
             fields.push((
                 "dma_ms".into(),
-                JsonValue::Num((v.max(0.0) * 100.0).round() / 100.0),
+                JsonValue::Num(finite_non_neg_rounded(v, 100.0)),
             ));
         }
         if let Some(v) = self.prefill_ms {
             fields.push((
                 "prefill_ms".into(),
-                JsonValue::Num((v.max(0.0) * 10.0).round() / 10.0),
+                JsonValue::Num(finite_non_neg_rounded(v, 10.0)),
             ));
         }
         if let Some(v) = self.dec_slab_hit_pct {
-            let clamped = v.clamp(0.0, 100.0);
+            let clamped = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
             fields.push((
                 "dec_slab_hit_pct".into(),
                 JsonValue::Num((clamped * 100.0).round() / 100.0),
@@ -447,20 +456,25 @@ pub fn encode_request_tokens(
     (encode_chat_segments(tk, &segments), applied)
 }
 
+/// Forward decoded events to the optional live streaming receiver.
+/// Returns `(saw_model_end_sampling, receiver_disconnected)`.
 fn forward_stream_events(
     stream_tx: &Option<mpsc::Sender<StreamEvent>>,
     events: Vec<StreamEvent>,
-) -> bool {
+) -> (bool, bool) {
     let mut saw_end = false;
+    let mut disconnected = false;
     for ev in events {
         if matches!(ev, StreamEvent::ModelEndSampling) {
             saw_end = true;
         }
         if let Some(ref tx) = stream_tx {
-            let _ = tx.send(ev);
+            if tx.send(ev).is_err() {
+                disconnected = true;
+            }
         }
     }
-    saw_end
+    (saw_end, disconnected)
 }
 
 /// Execute one request on the single-stream Lossless #3 Sparse monolithic `.ikv` path (`88 tok/s`).
@@ -471,9 +485,15 @@ fn run_single_sparse_request(
     item: WorkItem,
 ) {
     let use_prefix = item.req.use_prefix.unwrap_or(true);
-    let (toks, effort_applied) =
+    let (toks, rendered_effort) =
         encode_request_tokens(tk, &item.req, use_prefix, use_prefix && pfx.has_header);
+    let effort_applied = if use_prefix && pfx.has_header && !item.req.raw {
+        effort_value(&pfx.default_effort)
+    } else {
+        rendered_effort
+    };
     if toks.is_empty() {
+        drop(item.stream_tx);
         let _ = item.reply.send(Err("prompt encoded to 0 tokens".into()));
         return;
     }
@@ -481,6 +501,7 @@ fn run_single_sparse_request(
     let start_pos = if use_prefix { pfx.prefix_end } else { 0 };
     let end = start_pos + toks.len();
     if end + 2 >= eng.max_ctx {
+        drop(item.stream_tx);
         let _ = item.reply.send(Err(format!(
             "total prompt length {end} (prefix {start_pos} + suffix {}) exceeds max_ctx {}",
             toks.len(),
@@ -492,6 +513,7 @@ fn run_single_sparse_request(
     let t_pf = Instant::now();
     let mut sess = if use_prefix {
         if let Err(e) = pfx.rewind_for_turn(eng, tk) {
+            drop(item.stream_tx);
             let _ = item.reply.send(Err(e));
             return;
         }
@@ -521,6 +543,7 @@ fn run_single_sparse_request(
     let mut decoder =
         InklingStreamDecoder::new(item.req.raw, item.req.include_thinking, item.req.turn);
     let mut stopped_by_model_end = false;
+    let mut stream_disconnected = false;
     let mut emitted_non_eos = 0usize;
 
     let gen_tokens = if item.req.max_tokens == 0 {
@@ -529,19 +552,45 @@ fn run_single_sparse_request(
         sess.generate(first, item.req.max_tokens, &mut sampler, |tok| {
             emitted_non_eos += 1;
             let events = decoder.push_token(tk, tok);
-            if forward_stream_events(&item.stream_tx, events) {
+            let (saw_end, disc) = forward_stream_events(&item.stream_tx, events);
+            if saw_end {
                 stopped_by_model_end = true;
-                return false;
             }
-            true
+            if disc {
+                stream_disconnected = true;
+            }
+            !saw_end && !disc
         })
     };
+
+    if stream_disconnected {
+        drop(item.stream_tx);
+        let _ = item
+            .reply
+            .send(Err("stream consumer disconnected".into()));
+        return;
+    }
 
     let stopped_naturally = stopped_by_model_end || (gen_tokens > emitted_non_eos);
     let hit_length = item.req.max_tokens == 0
         || (!stopped_naturally && (gen_tokens >= item.req.max_tokens || sess.ctx_left() < 2));
     let (tail_events, finish_reason) = decoder.finish(hit_length);
-    let _ = forward_stream_events(&item.stream_tx, tail_events);
+    let (_, disc_tail) = forward_stream_events(&item.stream_tx, tail_events);
+    if disc_tail {
+        drop(item.stream_tx);
+        let _ = item
+            .reply
+            .send(Err("stream consumer disconnected".into()));
+        return;
+    }
+    if !decoder.parse_errors.is_empty() {
+        drop(item.stream_tx);
+        let _ = item.reply.send(Err(format!(
+            "ToolParseError: {}",
+            decoder.parse_errors.join("; ")
+        )));
+        return;
+    }
 
     let dec_s = sess
         .stats
@@ -652,7 +701,7 @@ pub fn spawn_scheduler(
                     match peek_ikv_header(&lp) {
                         Ok(hdr) => {
                             let headroom = if max_lanes == 1 && cfg.sparse.enabled {
-                                16_384
+                                81_920
                             } else {
                                 2048
                             };
@@ -825,16 +874,21 @@ pub fn spawn_scheduler(
                 let pfx_len = eng.shared_prefix_len();
                 let use_prefix = pfx_len > 0 && item.req.use_prefix.unwrap_or(true);
                 if use_prefix && item.req.loopcd_omega > 0.0 {
+                    drop(item.stream_tx);
                     let _ = item.reply.send(Err(
                         "loopcd is not supported with a mounted SharedPrefix; pass \"use_prefix\": false to bypass the shared prefix".into(),
                     ));
                     free_lanes.push((lane_id, lane));
                     continue;
                 }
-                let cartridge_has_header = use_prefix && eng.shared_prefix_bos_stripped() > 0;
+                // SharedPrefix mounts raw cart.kv_full without prepending invariant_cartridge_header:
+                // - bos_stripped == 0 (--wrap-prefix): effort & corpus tags are already closed inside the .ikv
+                // - bos_stripped > 0 (raw .ikv): emit full unmounted preamble (tool_declare + effort, no stray <|end_message|>)
+                let prewrapped_shared = use_prefix && eng.shared_prefix_bos_stripped() == 0;
                 let (toks, effort_applied) =
-                    encode_request_tokens(&tk, &item.req, use_prefix, cartridge_has_header);
+                    encode_request_tokens(&tk, &item.req, prewrapped_shared, false);
                 if toks.is_empty() {
+                    drop(item.stream_tx);
                     let _ = item.reply.send(Err("prompt encoded to 0 tokens".into()));
                     free_lanes.push((lane_id, lane));
                     continue;
@@ -842,6 +896,7 @@ pub fn spawn_scheduler(
                 let start_pos = if use_prefix { pfx_len } else { 0 };
                 let end = start_pos + toks.len();
                 if end + 2 >= eng.max_ctx {
+                    drop(item.stream_tx);
                     let _ = item.reply.send(Err(format!(
                         "total prompt length {end} (prefix {start_pos} + suffix {}) exceeds max_ctx {}",
                         toks.len(),
@@ -961,11 +1016,16 @@ pub fn spawn_scheduler(
                 }
 
                 let mut hit_length: Option<bool> = None;
+                let mut stream_disconnected = false;
                 if first_tok == eos {
                     hit_length = Some(false);
                 } else {
                     let events = decoder.push_token(&tk, first_tok);
-                    if forward_stream_events(&item.stream_tx, events) {
+                    let (saw_end, disc) = forward_stream_events(&item.stream_tx, events);
+                    if disc {
+                        stream_disconnected = true;
+                        hit_length = Some(false);
+                    } else if saw_end {
                         hit_length = Some(false);
                     } else if 1 >= item.req.max_tokens || end + 2 >= eng.max_ctx {
                         hit_length = Some(true);
@@ -973,8 +1033,33 @@ pub fn spawn_scheduler(
                 }
 
                 if let Some(is_len) = hit_length {
+                    if stream_disconnected {
+                        drop(item.stream_tx);
+                        let _ = item
+                            .reply
+                            .send(Err("stream consumer disconnected".into()));
+                        free_lanes.push((lane_id, lane));
+                        continue;
+                    }
                     let (tail_events, reason) = decoder.finish(is_len);
-                    let _ = forward_stream_events(&item.stream_tx, tail_events);
+                    let (_, disc_tail) = forward_stream_events(&item.stream_tx, tail_events);
+                    if disc_tail {
+                        drop(item.stream_tx);
+                        let _ = item
+                            .reply
+                            .send(Err("stream consumer disconnected".into()));
+                        free_lanes.push((lane_id, lane));
+                        continue;
+                    }
+                    if !decoder.parse_errors.is_empty() {
+                        drop(item.stream_tx);
+                        let _ = item.reply.send(Err(format!(
+                            "ToolParseError: {}",
+                            decoder.parse_errors.join("; ")
+                        )));
+                        free_lanes.push((lane_id, lane));
+                        continue;
+                    }
                     let kv_vram_mib =
                         (lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
                     let free_vram_mib = eng.gpu.free_vram().0 as f64 / 1_048_576.0;
@@ -1182,34 +1267,63 @@ pub fn spawn_scheduler(
             }
 
             // Apply emitted tokens & retire completed lanes
-            let mut completed: Vec<(usize, bool)> = Vec::new();
+            // Tuple: (active_idx, hit_length, stream_disconnected)
+            let mut completed: Vec<(usize, bool, bool)> = Vec::new();
             for (idx, next_tok) in stepped_toks {
                 let job = &mut active[idx];
                 job.n_past += 1;
                 job.gen_tokens += 1;
                 job.cur_tok = next_tok;
 
-                let done_len = if next_tok == eos {
-                    Some(false)
+                let done = if next_tok == eos {
+                    Some((false, false))
                 } else {
                     let events = job.decoder.push_token(&tk, next_tok);
-                    if forward_stream_events(&job.stream_tx, events) {
-                        Some(false)
+                    let (saw_end, disc) = forward_stream_events(&job.stream_tx, events);
+                    if disc {
+                        Some((false, true))
+                    } else if saw_end {
+                        Some((false, false))
                     } else if job.gen_tokens >= job.max_tokens || job.n_past + 2 >= eng.max_ctx {
-                        Some(true)
+                        Some((true, false))
                     } else {
                         None
                     }
                 };
-                if let Some(is_len) = done_len {
-                    completed.push((idx, is_len));
+                if let Some((is_len, disc)) = done {
+                    completed.push((idx, is_len, disc));
                 }
             }
             completed.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
-            for (idx, is_len) in completed {
+            for (idx, is_len, stream_disconnected) in completed {
                 let mut finished = active.swap_remove(idx);
+                if stream_disconnected {
+                    drop(finished.stream_tx);
+                    let _ = finished
+                        .reply
+                        .send(Err("stream consumer disconnected".into()));
+                    free_lanes.push((finished.lane_id, finished.lane));
+                    continue;
+                }
                 let (tail_events, reason) = finished.decoder.finish(is_len);
-                let _ = forward_stream_events(&finished.stream_tx, tail_events);
+                let (_, disc_tail) = forward_stream_events(&finished.stream_tx, tail_events);
+                if disc_tail {
+                    drop(finished.stream_tx);
+                    let _ = finished
+                        .reply
+                        .send(Err("stream consumer disconnected".into()));
+                    free_lanes.push((finished.lane_id, finished.lane));
+                    continue;
+                }
+                if !finished.decoder.parse_errors.is_empty() {
+                    drop(finished.stream_tx);
+                    let _ = finished.reply.send(Err(format!(
+                        "ToolParseError: {}",
+                        finished.decoder.parse_errors.join("; ")
+                    )));
+                    free_lanes.push((finished.lane_id, finished.lane));
+                    continue;
+                }
                 let dec_s = finished
                     .decode_start
                     .elapsed()
@@ -1289,4 +1403,68 @@ pub fn spawn_scheduler(
         .recv()
         .map_err(|_| "GPU worker exited during load".to_string())??;
     Ok((SchedulerHandle { tx, info }, jh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pool_telemetry_sanitizes_non_finite_and_empty_chunks() {
+        let tel = PoolTelemetry {
+            cartridge_mode: "pool".into(),
+            tier: Some("primary".into()),
+            chunks: vec!["".into(), "core_curated".into(), "chunk_1".into()],
+            vram_hit: "slab_hit".into(),
+            route_ms: Some(f64::INFINITY),
+            s3_fetch_ms: Some(f64::NAN),
+            dma_ms: Some(-5.0),
+            prefill_ms: Some(12.34),
+            ttft_ms: f64::INFINITY,
+            decode_tok_s: f64::NAN,
+            active_vram_mib: -10.0,
+            dec_slab_hit_pct: Some(142.5),
+        };
+        let v = tel.to_json_val();
+        let chunks = v.get("chunks").unwrap().as_arr().unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].as_str(), Some("core_curated"));
+        assert_eq!(v.get("ttft_ms").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("decode_tok_s").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("active_vram_mib").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("route_ms").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("s3_fetch_ms").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("dma_ms").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("dec_slab_hit_pct").and_then(JsonValue::as_f64), Some(100.0));
+    }
+
+    #[test]
+    fn test_forward_stream_events_detects_disconnect_and_end_sampling() {
+        let (tx, rx) = mpsc::channel();
+        let opt_tx = Some(tx);
+        let (saw_end, disc) = forward_stream_events(
+            &opt_tx,
+            vec![
+                StreamEvent::ContentDelta("hi".into()),
+                StreamEvent::ModelEndSampling,
+            ],
+        );
+        assert!(saw_end);
+        assert!(!disc);
+        assert_eq!(rx.recv().unwrap(), StreamEvent::ContentDelta("hi".into()));
+        assert_eq!(rx.recv().unwrap(), StreamEvent::ModelEndSampling);
+
+        // Dropping receiver signals disconnect immediately
+        drop(rx);
+        let (saw_end2, disc2) =
+            forward_stream_events(&opt_tx, vec![StreamEvent::ContentDelta("more".into())]);
+        assert!(!saw_end2);
+        assert!(disc2);
+
+        // Non-streaming (None) never reports disconnect
+        let (saw_end3, disc3) =
+            forward_stream_events(&None, vec![StreamEvent::ModelEndSampling]);
+        assert!(saw_end3);
+        assert!(!disc3);
+    }
 }

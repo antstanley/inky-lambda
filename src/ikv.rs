@@ -366,7 +366,7 @@ pub fn bos_absorber_tokens(tk: &Tokenizer, n: usize) -> Vec<u32> {
     toks
 }
 
-fn is_complete_ikv_file(path: &str) -> bool {
+pub fn is_complete_ikv_file(path: &str) -> bool {
     let Ok(mut f) = File::open(path) else {
         return false;
     };

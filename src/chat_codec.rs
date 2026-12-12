@@ -17,7 +17,7 @@ const MAX_MODEL_HEADER_BYTES: usize = 256;
 /// Map Inkling reasoning effort aliases (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`,
 /// or numeric `0..=0.99`) onto the canonical numeric string expected by Inkling 2 Mini.
 pub fn effort_value(raw: &str) -> String {
-    match raw.trim() {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "none" => "0".to_string(),
         "minimal" => "0.1".to_string(),
         "low" => "0.2".to_string(),
@@ -174,6 +174,8 @@ pub fn parse_chat_messages(raw: &[JsonValue]) -> Result<Vec<ChatMessage>, String
                 let id = tc
                     .get("id")
                     .and_then(JsonValue::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
                     .map(String::from)
                     .unwrap_or_else(|| format!("call_replay_{idx}_{tc_idx}"));
                 let func = tc.get("function").unwrap_or(tc);
@@ -236,6 +238,7 @@ pub fn normalize_tools_for_declare(raw: &[JsonValue]) -> Result<Vec<JsonValue>, 
             .unwrap_or("");
         let parameters = spec
             .get("parameters")
+            .filter(|v| matches!(v, JsonValue::Obj(_)))
             .cloned()
             .unwrap_or_else(|| JsonValue::Obj(Vec::new()));
         out.push(JsonValue::Obj(vec![
@@ -505,6 +508,7 @@ pub struct InklingStreamDecoder {
     pub text: String,
     pub think_text: String,
     pub tool_calls: Vec<EmittedToolCall>,
+    pub tool_calls_truncated: usize,
     pub parse_errors: Vec<String>,
 }
 
@@ -523,6 +527,7 @@ impl InklingStreamDecoder {
             text: String::new(),
             think_text: String::new(),
             tool_calls: Vec::new(),
+            tool_calls_truncated: 0,
             parse_errors: Vec::new(),
         }
     }
@@ -598,7 +603,7 @@ impl InklingStreamDecoder {
             return;
         }
         if self.tool_calls.len() >= MAX_TOOL_CALLS {
-            self.record_error(format!("tool call cap ({MAX_TOOL_CALLS}) exceeded"));
+            self.tool_calls_truncated += 1;
             return;
         }
         if raw_json.is_empty() {
@@ -612,6 +617,10 @@ impl InklingStreamDecoder {
                 return;
             }
         };
+        if !matches!(parsed, JsonValue::Obj(_)) {
+            self.record_error("tool invocation JSON must be an object".into());
+            return;
+        }
         let name = parsed
             .get("name")
             .and_then(JsonValue::as_str)
@@ -628,9 +637,15 @@ impl InklingStreamDecoder {
             return;
         };
         let arguments = match parsed.get("args").or_else(|| parsed.get("arguments")) {
-            Some(JsonValue::Str(s)) => s.clone(),
-            Some(other) => other.to_json(),
-            None => "{}".to_string(),
+            Some(JsonValue::Str(s)) => {
+                if s.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    s.clone()
+                }
+            }
+            Some(JsonValue::Null) | None => "{}".to_string(),
+            Some(other) => to_canonical_json(other),
         };
         let idx = self.tool_calls.len();
         let tc = EmittedToolCall {
@@ -663,23 +678,37 @@ impl InklingStreamDecoder {
             let s = String::from_utf8_lossy(bytes);
             match s.as_ref() {
                 "<|message_model|>" => {
-                    if self.state == DecoderState::Thinking {
-                        self.flush_active_thinking(true, &mut events);
-                    } else if self.state == DecoderState::Text {
-                        self.flush_active_text(true, &mut events);
+                    match self.state {
+                        DecoderState::Thinking => self.flush_active_thinking(true, &mut events),
+                        DecoderState::Text | DecoderState::Idle => {
+                            self.flush_active_text(true, &mut events);
+                        }
+                        DecoderState::ToolInvokeJson => self.finalize_tool_call(&mut events),
+                        DecoderState::ModelHeader => {}
                     }
                     self.header_buf.clear();
                     self.state = DecoderState::ModelHeader;
                 }
                 "<|content_thinking|>" => {
+                    if matches!(self.state, DecoderState::Text | DecoderState::Idle) {
+                        self.flush_active_text(true, &mut events);
+                    }
                     self.header_buf.clear();
                     self.state = DecoderState::Thinking;
                 }
                 "<|content_text|>" => {
+                    if self.state == DecoderState::Thinking {
+                        self.flush_active_thinking(true, &mut events);
+                    }
                     self.header_buf.clear();
                     self.state = DecoderState::Text;
                 }
                 "<|content_invoke_tool_json|>" => {
+                    if self.state == DecoderState::Thinking {
+                        self.flush_active_thinking(true, &mut events);
+                    } else if matches!(self.state, DecoderState::Text | DecoderState::Idle) {
+                        self.flush_active_text(true, &mut events);
+                    }
                     self.tool_buf.clear();
                     self.tool_buf_overflowed = false;
                     self.state = DecoderState::ToolInvokeJson;
@@ -687,9 +716,11 @@ impl InklingStreamDecoder {
                 "<|end_message|>" => {
                     match self.state {
                         DecoderState::Thinking => self.flush_active_thinking(true, &mut events),
-                        DecoderState::Text => self.flush_active_text(true, &mut events),
+                        DecoderState::Text | DecoderState::Idle => {
+                            self.flush_active_text(true, &mut events);
+                        }
                         DecoderState::ToolInvokeJson => self.finalize_tool_call(&mut events),
-                        DecoderState::Idle | DecoderState::ModelHeader => {
+                        DecoderState::ModelHeader => {
                             self.header_buf.clear();
                         }
                     }
@@ -698,21 +729,27 @@ impl InklingStreamDecoder {
                 "<|content_model_end_sampling|>" => {
                     match self.state {
                         DecoderState::Thinking => self.flush_active_thinking(true, &mut events),
-                        DecoderState::Text => self.flush_active_text(true, &mut events),
+                        DecoderState::Text | DecoderState::Idle => {
+                            self.flush_active_text(true, &mut events);
+                        }
                         DecoderState::ToolInvokeJson => self.finalize_tool_call(&mut events),
-                        DecoderState::Idle | DecoderState::ModelHeader => {}
+                        DecoderState::ModelHeader => {
+                            self.header_buf.clear();
+                        }
                     }
                     self.state = DecoderState::Idle;
                     events.push(StreamEvent::ModelEndSampling);
                 }
                 other => match self.state {
                     DecoderState::Thinking => {
+                        self.flush_active_thinking(true, &mut events);
                         if self.include_thinking {
                             self.think_text.push_str(other);
                             events.push(StreamEvent::ReasoningDelta(other.to_string()));
                         }
                     }
                     DecoderState::Text | DecoderState::Idle => {
+                        self.flush_active_text(true, &mut events);
                         self.text.push_str(other);
                         events.push(StreamEvent::ContentDelta(other.to_string()));
                     }
@@ -754,9 +791,10 @@ impl InklingStreamDecoder {
         let mut events = Vec::new();
         self.flush_active_thinking(true, &mut events);
         self.flush_active_text(true, &mut events);
-        if self.state == DecoderState::ToolInvokeJson && !self.tool_buf.is_empty() && !hit_length {
+        if self.state == DecoderState::ToolInvokeJson && !hit_length {
             self.finalize_tool_call(&mut events);
         }
+        self.state = DecoderState::Idle;
         let reason = if hit_length {
             "length"
         } else if !self.tool_calls.is_empty() {
@@ -976,5 +1014,93 @@ mod tests {
         }
         assert_eq!(dec.tool_calls.len(), MAX_TOOL_CALLS);
         assert_eq!(dec.tool_calls[255].id, "call_1_255");
+        assert_eq!(dec.tool_calls_truncated, 4);
+        // Capping at MAX_TOOL_CALLS must NOT pollute parse_errors (still 1 from bad JSON above)
+        assert_eq!(dec.parse_errors.len(), 1);
+    }
+
+    #[test]
+    fn test_stream_decoder_rejects_non_object_tool_json_and_normalizes_null_args() {
+        let mut dec = InklingStreamDecoder::new(false, false, 2);
+
+        // Non-object JSON (number) with a header name MUST NOT fabricate a tool call
+        dec.push_piece(true, b"<|message_model|>");
+        dec.push_piece(false, b"read_file");
+        dec.push_piece(true, b"<|content_invoke_tool_json|>");
+        dec.push_piece(false, b"123");
+        let ev = dec.push_piece(true, b"<|end_message|>");
+        assert!(ev.is_empty());
+        assert!(dec.tool_calls.is_empty());
+        assert_eq!(dec.parse_errors.len(), 1);
+
+        // Null args and empty string args normalize to "{}"
+        dec.push_piece(true, b"<|message_model|>");
+        dec.push_piece(false, b"ping");
+        dec.push_piece(true, b"<|content_invoke_tool_json|>");
+        dec.push_piece(false, br#"{"name":"ping","args":null}"#);
+        let ev = dec.push_piece(true, b"<|end_message|>");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(dec.tool_calls[0].arguments, "{}");
+
+        dec.push_piece(true, b"<|message_model|>");
+        dec.push_piece(false, b"pong");
+        dec.push_piece(true, b"<|content_invoke_tool_json|>");
+        dec.push_piece(false, br#"{"name":"pong","args":"  "}"#);
+        let ev = dec.push_piece(true, b"<|end_message|>");
+        assert_eq!(ev.len(), 1);
+        assert_eq!(dec.tool_calls[1].arguments, "{}");
+
+        // Empty tool block terminated by EOF (hit_length=false) records a parse error
+        let mut dec_eof = InklingStreamDecoder::new(false, false, 1);
+        dec_eof.push_piece(true, b"<|message_model|>");
+        dec_eof.push_piece(false, b"read_file");
+        dec_eof.push_piece(true, b"<|content_invoke_tool_json|>");
+        let (tail, reason) = dec_eof.finish(false);
+        assert!(tail.is_empty());
+        assert_eq!(reason, "stop");
+        assert_eq!(dec_eof.parse_errors.len(), 1);
+
+        // Truncated tool block on hit_length=true does NOT finalize or record a parse error
+        let mut dec_len = InklingStreamDecoder::new(false, false, 1);
+        dec_len.push_piece(true, b"<|message_model|>");
+        dec_len.push_piece(false, b"read_file");
+        dec_len.push_piece(true, b"<|content_invoke_tool_json|>");
+        dec_len.push_piece(false, br#"{"name":"read_file","args":{"path":"a"#);
+        let (tail, reason) = dec_len.finish(true);
+        assert!(tail.is_empty());
+        assert_eq!(reason, "length");
+        assert!(dec_len.tool_calls.is_empty());
+        assert!(dec_len.parse_errors.is_empty());
+    }
+
+    #[test]
+    fn test_stream_decoder_flushes_utf8_on_idle_and_unknown_special_transitions() {
+        let mut dec = InklingStreamDecoder::new(false, true, 1);
+        // Incomplete UTF-8 prefix byte in Idle state followed by <|message_model|>
+        let mut evs = dec.push_piece(false, &[0xF0, 0x9F]);
+        assert!(evs.is_empty());
+        evs.extend(dec.push_piece(true, b"<|message_model|>"));
+        assert_eq!(dec.text, "\u{FFFD}");
+
+        // Incomplete UTF-8 in Text state followed by an unknown special token preserves order
+        evs.extend(dec.push_piece(true, b"<|content_text|>"));
+        evs.extend(dec.push_piece(false, &[0xE2, 0x82]));
+        evs.extend(dec.push_piece(true, b"<|custom_tag|>"));
+        assert_eq!(dec.text, "\u{FFFD}\u{FFFD}<|custom_tag|>");
+    }
+
+    #[test]
+    fn test_normalize_tools_null_parameters_and_case_insensitive_effort() {
+        assert_eq!(effort_value("HIGH"), "0.9");
+        assert_eq!(effort_value("Medium"), "0.7");
+        let raw = JsonValue::parse(
+            r#"[{"type":"function","function":{"name":"status","parameters":null}}]"#,
+        )
+        .unwrap();
+        let tools = normalize_tools_for_declare(raw.as_arr().unwrap()).unwrap();
+        assert_eq!(
+            to_canonical_json(&JsonValue::Arr(tools)),
+            r#"[{"description":"","name":"status","parameters":{},"type":"function"}]"#
+        );
     }
 }

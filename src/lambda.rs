@@ -12,7 +12,7 @@ use crate::chat_codec::{
     InklingStreamDecoder, StreamEvent,
 };
 use crate::engine::{self, Engine, HostPagedSlabStats, KvMode, SparseConfig, SparseLeaderMode};
-use crate::ikv::{bos_absorber_tokens, fnv1a64, IKV_MAGIC, DEFAULT_BOS_STRIP};
+use crate::ikv::{bos_absorber_tokens, fnv1a64, is_complete_ikv_file, DEFAULT_BOS_STRIP};
 use crate::json::JsonValue;
 use crate::lanes::{
     encode_request_tokens, spawn_scheduler, InferenceRequest, InferenceResponse, ModelInfo,
@@ -303,13 +303,15 @@ pub fn parse_inference_event(body: &str, default_effort: &str) -> Result<EventKi
     if payload.get("action").and_then(JsonValue::as_str) == Some("info") {
         return Ok(EventKind::Info);
     }
-    let messages = match payload.get("messages").and_then(JsonValue::as_arr) {
-        Some(arr) => parse_chat_messages(arr)?,
-        None => Vec::new(),
+    let messages = match payload.get("messages") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(JsonValue::Arr(arr)) => parse_chat_messages(arr)?,
+        Some(_) => return Err("'messages' must be a JSON array".into()),
     };
-    let tools = match payload.get("tools").and_then(JsonValue::as_arr) {
-        Some(arr) => normalize_tools_for_declare(arr)?,
-        None => Vec::new(),
+    let tools = match payload.get("tools") {
+        None | Some(JsonValue::Null) => Vec::new(),
+        Some(JsonValue::Arr(arr)) => normalize_tools_for_declare(arr)?,
+        Some(_) => return Err("'tools' must be a JSON array".into()),
     };
     let (sys_from_msgs, prompt_from_msgs) = payload
         .get("messages")
@@ -525,7 +527,12 @@ fn info_json(info: &ModelInfo) -> String {
     .to_json()
 }
 
-fn response_json(resp: &InferenceResponse, info: &ModelInfo, openai_chat: bool) -> String {
+fn response_json(
+    resp: &InferenceResponse,
+    info: &ModelInfo,
+    openai_chat: bool,
+    model_name: &str,
+) -> String {
     let stats = JsonValue::Obj(vec![
         ("gpu".into(), JsonValue::Str(info.gpu_name.clone())),
         ("lane_id".into(), JsonValue::Num(resp.lane_id as f64)),
@@ -623,10 +630,15 @@ fn response_json(resp: &InferenceResponse, info: &ModelInfo, openai_chat: bool) 
                 ),
             ));
         }
+        let resolved_model = if model_name.trim().is_empty() {
+            "inkling-2-mini"
+        } else {
+            model_name.trim()
+        };
         let mut root_fields = vec![
             ("id".into(), JsonValue::Str(next_completion_id())),
             ("object".into(), JsonValue::Str("chat.completion".into())),
-            ("model".into(), JsonValue::Str("inkling-2-mini".into())),
+            ("model".into(), JsonValue::Str(resolved_model.into())),
             (
                 "choices".into(),
                 JsonValue::Arr(vec![JsonValue::Obj(vec![
@@ -958,6 +970,14 @@ fn sanitize_header_token(raw: &str) -> String {
     }
 }
 
+fn split_error_type<'a>(err: &'a str, default_type: &'static str) -> (&'static str, &'a str) {
+    if let Some(rest) = err.strip_prefix("ToolParseError: ") {
+        ("ToolParseError", rest)
+    } else {
+        (default_type, err)
+    }
+}
+
 /// Zero-dependency HTTP/1.1 chunked streaming writer for AWS Lambda Response Streaming
 /// (`POST /2018-06-01/runtime/invocation/{req_id}/response` with
 /// `Lambda-Runtime-Function-Response-Mode: streaming` and `Content-Type: text/event-stream`).
@@ -997,15 +1017,13 @@ impl LambdaStreamWriter {
             return Ok(());
         }
         let prefix = format!("{:x}\r\n", data.len());
+        let mut frame = Vec::with_capacity(prefix.len() + data.len() + 2);
+        frame.extend_from_slice(prefix.as_bytes());
+        frame.extend_from_slice(data);
+        frame.extend_from_slice(b"\r\n");
         self.stream
-            .write_all(prefix.as_bytes())
-            .map_err(|e| format!("write chunk size: {e}"))?;
-        self.stream
-            .write_all(data)
-            .map_err(|e| format!("write chunk payload: {e}"))?;
-        self.stream
-            .write_all(b"\r\n")
-            .map_err(|e| format!("write chunk CRLF: {e}"))?;
+            .write_all(&frame)
+            .map_err(|e| format!("write chunk frame: {e}"))?;
         self.stream
             .flush()
             .map_err(|e| format!("flush chunk: {e}"))?;
@@ -1023,21 +1041,20 @@ impl LambdaStreamWriter {
 
     fn read_status(stream: TcpStream) -> Result<u16, String> {
         let mut reader = BufReader::new(stream);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .map_err(|e| format!("read streaming status line: {e}"))?;
+        let status_line = read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES)
+            .map_err(|e| format!("read streaming status line: {}", e.msg()))?
+            .ok_or_else(|| "unexpected EOF reading streaming status line".to_string())?;
         let status = status_line
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse::<u16>().ok())
             .ok_or_else(|| format!("malformed streaming HTTP status: {status_line:?}"))?;
-        // Drain headers cleanly
+        // Drain bounded headers cleanly
         for _ in 0..MAX_HTTP_HEADERS {
-            let mut line = String::new();
-            let n = reader.read_line(&mut line).unwrap_or(0);
-            if n == 0 || line.trim_end_matches(['\r', '\n']).is_empty() {
-                break;
+            match read_bounded_line(&mut reader, MAX_HTTP_HEADER_LINE_BYTES) {
+                Ok(None) | Err(_) => break,
+                Ok(Some(line)) if line.trim_end_matches(['\r', '\n']).is_empty() => break,
+                Ok(Some(_)) => {}
             }
         }
         Ok(status)
@@ -1159,6 +1176,9 @@ impl<'a> SseEmitter<'a> {
     pub fn push_event(&mut self, ev: StreamEvent) -> Result<(), String> {
         match ev {
             StreamEvent::ReasoningDelta(s) => {
+                if s.is_empty() {
+                    return Ok(());
+                }
                 if !self.pending_content.is_empty() {
                     self.flush_content()?;
                 }
@@ -1169,6 +1189,9 @@ impl<'a> SseEmitter<'a> {
                 }
             }
             StreamEvent::ContentDelta(s) => {
+                if s.is_empty() {
+                    return Ok(());
+                }
                 if !self.pending_reasoning.is_empty() {
                     self.flush_reasoning()?;
                 }
@@ -1249,18 +1272,8 @@ impl<'a> SseEmitter<'a> {
 // Bounded `/tmp/pool/` NVMe LRU Cache (`<= 24 GiB`, pins anchor + router.idx)
 // =============================================================================
 
-fn has_valid_ikv_magic(path: &Path) -> bool {
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return false;
-    };
-    let Ok(meta) = f.metadata() else {
-        return false;
-    };
-    if meta.len() < 64 {
-        return false;
-    }
-    let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).is_ok() && magic == IKV_MAGIC
+fn has_valid_ikv_file(path: &Path) -> bool {
+    path.to_str().is_some_and(is_complete_ikv_file)
 }
 
 fn download_s3_object_to(s3_uri: &str, dst: &Path) -> Result<(), String> {
@@ -1392,7 +1405,7 @@ impl PoolNvmeCache {
             let valid = std::fs::metadata(&dst)
                 .map(|m| m.is_file() && m.len() > 0)
                 .unwrap_or(false)
-                && (!validate_ikv_magic || has_valid_ikv_magic(&dst));
+                && (!validate_ikv_magic || has_valid_ikv_file(&dst));
             if valid {
                 let sz = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
                 self.tick += 1;
@@ -1403,7 +1416,11 @@ impl PoolNvmeCache {
             self.entries.remove(filename);
         }
 
-        self.evict_for(estimated_bytes, protect);
+        // Always protect the file currently being fetched so post-download eviction can never
+        // delete the newly downloaded entry and hand the caller a missing path.
+        let mut effective_protect = protect.clone();
+        effective_protect.insert(filename.to_string());
+        self.evict_for(estimated_bytes, &effective_protect);
         let tmp = self
             .base_dir
             .join(format!("{filename}.part.{}", std::process::id()));
@@ -1415,7 +1432,7 @@ impl PoolNvmeCache {
             return Err(e);
         }
         let sz = std::fs::metadata(&tmp).map(|m| m.len()).unwrap_or(0);
-        if sz == 0 || (validate_ikv_magic && !has_valid_ikv_magic(&tmp)) {
+        if sz == 0 || (validate_ikv_magic && !has_valid_ikv_file(&tmp)) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!(
                 "downloaded file '{filename}' from {s3_uri} is empty or invalid"
@@ -1427,7 +1444,7 @@ impl PoolNvmeCache {
         })?;
         self.tick += 1;
         self.entries.insert(filename.to_string(), (sz, self.tick));
-        self.evict_for(0, protect);
+        self.evict_for(0, &effective_protect);
         Ok((dst, t0.elapsed().as_secs_f64() * 1e3, true))
     }
 
@@ -1567,14 +1584,14 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
         eprintln!("ERROR: AWS_LAMBDA_RUNTIME_API is not set (expected to run inside AWS Lambda)");
         std::process::exit(2);
     });
+    let s3_uri = std::env::var("INKY_MODEL_S3").ok().filter(|s| !s.is_empty());
     let model_path = std::env::var("INKY_MODEL_PATH").unwrap_or_else(|_| {
-        if std::env::var("INKY_MODEL_S3").is_ok() {
+        if s3_uri.is_some() {
             "/tmp/model.gguf".into()
         } else {
             default_model.into()
         }
     });
-    let s3_uri = std::env::var("INKY_MODEL_S3").ok().filter(|s| !s.is_empty());
     let pool_s3_prefix = std::env::var("INKY_POOL_S3_PREFIX")
         .ok()
         .filter(|s| !s.is_empty());
@@ -1611,7 +1628,7 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(default_ctx);
-    let eff_ctx = ctx_env.max(max_active_toks + 32_768).div_ceil(64) * 64;
+    let eff_ctx = ctx_env.max(max_active_toks + 81_920).div_ceil(64) * 64;
 
     let t_init = Instant::now();
     let (local_path, s3_ms) = match ensure_model_local(&model_path, s3_uri.as_deref()) {
@@ -1846,10 +1863,13 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                 let prep_res: Result<(Vec<u32>, String), String> = (|| {
                     if use_prefix {
                         // 1. Resolve chunks: Turn 2..N pinned_chunks bypass routing for 0-ms VRAM hits
+                        let mut seen_pinned = HashSet::new();
                         let valid_pinned: Vec<String> = req
                             .pinned_chunks
                             .iter()
-                            .filter(|cid| chunk_files.contains_key(*cid))
+                            .filter(|cid| {
+                                chunk_files.contains_key(*cid) && seen_pinned.insert((*cid).clone())
+                            })
                             .cloned()
                             .collect();
                         if !valid_pinned.is_empty() {
@@ -1909,8 +1929,9 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                         start_pos = mstats.end_pos;
                     }
 
+                    let cartridge_has_header = use_prefix && pool.vram_header_len() > 0;
                     let (suffix_toks, effort_applied) =
-                        encode_request_tokens(&tk, &req, use_prefix, use_prefix);
+                        encode_request_tokens(&tk, &req, use_prefix, cartridge_has_header);
                     if suffix_toks.is_empty() {
                         return Err("prompt encoded to 0 tokens".into());
                     }
@@ -1938,6 +1959,7 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                 let mut sess = if use_prefix {
                     Session::from_mounted(&eng, &tk, start_pos)
                 } else {
+                    pool.invalidate_vram();
                     Session::new(&eng, &tk)
                 };
                 eng.loopcd.set(crate::engine::LoopCdConfig {
@@ -1968,7 +1990,7 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                             continue;
                         }
                     };
-                    let mut stream_err: Option<String> = None;
+                    let mut stream_err: Option<(&'static str, String)> = None;
                     let gen_tokens = {
                         let mut emitter = SseEmitter::new(
                             &mut writer,
@@ -1983,7 +2005,7 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                                     stopped_by_model_end = true;
                                 }
                                 if let Err(e) = emitter.push_event(ev) {
-                                    stream_err = Some(e);
+                                    stream_err = Some(("StreamWriteError", e));
                                     return false;
                                 }
                             }
@@ -1997,9 +2019,13 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                             let (tail_events, finish_reason) = decoder.finish(hit_length);
                             for ev in tail_events {
                                 if let Err(e) = emitter.push_event(ev) {
-                                    stream_err = Some(e);
+                                    stream_err = Some(("StreamWriteError", e));
                                     break;
                                 }
+                            }
+                            if stream_err.is_none() && !decoder.parse_errors.is_empty() {
+                                stream_err =
+                                    Some(("ToolParseError", decoder.parse_errors.join("; ")));
                             }
                             if stream_err.is_none() {
                                 let dec_slab: Option<HostPagedSlabStats> =
@@ -2046,7 +2072,7 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                                     req.stream_include_usage,
                                     Some(&pool_tel),
                                 ) {
-                                    stream_err = Some(e);
+                                    stream_err = Some(("StreamWriteError", e));
                                 }
                                 eprintln!(
                                     "[inky-lambda][pool] req={req_id} session={} turn={} vram={} chunks={:?} pf={pf_ms:.1}ms ttft={ttft_ms:.1}ms dec={decode_tok_s:.1}tok/s gen={gen_n}",
@@ -2060,11 +2086,19 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                         gen_n
                     };
                     let _ = gen_tokens;
-                    if let Some(err) = stream_err {
-                        eprintln!("[inky-lambda][pool] mid-stream error: {err}");
-                        let _ = writer.finish_error("StreamWriteError", &err);
-                    } else if let Err(e) = writer.finish_ok() {
-                        eprintln!("[inky-lambda][pool] finish streaming response error: {e}");
+                    if let Some((err_type, err)) = stream_err {
+                        eprintln!("[inky-lambda][pool] mid-stream {err_type}: {err}");
+                        let _ = writer.finish_error(err_type, &err);
+                    } else {
+                        match writer.finish_ok() {
+                            Ok(st) if !(200..300).contains(&st) => {
+                                eprintln!("[inky-lambda][pool] unexpected streaming response status {st}");
+                            }
+                            Err(e) => {
+                                eprintln!("[inky-lambda][pool] finish streaming response error: {e}");
+                            }
+                            Ok(_) => {}
+                        }
                     }
                 } else {
                     let gen_tokens = sess.generate(first, req.max_tokens, &mut sampler, |tok| {
@@ -2084,6 +2118,12 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                     let hit_length = !stopped_naturally
                         && (gen_tokens >= req.max_tokens || sess.ctx_left() < 2);
                     let (_, finish_reason) = decoder.finish(hit_length);
+                    if !decoder.parse_errors.is_empty() {
+                        let err_msg = decoder.parse_errors.join("; ");
+                        let path = format!("/2018-06-01/runtime/invocation/{req_id}/error");
+                        post_lambda_error(&api, &path, "ToolParseError", &err_msg);
+                        continue;
+                    }
                     let dec_slab: Option<HostPagedSlabStats> = if use_prefix && host_paged {
                         Some(eng.read_host_paged_stats())
                     } else {
@@ -2145,7 +2185,7 @@ pub fn run_lambda_pool_runtime(default_model: &str, default_ctx: usize, sparse_f
                         pool: Some(pool_tel),
                     };
                     let openai_chat = resolve_openai_chat_format(&req, true);
-                    let json = response_json(&resp, &model_info, openai_chat);
+                    let json = response_json(&resp, &model_info, openai_chat, &req.model);
                     let path = format!("/2018-06-01/runtime/invocation/{req_id}/response");
                     if let Err(e) = http_request(&api, "POST", &path, Some(json.as_bytes()), &[]) {
                         eprintln!("[inky-lambda][pool] response POST error: {e}");
@@ -2186,19 +2226,14 @@ pub fn run_lambda_runtime(
         .and_then(|v| v.parse().ok())
         .unwrap_or(1)
         .clamp(1, 48);
+    let s3_uri = std::env::var("INKY_MODEL_S3").ok().filter(|s| !s.is_empty());
     let model_path = std::env::var("INKY_MODEL_PATH").unwrap_or_else(|_| {
-        if std::env::var("INKY_MODEL_S3").is_ok() {
+        if s3_uri.is_some() {
             "/tmp/model.gguf".into()
         } else {
             default_model.into()
         }
     });
-    let s3_uri = std::env::var("INKY_MODEL_S3").ok().filter(|s| !s.is_empty());
-    let ctx: usize = std::env::var("INKY_CTX")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .map(|c| c.max(64).div_ceil(64) * 64)
-        .unwrap_or(default_ctx.min(8192));
     let mut sparse = sparse_flag;
     if matches!(
         std::env::var("INKY_SPARSE").ok().as_deref(),
@@ -2212,6 +2247,17 @@ pub fn run_lambda_runtime(
     {
         sparse.top_k = k.clamp(1, 128);
     }
+    let ctx: usize = std::env::var("INKY_CTX")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .map(|c| c.max(64).div_ceil(64) * 64)
+        .unwrap_or_else(|| {
+            if sparse.enabled && max_conc == 1 {
+                default_ctx.max(81_920).div_ceil(64) * 64
+            } else {
+                default_ctx.min(8192)
+            }
+        });
     let kv_mode = if matches!(
         std::env::var("INKY_KV4").ok().as_deref(),
         Some("1" | "true" | "TRUE")
@@ -2338,6 +2384,7 @@ pub fn run_lambda_runtime(
                         let mut writer = match LambdaStreamWriter::open(&api, req_id) {
                             Ok(w) => w,
                             Err(e) => {
+                                drop(event_rx);
                                 eprintln!("[inky-lambda][w{worker_id}] stream open error: {e}");
                                 let path = format!("/2018-06-01/runtime/invocation/{req_id}/error");
                                 post_lambda_error(&api, &path, "StreamOpenError", &e);
@@ -2345,7 +2392,7 @@ pub fn run_lambda_runtime(
                             }
                         };
                         let mut stream_err: Option<String> = None;
-                        let final_res = {
+                        let final_res: Option<Result<InferenceResponse, String>> = {
                             let mut emitter =
                                 SseEmitter::new(&mut writer, chunk_id.clone(), model_name.clone());
                             if let Err(e) = emitter.push_event(ev0) {
@@ -2358,12 +2405,15 @@ pub fn run_lambda_runtime(
                                         break;
                                     }
                                 }
+                            } else {
+                                // Drop receiver immediately so the GPU scheduler aborts generation.
+                                drop(event_rx);
                             }
-                            let res = reply_rx
-                                .recv()
-                                .map_err(|_| "GPU scheduler dropped response".to_string())
-                                .and_then(|r| r);
                             if stream_err.is_none() {
+                                let res = reply_rx
+                                    .recv()
+                                    .map_err(|_| "GPU scheduler dropped response".to_string())
+                                    .and_then(|r| r);
                                 if let Ok(ref resp) = res {
                                     if let Err(e) = emitter.finish(
                                         &resp.finish_reason,
@@ -2376,21 +2426,28 @@ pub fn run_lambda_runtime(
                                         stream_err = Some(e);
                                     }
                                 }
+                                Some(res)
+                            } else {
+                                None
                             }
-                            res
                         };
                         match (stream_err, final_res) {
                             (Some(err), _) => {
                                 let _ = writer.finish_error("StreamWriteError", &err);
                             }
-                            (None, Err(err)) => {
-                                let _ = writer.finish_error("InferenceError", &err);
+                            (None, Some(Err(err))) => {
+                                let (etype, emsg) = split_error_type(&err, "InferenceError");
+                                let _ = writer.finish_error(etype, emsg);
                             }
-                            (None, Ok(_)) => {
-                                if let Err(e) = writer.finish_ok() {
+                            (None, Some(Ok(_))) | (None, None) => match writer.finish_ok() {
+                                Ok(st) if !(200..300).contains(&st) => {
+                                    eprintln!("[inky-lambda][w{worker_id}] unexpected streaming status {st}");
+                                }
+                                Err(e) => {
                                     eprintln!("[inky-lambda][w{worker_id}] finish stream error: {e}");
                                 }
-                            }
+                                Ok(_) => {}
+                            },
                         }
                     } else {
                         // Stream closed with 0 events: either pre-decode error or empty completion.
@@ -2433,17 +2490,19 @@ pub fn run_lambda_runtime(
                                 }
                             }
                             Err(e) => {
+                                let (etype, emsg) = split_error_type(&e, "InferenceError");
                                 let path = format!("/2018-06-01/runtime/invocation/{req_id}/error");
-                                post_lambda_error(&api, &path, "InferenceError", &e);
+                                post_lambda_error(&api, &path, etype, emsg);
                             }
                         }
                     }
                 }
                 Ok(EventKind::Generate(req)) => {
                     let openai_chat = resolve_openai_chat_format(&req, false);
+                    let model_name = req.model.clone();
                     match handle.generate(req) {
                         Ok(r) => {
-                            let json = response_json(&r, &handle.info, openai_chat);
+                            let json = response_json(&r, &handle.info, openai_chat, &model_name);
                             let path = format!("/2018-06-01/runtime/invocation/{req_id}/response");
                             if let Err(e) =
                                 http_request(&api, "POST", &path, Some(json.as_bytes()), &[])
@@ -2452,8 +2511,9 @@ pub fn run_lambda_runtime(
                             }
                         }
                         Err(e) => {
+                            let (etype, emsg) = split_error_type(&e, "InferenceError");
                             let path = format!("/2018-06-01/runtime/invocation/{req_id}/error");
-                            post_lambda_error(&api, &path, "InferenceError", &e);
+                            post_lambda_error(&api, &path, etype, emsg);
                         }
                     }
                 }
@@ -3037,14 +3097,14 @@ pub fn run_lambda_pack_runtime(
         eprintln!("ERROR: AWS_LAMBDA_RUNTIME_API is not set (expected to run inside AWS Lambda)");
         std::process::exit(2);
     });
+    let s3_uri = std::env::var("INKY_MODEL_S3").ok().filter(|s| !s.is_empty());
     let model_path = std::env::var("INKY_MODEL_PATH").unwrap_or_else(|_| {
-        if std::env::var("INKY_MODEL_S3").is_ok() {
+        if s3_uri.is_some() {
             "/tmp/model.gguf".into()
         } else {
             default_model.into()
         }
     });
-    let s3_uri = std::env::var("INKY_MODEL_S3").ok().filter(|s| !s.is_empty());
     let ctx: usize = std::env::var("INKY_CTX")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
@@ -3243,6 +3303,7 @@ fn error_json(msg: &str) -> String {
     JsonValue::Obj(vec![("error".into(), JsonValue::Str(msg.to_string()))]).to_json()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn run_http_server(
     model_path: &str,
     max_ctx: usize,
@@ -3380,18 +3441,21 @@ pub fn run_http_server(
                         Ok(EventKind::Info) => {
                             write_http_response(&mut stream, "200 OK", &info_json(&handle.info));
                         }
-                        Ok(EventKind::Generate(req)) => match handle.generate(req) {
-                            Ok(r) => write_http_response(
-                                &mut stream,
-                                "200 OK",
-                                &response_json(&r, &handle.info, openai_chat),
-                            ),
-                            Err(e) => write_http_response(
-                                &mut stream,
-                                "500 Internal Server Error",
-                                &error_json(&e),
-                            ),
-                        },
+                        Ok(EventKind::Generate(req)) => {
+                            let model_name = req.model.clone();
+                            match handle.generate(req) {
+                                Ok(r) => write_http_response(
+                                    &mut stream,
+                                    "200 OK",
+                                    &response_json(&r, &handle.info, openai_chat, &model_name),
+                                ),
+                                Err(e) => write_http_response(
+                                    &mut stream,
+                                    "500 Internal Server Error",
+                                    &error_json(&e),
+                                ),
+                            }
+                        }
                         Err(e) => write_http_response(
                             &mut stream,
                             "400 Bad Request",
@@ -3672,9 +3736,13 @@ mod tests {
                 dec_slab_hit_pct: Some(98.5),
             }),
         };
-        let raw = response_json(&resp, &info, true);
+        let raw = response_json(&resp, &info, true, "inkling-2-mini-custom");
         let parsed = JsonValue::parse(&raw).unwrap();
         assert_eq!(parsed.get("object").and_then(JsonValue::as_str), Some("chat.completion"));
+        assert_eq!(
+            parsed.get("model").and_then(JsonValue::as_str),
+            Some("inkling-2-mini-custom")
+        );
         let usage = parsed.get("usage").unwrap();
         assert_eq!(usage.get("prefix_tokens").and_then(JsonValue::as_usize), Some(91_000));
         assert_eq!(usage.get("prompt_tokens").and_then(JsonValue::as_usize), Some(420));
@@ -3808,6 +3876,8 @@ mod tests {
 
     #[test]
     fn test_pool_nvme_cache_lru_eviction_preserves_pinned_files() {
+        use crate::ikv::{IkvCartridge, IkvHeader};
+
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -3816,67 +3886,183 @@ mod tests {
         let mut pinned = HashSet::new();
         pinned.insert("router.idx".to_string());
         pinned.insert("core_curated.ikv".to_string());
-        // Budget = 300 bytes
-        let mut cache = PoolNvmeCache::new(dir.clone(), 300, pinned).unwrap();
 
-        let make_ikv = |size: usize| -> Vec<u8> {
-            let mut v = vec![0u8; size.max(64)];
-            v[..8].copy_from_slice(&IKV_MAGIC);
-            v
+        let write_valid_ikv = |path: &Path, label: &str| -> Result<(), String> {
+            let h = IkvHeader::new(KvMode::Kv4, 1, 1, 8, 40, 8, 0x1234, label.into());
+            let cart = IkvCartridge {
+                kv_full: vec![0xAB; h.kv_full_bytes as usize],
+                kv_swa: vec![0xCD; h.kv_swa_bytes as usize],
+                cs: vec![0xEF; h.cs_bytes as usize],
+                toks: vec![42],
+                header: h,
+            };
+            cart.save(path.to_str().unwrap())
         };
 
-        // 1. Router (80 B, pinned) + Anchor (80 B, pinned)
+        // Measure exact size of one minimal valid .ikv file (~500 KiB)
+        let probe = std::env::temp_dir().join(format!("inky_pool_probe_{}_{nanos}.ikv", std::process::id()));
+        write_valid_ikv(&probe, "probe").unwrap();
+        let ikv_sz = std::fs::metadata(&probe).unwrap().len();
+        let _ = std::fs::remove_file(&probe);
+
+        let router_sz = 1024u64;
+        // Budget fits router.idx + core_curated.ikv + 2 dynamic chunks (exact budget)
+        let budget = router_sz + ikv_sz * 3;
+        let mut cache = PoolNvmeCache::new(dir.clone(), budget, pinned).unwrap();
+
+        // 1. Router (pinned) + Anchor (pinned)
         let empty = HashSet::new();
         cache
-            .ensure_file_with("router.idx", "s3://b/router.idx", &empty, 80, false, |_, p| {
-                std::fs::write(p, vec![1u8; 80]).map_err(|e| e.to_string())
+            .ensure_file_with("router.idx", "s3://b/router.idx", &empty, router_sz, false, |_, p| {
+                std::fs::write(p, vec![1u8; router_sz as usize]).map_err(|e| e.to_string())
             })
             .unwrap();
         cache
-            .ensure_file_with("core_curated.ikv", "s3://b/core_curated.ikv", &empty, 80, true, |_, p| {
-                std::fs::write(p, make_ikv(80)).map_err(|e| e.to_string())
+            .ensure_file_with("core_curated.ikv", "s3://b/core_curated.ikv", &empty, ikv_sz, true, |_, p| {
+                write_valid_ikv(p, "core_curated")
             })
             .unwrap();
 
-        // 2. Dynamic chunk A (70 B) and chunk B (70 B) -> total = 300 B (exact budget)
+        // 2. Dynamic chunk A and chunk B -> exact budget
         cache
-            .ensure_file_with("chunk_a.ikv", "s3://b/chunk_a.ikv", &empty, 70, true, |_, p| {
-                std::fs::write(p, make_ikv(70)).map_err(|e| e.to_string())
+            .ensure_file_with("chunk_a.ikv", "s3://b/chunk_a.ikv", &empty, ikv_sz, true, |_, p| {
+                write_valid_ikv(p, "chunk_a")
             })
             .unwrap();
         cache
-            .ensure_file_with("chunk_b.ikv", "s3://b/chunk_b.ikv", &empty, 70, true, |_, p| {
-                std::fs::write(p, make_ikv(70)).map_err(|e| e.to_string())
+            .ensure_file_with("chunk_b.ikv", "s3://b/chunk_b.ikv", &empty, ikv_sz, true, |_, p| {
+                write_valid_ikv(p, "chunk_b")
             })
             .unwrap();
-        assert_eq!(cache.total_used_bytes(), 300);
+        assert_eq!(cache.total_used_bytes(), budget);
 
         // Touch chunk_a so chunk_b becomes LRU victim
         let (_, _, fetched) = cache
-            .ensure_file_with("chunk_a.ikv", "s3://b/chunk_a.ikv", &empty, 70, true, |_, _| {
+            .ensure_file_with("chunk_a.ikv", "s3://b/chunk_a.ikv", &empty, ikv_sz, true, |_, _| {
                 panic!("should be cache hit")
             })
             .unwrap();
         assert!(!fetched);
 
-        // 3. Download chunk_c (70 B) -> MUST evict chunk_b, keeping router.idx, core_curated.ikv, chunk_a.ikv
+        // 3. Download chunk_c -> MUST evict chunk_b, keeping router.idx, core_curated.ikv, chunk_a.ikv
         cache
-            .ensure_file_with("chunk_c.ikv", "s3://b/chunk_c.ikv", &empty, 70, true, |_, p| {
-                std::fs::write(p, make_ikv(70)).map_err(|e| e.to_string())
+            .ensure_file_with("chunk_c.ikv", "s3://b/chunk_c.ikv", &empty, ikv_sz, true, |_, p| {
+                write_valid_ikv(p, "chunk_c")
             })
             .unwrap();
-        assert!(cache.total_used_bytes() <= 300);
+        assert!(cache.total_used_bytes() <= budget);
         assert!(dir.join("router.idx").exists());
         assert!(dir.join("core_curated.ikv").exists());
         assert!(dir.join("chunk_a.ikv").exists());
         assert!(!dir.join("chunk_b.ikv").exists());
         assert!(dir.join("chunk_c.ikv").exists());
 
-        // 4. Rejects path traversal
+        // 4. Truncated .ikv (only 8-byte magic + 64 bytes) MUST be rejected!
+        let trunc = cache.ensure_file_with("bad.ikv", "s3://b/bad.ikv", &empty, 64, true, |_, p| {
+            let mut v = vec![0u8; 64];
+            v[..8].copy_from_slice(&crate::ikv::IKV_MAGIC);
+            std::fs::write(p, v).map_err(|e| e.to_string())
+        });
+        assert!(trunc.is_err());
+        assert!(!dir.join("bad.ikv").exists());
+
+        // 5. Newly downloaded file exceeding tight budget must NEVER self-evict even with empty protect!
+        let mut tight = PoolNvmeCache::new(
+            dir.join("tight"),
+            router_sz + ikv_sz / 2, // smaller than one .ikv file
+            HashSet::new(),
+        )
+        .unwrap();
+        let (p_tight, _, fetched_tight) = tight
+            .ensure_file_with("oversize.ikv", "s3://b/o.ikv", &empty, ikv_sz, true, |_, p| {
+                write_valid_ikv(p, "oversize")
+            })
+            .unwrap();
+        assert!(fetched_tight);
+        assert!(p_tight.exists(), "newly fetched file must not self-evict");
+
+        // 6. Rejects path traversal
         assert!(cache
             .ensure_file_with("../escape.ikv", "s3://b/x", &empty, 64, false, |_, _| Ok(()))
             .is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_parse_inference_event_rejects_non_array_messages_and_tools() {
+        assert!(parse_inference_event(r#"{"messages":"bad"}"#, "low").is_err());
+        assert!(parse_inference_event(r#"{"prompt":"hi","tools":123}"#, "low").is_err());
+        assert_eq!(
+            split_error_type("ToolParseError: bad json", "InferenceError"),
+            ("ToolParseError", "bad json")
+        );
+        assert_eq!(
+            split_error_type("other error", "InferenceError"),
+            ("InferenceError", "other error")
+        );
+    }
+
+    #[test]
+    fn test_sse_emitter_skips_empty_deltas_and_omits_usage_when_disabled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut headers = Vec::new();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let t = line.trim_end_matches(['\r', '\n']);
+                if t.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = t.split_once(':') {
+                    headers.push((k.trim().to_string(), v.trim().to_string()));
+                }
+            }
+            let body = read_http_body(&mut reader, &headers, false, MAX_HTTP_BODY_BYTES).unwrap();
+            sock.write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n")
+                .unwrap();
+            String::from_utf8(body).unwrap()
+        });
+
+        let mut writer = LambdaStreamWriter::open(&addr, "req-no-usage").unwrap();
+        {
+            let mut em = SseEmitter::new(&mut writer, "chatcmpl-u0".into(), "inkling-2-mini".into());
+            em.push_event(StreamEvent::ContentDelta(String::new())).unwrap();
+            em.push_event(StreamEvent::ContentDelta("ok".into())).unwrap();
+            let tel = PoolTelemetry {
+                cartridge_mode: "pool".into(),
+                tier: Some("pinned".into()),
+                chunks: vec!["core_curated".into()],
+                vram_hit: "slab_hit".into(),
+                route_ms: Some(0.0),
+                s3_fetch_ms: Some(0.0),
+                dma_ms: Some(0.0),
+                prefill_ms: Some(12.0),
+                ttft_ms: 15.0,
+                decode_tok_s: 85.0,
+                active_vram_mib: 455.0,
+                dec_slab_hit_pct: Some(99.5),
+            };
+            em.finish("stop", 91_000, 100, 5, false, Some(&tel)).unwrap();
+        }
+        assert_eq!(writer.finish_ok().unwrap(), 202);
+        let body = server.join().unwrap();
+        let frames: Vec<&str> = body.split("\n\n").filter(|s| !s.is_empty()).collect();
+        // Frame 0: content "ok" with role: "assistant"
+        let f0 = JsonValue::parse(frames[0].strip_prefix("data: ").unwrap()).unwrap();
+        let d0 = f0.get("choices").unwrap().as_arr().unwrap()[0].get("delta").unwrap();
+        assert_eq!(d0.get("role").and_then(JsonValue::as_str), Some("assistant"));
+        assert_eq!(d0.get("content").and_then(JsonValue::as_str), Some("ok"));
+        // Penultimate frame: pool present, usage omitted!
+        let tail = JsonValue::parse(frames[frames.len() - 2].strip_prefix("data: ").unwrap()).unwrap();
+        assert!(tail.get("usage").is_none());
+        assert!(tail.get("pool").is_some());
+        assert_eq!(*frames.last().unwrap(), "data: [DONE]");
     }
 }
