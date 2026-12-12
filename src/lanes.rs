@@ -1,12 +1,23 @@
-//! Phase 3 + Phase 5.4 + Phase 6: Multi-lane concurrent GPU scheduler.
+//! Phase 3 + Phase 5.4 + Phase 6: Multi-lane concurrent GPU scheduler + single-stream
+//! Lossless #3 Sparse monolithic cartridge executor + live Inkling tool/SSE streaming.
+//!
 //! Owns the CUDA Engine + Tokenizer on a dedicated GPU thread and multiplexes up to
 //! `max_lanes` (1..=48) concurrent inference requests across VRAM-resident `LaneState`s
 //! with continuous batching, zero-copy `SharedPrefix` `.ikv` cascade attention,
-//! sparse `KvPageWht2` 256K+ context, and unlink-before-evict zero-writeback cold start.
+//! single-stream Lossless #3 Sparse `KvPageWht2` monolithic `.ikv` execution (88 tok/s),
+//! and unlink-before-evict zero-writeback cold start.
 
-use crate::engine::{BatchLane, Engine, KvMode, LaneState, LoopCdConfig, SparseConfig, MAX_BATCH_LANES};
+use crate::chat_codec::{
+    effort_value, encode_chat_segments, invariant_cartridge_header, render_inkling_chat,
+    ChatMessage, EmittedToolCall, InklingStreamDecoder, StreamEvent,
+};
+use crate::engine::{
+    BatchLane, Engine, KvMode, LaneState, LoopCdConfig, SparseConfig, MAX_BATCH_LANES,
+};
 use crate::ikv::{ensure_ikv_local, IkvCartridge, IkvHeader, IKV_HEADER_BYTES};
+use crate::json::JsonValue;
 use crate::sampler::{apply_loopcd, Sampler};
+use crate::session::Session;
 use crate::tokenizer::Tokenizer;
 use std::collections::VecDeque;
 use std::io::Read;
@@ -45,6 +56,101 @@ pub struct ModelInfo {
     pub ikv_mount_ms: f64,
 }
 
+/// Per-turn cartridge routing & KV memory telemetry matching `InferencePoolTelemetry`.
+#[derive(Clone, Debug)]
+pub struct PoolTelemetry {
+    pub cartridge_mode: String,
+    pub tier: Option<String>,
+    pub chunks: Vec<String>,
+    pub vram_hit: String,
+    pub route_ms: Option<f64>,
+    pub s3_fetch_ms: Option<f64>,
+    pub dma_ms: Option<f64>,
+    pub prefill_ms: Option<f64>,
+    pub ttft_ms: f64,
+    pub decode_tok_s: f64,
+    pub active_vram_mib: f64,
+    pub dec_slab_hit_pct: Option<f64>,
+}
+
+fn finite_non_neg_rounded(v: f64, scale: f64) -> f64 {
+    if v.is_finite() {
+        (v.max(0.0) * scale).round() / scale
+    } else {
+        0.0
+    }
+}
+
+impl PoolTelemetry {
+    pub fn to_json_val(&self) -> JsonValue {
+        let mut fields = vec![
+            (
+                "cartridge_mode".into(),
+                JsonValue::Str(self.cartridge_mode.clone()),
+            ),
+            (
+                "chunks".into(),
+                JsonValue::Arr(
+                    self.chunks
+                        .iter()
+                        .filter(|c| !c.is_empty())
+                        .take(8)
+                        .map(|c| JsonValue::Str(c.clone()))
+                        .collect(),
+                ),
+            ),
+            ("vram_hit".into(), JsonValue::Str(self.vram_hit.clone())),
+            (
+                "ttft_ms".into(),
+                JsonValue::Num(finite_non_neg_rounded(self.ttft_ms, 10.0)),
+            ),
+            (
+                "decode_tok_s".into(),
+                JsonValue::Num(finite_non_neg_rounded(self.decode_tok_s, 100.0)),
+            ),
+            (
+                "active_vram_mib".into(),
+                JsonValue::Num(finite_non_neg_rounded(self.active_vram_mib, 10.0)),
+            ),
+        ];
+        if let Some(ref tier) = self.tier {
+            fields.push(("tier".into(), JsonValue::Str(tier.clone())));
+        }
+        if let Some(v) = self.route_ms {
+            fields.push((
+                "route_ms".into(),
+                JsonValue::Num(finite_non_neg_rounded(v, 1000.0)),
+            ));
+        }
+        if let Some(v) = self.s3_fetch_ms {
+            fields.push((
+                "s3_fetch_ms".into(),
+                JsonValue::Num(finite_non_neg_rounded(v, 10.0)),
+            ));
+        }
+        if let Some(v) = self.dma_ms {
+            fields.push((
+                "dma_ms".into(),
+                JsonValue::Num(finite_non_neg_rounded(v, 100.0)),
+            ));
+        }
+        if let Some(v) = self.prefill_ms {
+            fields.push((
+                "prefill_ms".into(),
+                JsonValue::Num(finite_non_neg_rounded(v, 10.0)),
+            ));
+        }
+        if let Some(v) = self.dec_slab_hit_pct {
+            let clamped = if v.is_finite() { v.clamp(0.0, 100.0) } else { 0.0 };
+            fields.push((
+                "dec_slab_hit_pct".into(),
+                JsonValue::Num((clamped * 100.0).round() / 100.0),
+            ));
+        }
+        JsonValue::Obj(fields)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct InferenceRequest {
     pub prompt: String,
@@ -59,8 +165,28 @@ pub struct InferenceRequest {
     pub loopcd_adaptive: bool,
     pub raw: bool,
     pub include_thinking: bool,
-    /// `None` = automatically use mounted `SharedPrefix` if present; `Some(false)` = bypass prefix.
+    /// `None` = automatically use mounted cartridge prefix if present; `Some(false)` = bypass prefix.
     pub use_prefix: Option<bool>,
+    /// Optional structured OpenAI multi-turn chat messages (takes precedence over `prompt`/`system`).
+    pub messages: Vec<ChatMessage>,
+    /// Optional normalized tool catalog definitions for `<|content_xml|>` `tool_declare`.
+    pub tools: Vec<JsonValue>,
+    /// Agentic turn index (1..=512), used for deterministic `call_<turn>_<idx>` tool-call IDs.
+    pub turn: usize,
+    /// When `true`, Lambda runtime streams live SSE chunks over AWS Lambda Response Streaming.
+    pub stream: bool,
+    /// Include `usage` in the final SSE chunk (`stream_options.include_usage`).
+    pub stream_include_usage: bool,
+    /// Explicit response envelope format (`"openai_chat"` | `"raw"`), avoiding collision with OpenAI's `response_format`.
+    pub inky_response_format: Option<String>,
+    /// Logical caller session/run identifier.
+    pub session_id: Option<String>,
+    /// Bounded Turn-1 routing query override for `RouterV2` in `pool` mode.
+    pub routing_query: Option<String>,
+    /// Pinned chunk IDs carried forward from Turn 1 for `0 ms` VRAM hits on Turns 2..N.
+    pub pinned_chunks: Vec<String>,
+    /// Requested model name echoed in OpenAI responses.
+    pub model: String,
 }
 
 impl Default for InferenceRequest {
@@ -79,6 +205,16 @@ impl Default for InferenceRequest {
             raw: false,
             include_thinking: true,
             use_prefix: None,
+            messages: Vec::new(),
+            tools: Vec::new(),
+            turn: 1,
+            stream: false,
+            stream_include_usage: true,
+            inky_response_format: None,
+            session_id: None,
+            routing_query: None,
+            pinned_chunks: Vec::new(),
+            model: "inkling-2-mini".into(),
         }
     }
 }
@@ -87,6 +223,7 @@ impl Default for InferenceRequest {
 pub struct InferenceResponse {
     pub text: String,
     pub thinking: String,
+    pub tool_calls: Vec<EmittedToolCall>,
     pub prefix_tokens: usize,
     pub prompt_tokens: usize,
     pub completion_tokens: usize,
@@ -101,13 +238,20 @@ pub struct InferenceResponse {
     pub loopcd_applied: bool,
     pub kv_vram_mib: f64,
     pub free_vram_mib: f64,
+    pub pool: Option<PoolTelemetry>,
 }
 
 struct WorkItem {
     req: InferenceRequest,
     reply: mpsc::SyncSender<Result<InferenceResponse, String>>,
+    stream_tx: Option<mpsc::Sender<StreamEvent>>,
     enqueued_at: Instant,
 }
+
+pub type StreamingSubmission = (
+    mpsc::Receiver<StreamEvent>,
+    mpsc::Receiver<Result<InferenceResponse, String>>,
+);
 
 /// Thread-safe, Cloneable handle for submitting concurrent requests (e.g. from
 /// AWS Lambda Managed Instances worker threads or HTTP handlers) to the GPU scheduler.
@@ -124,104 +268,27 @@ impl SchedulerHandle {
             .send(WorkItem {
                 req,
                 reply: rtx,
+                stream_tx: None,
                 enqueued_at: Instant::now(),
             })
             .map_err(|_| "GPU scheduler shut down".to_string())?;
         rrx.recv()
             .map_err(|_| "GPU scheduler dropped response".to_string())?
     }
-}
 
-/// Separate text and thinking streams cleanly from token bytes (UTF-8 safe).
-struct StreamSplitter {
-    thinking: bool,
-    raw: bool,
-    buf_text: Vec<u8>,
-    buf_think: Vec<u8>,
-    pub text: String,
-    pub think_text: String,
-}
-
-impl StreamSplitter {
-    fn new(raw: bool) -> Self {
-        Self {
-            thinking: false,
-            raw,
-            buf_text: Vec::new(),
-            buf_think: Vec::new(),
-            text: String::new(),
-            think_text: String::new(),
-        }
-    }
-
-    fn flush_utf8(buf: &mut Vec<u8>, dst: &mut String, force: bool) {
-        loop {
-            match std::str::from_utf8(buf) {
-                Ok(s) => {
-                    dst.push_str(s);
-                    buf.clear();
-                    break;
-                }
-                Err(e) => {
-                    let valid = e.valid_up_to();
-                    if valid > 0 {
-                        dst.push_str(std::str::from_utf8(&buf[..valid]).unwrap());
-                        buf.drain(..valid);
-                    }
-                    match e.error_len() {
-                        Some(n) => {
-                            dst.push('\u{FFFD}');
-                            buf.drain(..n);
-                        }
-                        None => {
-                            if force && !buf.is_empty() {
-                                dst.push('\u{FFFD}');
-                                buf.clear();
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    fn push(&mut self, tk: &Tokenizer, tok: u32) {
-        if self.raw {
-            self.buf_text.extend_from_slice(&tk.decode_bytes(tok));
-            Self::flush_utf8(&mut self.buf_text, &mut self.text, false);
-            return;
-        }
-        if tk.is_special(tok) {
-            let raw = tk.decode_bytes(tok);
-            let s = String::from_utf8_lossy(&raw);
-            match s.as_ref() {
-                "<|content_thinking|>" => self.thinking = true,
-                "<|content_text|>" | "<|end_message|>" => self.thinking = false,
-                "<|message_model|>" | "<|content_model_end_sampling|>" => {}
-                other => {
-                    if self.thinking {
-                        self.think_text.push_str(other);
-                    } else {
-                        self.text.push_str(other);
-                    }
-                }
-            }
-            return;
-        }
-        let bytes = tk.decode_bytes(tok);
-        if self.thinking {
-            self.buf_think.extend_from_slice(&bytes);
-            Self::flush_utf8(&mut self.buf_think, &mut self.think_text, false);
-        } else {
-            self.buf_text.extend_from_slice(&bytes);
-            Self::flush_utf8(&mut self.buf_text, &mut self.text, false);
-        }
-    }
-
-    fn finish(&mut self) {
-        Self::flush_utf8(&mut self.buf_text, &mut self.text, true);
-        Self::flush_utf8(&mut self.buf_think, &mut self.think_text, true);
+    /// Submit a request with a live `StreamEvent` channel for AWS Lambda Response Streaming SSE.
+    pub fn submit_streaming(&self, req: InferenceRequest) -> Result<StreamingSubmission, String> {
+        let (etx, erx) = mpsc::channel();
+        let (rtx, rrx) = mpsc::sync_channel(1);
+        self.tx
+            .send(WorkItem {
+                req,
+                reply: rtx,
+                stream_tx: Some(etx),
+                enqueued_at: Instant::now(),
+            })
+            .map_err(|_| "GPU scheduler shut down".to_string())?;
+        Ok((erx, rrx))
     }
 }
 
@@ -229,6 +296,7 @@ struct ActiveJob {
     lane_id: usize,
     lane: LaneState,
     reply: mpsc::SyncSender<Result<InferenceResponse, String>>,
+    stream_tx: Option<mpsc::Sender<StreamEvent>>,
     started_at: Instant,
     prefill_ms: f64,
     ttft_ms: f64,
@@ -244,64 +312,361 @@ struct ActiveJob {
     gpu_greedy: bool,
     tok_synced: bool,
     use_prefix: bool,
+    prefix_label: String,
     effort_applied: String,
-    splitter: StreamSplitter,
+    decoder: InklingStreamDecoder,
     include_thinking: bool,
     peak_active: usize,
 }
 
-fn encode_prompt(
+/// Monolithic `.ikv` cartridge mounted directly onto `Engine`'s main KV buffer for
+/// single-stream (`max_lanes == 1 && sparse.enabled`) Lossless #3 Sparse (`KvPageWht2`) decode
+/// (`88.0 tok/s` instead of dense `SharedPrefix` `21 tok/s`).
+///
+/// `cart.kv_full` is dropped immediately after VRAM upload; only the `~43 MiB` SWA tail and
+/// `~442 KiB` ShortConv state `cs` stay in host RAM for `< 1 ms` per-turn rewind.
+struct MonolithicSparsePrefix {
+    local_path: String,
+    default_effort: String,
+    prefix_p0: usize,
+    prefix_end: usize,
+    swa_len: usize,
+    has_header: bool,
+    label: String,
+    kv_swa: Vec<u8>,
+    cs: Vec<u8>,
+    mounted_in_vram: bool,
+}
+
+impl MonolithicSparsePrefix {
+    fn mount_fresh(
+        eng: &Engine,
+        tk: &Tokenizer,
+        local_path: &str,
+        default_effort: &str,
+    ) -> Result<Self, String> {
+        let cart = IkvCartridge::load(local_path)?;
+        let n_tokens = cart.header.n_tokens as usize;
+        let swa_len = cart.header.swa_len as usize;
+        let has_header = cart.header.bos_stripped > 0;
+        let header_str = if has_header {
+            invariant_cartridge_header(default_effort)
+        } else {
+            String::new()
+        };
+        let hdr_toks = if has_header {
+            tk.encode(&header_str, true)
+        } else {
+            Vec::new()
+        };
+        let total_need = (hdr_toks.len() + n_tokens + 16_384).min(eng.max_ctx);
+        eng.reset();
+        eng.reserve_fresh(total_need, false);
+
+        let prefix_p0 = if !hdr_toks.is_empty() {
+            eng.set_tokens(0, &hdr_toks);
+            eng.ensure_batch(hdr_toks.len().min(eng.chunk));
+            eng.encode_prefill(0, hdr_toks.len(), false, false);
+            eng.gpu.sync();
+            hdr_toks.len()
+        } else {
+            0
+        };
+        let prefix_end = eng.mount_ikv_at(prefix_p0, &cart, 0, n_tokens, true)?;
+        let label = cart.header.label.clone();
+        // Keep only the tiny SWA tail + conv state in RAM; drop multi-GiB `cart.kv_full` now!
+        let kv_swa = cart.kv_swa;
+        let cs = cart.cs;
+        Ok(Self {
+            local_path: local_path.to_string(),
+            default_effort: default_effort.to_string(),
+            prefix_p0,
+            prefix_end,
+            swa_len,
+            has_header,
+            label,
+            kv_swa,
+            cs,
+            mounted_in_vram: true,
+        })
+    }
+
+    fn rewind_for_turn(&mut self, eng: &Engine, tk: &Tokenizer) -> Result<(), String> {
+        if !self.mounted_in_vram {
+            let reloaded = Self::mount_fresh(eng, tk, &self.local_path, &self.default_effort)?;
+            *self = reloaded;
+            return Ok(());
+        }
+        let page_toks = eng.sparse_config().page_toks.max(1);
+        eng.truncate_sparse_pages(self.prefix_end / page_toks);
+        eng.restore_swa_tail_from_ikv(
+            self.prefix_p0,
+            self.prefix_end,
+            self.swa_len,
+            &self.kv_swa,
+            &self.cs,
+        );
+        eng.summarize_up_to(self.prefix_end);
+        eng.gpu.sync();
+        Ok(())
+    }
+}
+
+/// Convert `InferenceRequest` into Inkling 2 Mini token IDs using the official chat & tool codec.
+pub fn encode_request_tokens(
     tk: &Tokenizer,
     req: &InferenceRequest,
-    with_shared_prefix: bool,
-    prefix_bos_stripped: u32,
+    cartridge_mounted: bool,
+    cartridge_has_header: bool,
 ) -> (Vec<u32>, String) {
     if req.raw {
         return (tk.encode(&req.prompt, true), "raw".into());
     }
-    let mut toks = Vec::new();
-    let push_tag = |out: &mut Vec<u32>, tag: &str| out.extend(tk.encode(tag, true));
-    let push_txt = |out: &mut Vec<u32>, txt: &str| out.extend(tk.encode(txt, false));
-
-    if with_shared_prefix && prefix_bos_stripped == 0 {
+    let fallback_msgs: Vec<ChatMessage>;
+    let msgs: &[ChatMessage] = if !req.messages.is_empty() {
+        &req.messages
+    } else {
+        let mut m = Vec::with_capacity(2);
         if !req.system.is_empty() {
-            push_tag(&mut toks, "<|message_system|><|content_text|>");
-            push_txt(&mut toks, &req.system);
-            push_tag(&mut toks, "<|end_message|>");
+            m.push(ChatMessage {
+                role: "system".into(),
+                content: req.system.clone(),
+                name: None,
+                tool_call_id: None,
+                tool_calls: Vec::new(),
+            });
         }
-        push_tag(&mut toks, "<|message_user|><|content_text|>");
-        push_txt(&mut toks, &req.prompt);
-        push_tag(&mut toks, "<|end_message|>");
-        return (toks, "prefix".into());
-    }
-    let effort_v = match req.effort.trim() {
-        "none" => "0".to_string(),
-        "minimal" => "0.1".to_string(),
-        "low" => "0.2".to_string(),
-        "medium" => "0.7".to_string(),
-        "high" => "0.9".to_string(),
-        "xhigh" | "max" => "0.99".to_string(),
-        other => match other.parse::<f64>() {
-            Ok(v) if v.is_finite() => {
-                let c = v.clamp(0.0, 0.99);
-                if c == 0.0 { "0".into() } else { format!("{c}") }
-            }
-            _ => "0.2".into(),
-        },
+        m.push(ChatMessage {
+            role: "user".into(),
+            content: req.prompt.clone(),
+            name: None,
+            tool_call_id: None,
+            tool_calls: Vec::new(),
+        });
+        fallback_msgs = m;
+        &fallback_msgs
     };
-    if !req.system.is_empty() {
-        push_tag(&mut toks, "<|message_system|><|content_text|>");
-        push_txt(&mut toks, &req.system);
-        push_tag(&mut toks, "<|end_message|>");
-    }
-    push_tag(
-        &mut toks,
-        &format!("<|message_system|><|content_text|>Thinking effort level: {effort_v}<|end_message|>"),
+    let (segments, applied) = render_inkling_chat(
+        msgs,
+        &req.tools,
+        &req.effort,
+        cartridge_mounted,
+        cartridge_has_header,
     );
-    push_tag(&mut toks, "<|message_user|><|content_text|>");
-    push_txt(&mut toks, &req.prompt);
-    push_tag(&mut toks, "<|end_message|>");
-    (toks, effort_v)
+    (encode_chat_segments(tk, &segments), applied)
+}
+
+/// Forward decoded events to the optional live streaming receiver.
+/// Returns `(saw_model_end_sampling, receiver_disconnected)`.
+fn forward_stream_events(
+    stream_tx: &Option<mpsc::Sender<StreamEvent>>,
+    events: Vec<StreamEvent>,
+) -> (bool, bool) {
+    let mut saw_end = false;
+    let mut disconnected = false;
+    for ev in events {
+        if matches!(ev, StreamEvent::ModelEndSampling) {
+            saw_end = true;
+        }
+        if let Some(ref tx) = stream_tx {
+            if tx.send(ev).is_err() {
+                disconnected = true;
+            }
+        }
+    }
+    (saw_end, disconnected)
+}
+
+/// Execute one request on the single-stream Lossless #3 Sparse monolithic `.ikv` path (`88 tok/s`).
+fn run_single_sparse_request(
+    eng: &Engine,
+    tk: &Tokenizer,
+    pfx: &mut MonolithicSparsePrefix,
+    item: WorkItem,
+) {
+    let use_prefix = item.req.use_prefix.unwrap_or(true);
+    let (toks, rendered_effort) =
+        encode_request_tokens(tk, &item.req, use_prefix, use_prefix && pfx.has_header);
+    let effort_applied = if use_prefix && pfx.has_header && !item.req.raw {
+        effort_value(&pfx.default_effort)
+    } else {
+        rendered_effort
+    };
+    if toks.is_empty() {
+        drop(item.stream_tx);
+        let _ = item.reply.send(Err("prompt encoded to 0 tokens".into()));
+        return;
+    }
+
+    let start_pos = if use_prefix { pfx.prefix_end } else { 0 };
+    let end = start_pos + toks.len();
+    if end + 2 >= eng.max_ctx {
+        drop(item.stream_tx);
+        let _ = item.reply.send(Err(format!(
+            "total prompt length {end} (prefix {start_pos} + suffix {}) exceeds max_ctx {}",
+            toks.len(),
+            eng.max_ctx
+        )));
+        return;
+    }
+
+    let t_pf = Instant::now();
+    let mut sess = if use_prefix {
+        if let Err(e) = pfx.rewind_for_turn(eng, tk) {
+            drop(item.stream_tx);
+            let _ = item.reply.send(Err(e));
+            return;
+        }
+        Session::from_mounted(eng, tk, pfx.prefix_end)
+    } else {
+        pfx.mounted_in_vram = false;
+        Session::new(eng, tk)
+    };
+
+    let lcd = LoopCdConfig {
+        omega: item.req.loopcd_omega,
+        adaptive: item.req.loopcd_adaptive,
+    };
+    eng.loopcd.set(lcd);
+
+    let first = sess.prefill(&toks);
+    let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
+    let ttft_ms = item.enqueued_at.elapsed().as_secs_f64() * 1e3;
+
+    let mut sampler = Sampler::new(
+        item.req.temp,
+        item.req.top_k,
+        item.req.top_p,
+        eng.softcap,
+        item.req.seed,
+    );
+    let mut decoder =
+        InklingStreamDecoder::new(item.req.raw, item.req.include_thinking, item.req.turn);
+    let mut stopped_by_model_end = false;
+    let mut stream_disconnected = false;
+    let mut emitted_non_eos = 0usize;
+
+    let gen_tokens = if item.req.max_tokens == 0 {
+        0
+    } else {
+        sess.generate(first, item.req.max_tokens, &mut sampler, |tok| {
+            emitted_non_eos += 1;
+            let events = decoder.push_token(tk, tok);
+            let (saw_end, disc) = forward_stream_events(&item.stream_tx, events);
+            if saw_end {
+                stopped_by_model_end = true;
+            }
+            if disc {
+                stream_disconnected = true;
+            }
+            !saw_end && !disc
+        })
+    };
+
+    if stream_disconnected {
+        drop(item.stream_tx);
+        let _ = item
+            .reply
+            .send(Err("stream consumer disconnected".into()));
+        return;
+    }
+
+    let stopped_naturally = stopped_by_model_end || (gen_tokens > emitted_non_eos);
+    let hit_length = item.req.max_tokens == 0
+        || (!stopped_naturally && (gen_tokens >= item.req.max_tokens || sess.ctx_left() < 2));
+    let (tail_events, finish_reason) = decoder.finish(hit_length);
+    let (_, disc_tail) = forward_stream_events(&item.stream_tx, tail_events);
+    if disc_tail {
+        drop(item.stream_tx);
+        let _ = item
+            .reply
+            .send(Err("stream consumer disconnected".into()));
+        return;
+    }
+    if !decoder.parse_errors.is_empty() {
+        drop(item.stream_tx);
+        let _ = item.reply.send(Err(format!(
+            "ToolParseError: {}",
+            decoder.parse_errors.join("; ")
+        )));
+        return;
+    }
+
+    let dec_s = sess
+        .stats
+        .gen_time
+        .max(Duration::from_nanos(1))
+        .as_secs_f64();
+    let decode_tok_s = if gen_tokens > 1 {
+        (gen_tokens - 1) as f64 / dec_s
+    } else {
+        0.0
+    };
+    let active_vram_mib = eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0;
+    let free_vram_mib = eng.gpu.free_vram().0 as f64 / 1_048_576.0;
+    let chunks = if use_prefix {
+        vec![if pfx.label.is_empty() {
+            "monolithic".to_string()
+        } else {
+            pfx.label.clone()
+        }]
+    } else {
+        Vec::new()
+    };
+    let pool_telemetry = PoolTelemetry {
+        cartridge_mode: if use_prefix {
+            "monolithic".into()
+        } else {
+            "none".into()
+        },
+        tier: Some(if use_prefix {
+            "monolithic-sparse".into()
+        } else {
+            "none".into()
+        }),
+        chunks,
+        vram_hit: if use_prefix {
+            "pinned".into()
+        } else {
+            "none".into()
+        },
+        route_ms: Some(0.0),
+        s3_fetch_ms: Some(0.0),
+        dma_ms: Some(0.0),
+        prefill_ms: Some(prefill_ms),
+        ttft_ms,
+        decode_tok_s,
+        active_vram_mib,
+        dec_slab_hit_pct: None,
+    };
+
+    let resp = InferenceResponse {
+        text: decoder.text,
+        thinking: if item.req.include_thinking {
+            decoder.think_text
+        } else {
+            String::new()
+        },
+        tool_calls: decoder.tool_calls,
+        prefix_tokens: start_pos,
+        prompt_tokens: toks.len(),
+        completion_tokens: gen_tokens,
+        ttft_ms,
+        prefill_ms,
+        total_ms: item.enqueued_at.elapsed().as_secs_f64() * 1e3,
+        decode_tok_s,
+        lane_id: 0,
+        peak_active_lanes: 1,
+        finish_reason: finish_reason.into(),
+        effort_applied,
+        loopcd_applied: lcd.enabled() && gen_tokens > 1,
+        kv_vram_mib: active_vram_mib,
+        free_vram_mib,
+        pool: Some(pool_telemetry),
+    };
+    // Drop stream_tx before sending reply so streaming consumers observe clean EOF.
+    drop(item.stream_tx);
+    let _ = item.reply.send(Ok(resp));
 }
 
 /// Peek `.ikv` header to auto-size `max_ctx` before loading the Engine.
@@ -313,8 +678,9 @@ fn peek_ikv_header(path: &str) -> Result<IkvHeader, String> {
     IkvHeader::decode(&buf)
 }
 
-/// Spawn the dedicated GPU owner thread (owns Engine + Tokenizer + LaneStates + optional SharedPrefix)
-/// and return a thread-safe `SchedulerHandle` plus the worker thread join handle.
+/// Spawn the dedicated GPU owner thread (owns Engine + Tokenizer + LaneStates + optional SharedPrefix
+/// or single-stream Lossless #3 Sparse monolithic cartridge) and return a thread-safe
+/// `SchedulerHandle` plus the worker thread join handle.
 pub fn spawn_scheduler(
     cfg: SchedulerConfig,
 ) -> Result<(SchedulerHandle, thread::JoinHandle<()>), String> {
@@ -334,7 +700,12 @@ pub fn spawn_scheduler(
                     ikv_download_ms = dl_ms;
                     match peek_ikv_header(&lp) {
                         Ok(hdr) => {
-                            let need = (hdr.n_tokens as usize + 2048).div_ceil(64) * 64;
+                            let headroom = if max_lanes == 1 && cfg.sparse.enabled {
+                                81_920
+                            } else {
+                                2048
+                            };
+                            let need = (hdr.n_tokens as usize + headroom).div_ceil(64) * 64;
                             if eff_ctx < need {
                                 eprintln!(
                                     "[inky-lambda] auto-expanding max_ctx {} -> {need} to fit .ikv ({} tok)",
@@ -390,11 +761,39 @@ pub fn spawn_scheduler(
             eng.set_sparse(cfg.sparse);
         }
 
-        // Mount optional `.ikv` cartridge ONCE as an immutable zero-copy SharedPrefix in VRAM
+        // Single-stream (`max_lanes == 1`) + `--sparse` + monolithic `.ikv`:
+        // Mount directly onto Engine's main KV buffer for Lossless #3 Sparse KvPageWht2 (88 tok/s)
+        // instead of dense SharedPrefix (`k_attn_lanes`, 21 tok/s).
+        let use_single_sparse_mono = max_lanes == 1 && cfg.sparse.enabled && ikv_local_path.is_some();
+        let mut single_sparse_prefix: Option<MonolithicSparsePrefix> = None;
         let mut ikv_mount_ms = 0.0f64;
         let mut shared_prefix_tokens = 0usize;
         let mut shared_prefix_label = String::new();
-        if let Some(ref lp) = ikv_local_path {
+
+        if use_single_sparse_mono {
+            let lp = ikv_local_path.as_ref().unwrap();
+            let default_effort = std::env::var("INKY_EFFORT").unwrap_or_else(|_| "low".into());
+            let t_mnt = Instant::now();
+            match MonolithicSparsePrefix::mount_fresh(&eng, &tk, lp, &default_effort) {
+                Ok(pfx) => {
+                    shared_prefix_tokens = pfx.prefix_end;
+                    shared_prefix_label = pfx.label.clone();
+                    ikv_mount_ms = t_mnt.elapsed().as_secs_f64() * 1e3;
+                    eprintln!(
+                        "[inky-lambda] mounted monolithic .ikv on single-stream Lossless #3 Sparse path ({} tok, bos_hdr={}, {:.1} ms)",
+                        pfx.prefix_end, pfx.has_header, ikv_mount_ms
+                    );
+                    single_sparse_prefix = Some(pfx);
+                }
+                Err(e) => {
+                    if cfg.ikv_uri.as_deref().is_some_and(|u| u.starts_with("s3://")) {
+                        let _ = std::fs::remove_file(lp);
+                    }
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            }
+        } else if let Some(ref lp) = ikv_local_path {
             let t_mnt = Instant::now();
             match IkvCartridge::load(lp).and_then(|cart| {
                 let lbl = cart.header.label.clone();
@@ -416,12 +815,14 @@ pub fn spawn_scheduler(
             }
         }
 
-        // Allocate `max_lanes` VRAM-resident lane states (each starts at ~6 MiB KV+conv).
+        // Allocate `max_lanes` VRAM-resident lane states only when using the multi-lane path.
         // SAFETY: `free_lanes` and `active` are declared AFTER `eng` in local scope, so Rust
         // drops them in REVERSE declaration order — every LaneState Buf drops BEFORE `eng.gpu`!
-        let mut free_lanes: Vec<(usize, LaneState)> = (0..max_lanes)
-            .map(|id| (id, eng.alloc_lane()))
-            .collect();
+        let mut free_lanes: Vec<(usize, LaneState)> = if single_sparse_prefix.is_some() {
+            Vec::new()
+        } else {
+            (0..max_lanes).map(|id| (id, eng.alloc_lane())).collect()
+        };
         let mut active: Vec<ActiveJob> = Vec::with_capacity(max_lanes);
         let mut pending: VecDeque<WorkItem> = VecDeque::new();
         let mut blend_buf: Vec<f32> = Vec::new();
@@ -437,13 +838,20 @@ pub fn spawn_scheduler(
             kv_mode: cfg.kv_mode,
             sparse_enabled: cfg.sparse.enabled,
             shared_prefix_tokens,
-            shared_prefix_label,
+            shared_prefix_label: shared_prefix_label.clone(),
             s3_download_ms: cfg.s3_download_ms,
             vram_load_ms,
             ikv_download_ms,
             ikv_mount_ms,
         };
         if ready_tx.send(Ok(info)).is_err() {
+            return;
+        }
+
+        if let Some(mut pfx) = single_sparse_prefix {
+            while let Ok(item) = rx.recv() {
+                run_single_sparse_request(&eng, &tk, &mut pfx, item);
+            }
             return;
         }
 
@@ -466,15 +874,21 @@ pub fn spawn_scheduler(
                 let pfx_len = eng.shared_prefix_len();
                 let use_prefix = pfx_len > 0 && item.req.use_prefix.unwrap_or(true);
                 if use_prefix && item.req.loopcd_omega > 0.0 {
+                    drop(item.stream_tx);
                     let _ = item.reply.send(Err(
                         "loopcd is not supported with a mounted SharedPrefix; pass \"use_prefix\": false to bypass the shared prefix".into(),
                     ));
                     free_lanes.push((lane_id, lane));
                     continue;
                 }
+                // SharedPrefix mounts raw cart.kv_full without prepending invariant_cartridge_header:
+                // - bos_stripped == 0 (--wrap-prefix): effort & corpus tags are already closed inside the .ikv
+                // - bos_stripped > 0 (raw .ikv): emit full unmounted preamble (tool_declare + effort, no stray <|end_message|>)
+                let prewrapped_shared = use_prefix && eng.shared_prefix_bos_stripped() == 0;
                 let (toks, effort_applied) =
-                    encode_prompt(&tk, &item.req, use_prefix, eng.shared_prefix_bos_stripped());
+                    encode_request_tokens(&tk, &item.req, prewrapped_shared, false);
                 if toks.is_empty() {
+                    drop(item.stream_tx);
                     let _ = item.reply.send(Err("prompt encoded to 0 tokens".into()));
                     free_lanes.push((lane_id, lane));
                     continue;
@@ -482,6 +896,7 @@ pub fn spawn_scheduler(
                 let start_pos = if use_prefix { pfx_len } else { 0 };
                 let end = start_pos + toks.len();
                 if end + 2 >= eng.max_ctx {
+                    drop(item.stream_tx);
                     let _ = item.reply.send(Err(format!(
                         "total prompt length {end} (prefix {start_pos} + suffix {}) exceeds max_ctx {}",
                         toks.len(),
@@ -547,14 +962,20 @@ pub fn spawn_scheduler(
 
                 let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
                 let ttft_ms = item.enqueued_at.elapsed().as_secs_f64() * 1e3;
-                let mut splitter = StreamSplitter::new(item.req.raw);
+                let mut decoder = InklingStreamDecoder::new(
+                    item.req.raw,
+                    item.req.include_thinking,
+                    item.req.turn,
+                );
 
                 if item.req.max_tokens == 0 {
-                    let kv_vram_mib = (lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
+                    let kv_vram_mib =
+                        (lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
                     let free_vram_mib = eng.gpu.free_vram().0 as f64 / 1_048_576.0;
                     let resp = InferenceResponse {
                         text: String::new(),
                         thinking: String::new(),
+                        tool_calls: Vec::new(),
                         prefix_tokens: start_pos,
                         prompt_tokens: toks.len(),
                         completion_tokens: 0,
@@ -569,33 +990,87 @@ pub fn spawn_scheduler(
                         loopcd_applied: false,
                         kv_vram_mib,
                         free_vram_mib,
+                        pool: Some(PoolTelemetry {
+                            cartridge_mode: if use_prefix { "monolithic".into() } else { "none".into() },
+                            tier: Some(if use_prefix { "shared-prefix".into() } else { "none".into() }),
+                            chunks: if use_prefix && !shared_prefix_label.is_empty() {
+                                vec![shared_prefix_label.clone()]
+                            } else {
+                                Vec::new()
+                            },
+                            vram_hit: if use_prefix { "pinned".into() } else { "none".into() },
+                            route_ms: Some(0.0),
+                            s3_fetch_ms: Some(0.0),
+                            dma_ms: Some(0.0),
+                            prefill_ms: Some(prefill_ms),
+                            ttft_ms,
+                            decode_tok_s: 0.0,
+                            active_vram_mib: kv_vram_mib,
+                            dec_slab_hit_pct: None,
+                        }),
                     };
+                    drop(item.stream_tx);
                     let _ = item.reply.send(Ok(resp));
                     free_lanes.push((lane_id, lane));
                     continue;
                 }
 
-                let mut finish_reason: Option<&'static str> = None;
+                let mut hit_length: Option<bool> = None;
+                let mut stream_disconnected = false;
                 if first_tok == eos {
-                    finish_reason = Some("stop");
+                    hit_length = Some(false);
                 } else {
-                    splitter.push(&tk, first_tok);
-                    if 1 >= item.req.max_tokens || end + 2 >= eng.max_ctx {
-                        finish_reason = Some("length");
+                    let events = decoder.push_token(&tk, first_tok);
+                    let (saw_end, disc) = forward_stream_events(&item.stream_tx, events);
+                    if disc {
+                        stream_disconnected = true;
+                        hit_length = Some(false);
+                    } else if saw_end {
+                        hit_length = Some(false);
+                    } else if 1 >= item.req.max_tokens || end + 2 >= eng.max_ctx {
+                        hit_length = Some(true);
                     }
                 }
 
-                if let Some(reason) = finish_reason {
-                    splitter.finish();
-                    let kv_vram_mib = (lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
+                if let Some(is_len) = hit_length {
+                    if stream_disconnected {
+                        drop(item.stream_tx);
+                        let _ = item
+                            .reply
+                            .send(Err("stream consumer disconnected".into()));
+                        free_lanes.push((lane_id, lane));
+                        continue;
+                    }
+                    let (tail_events, reason) = decoder.finish(is_len);
+                    let (_, disc_tail) = forward_stream_events(&item.stream_tx, tail_events);
+                    if disc_tail {
+                        drop(item.stream_tx);
+                        let _ = item
+                            .reply
+                            .send(Err("stream consumer disconnected".into()));
+                        free_lanes.push((lane_id, lane));
+                        continue;
+                    }
+                    if !decoder.parse_errors.is_empty() {
+                        drop(item.stream_tx);
+                        let _ = item.reply.send(Err(format!(
+                            "ToolParseError: {}",
+                            decoder.parse_errors.join("; ")
+                        )));
+                        free_lanes.push((lane_id, lane));
+                        continue;
+                    }
+                    let kv_vram_mib =
+                        (lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
                     let free_vram_mib = eng.gpu.free_vram().0 as f64 / 1_048_576.0;
                     let resp = InferenceResponse {
-                        text: splitter.text,
+                        text: decoder.text,
                         thinking: if item.req.include_thinking {
-                            splitter.think_text
+                            decoder.think_text
                         } else {
                             String::new()
                         },
+                        tool_calls: decoder.tool_calls,
                         prefix_tokens: start_pos,
                         prompt_tokens: toks.len(),
                         completion_tokens: 1,
@@ -610,7 +1085,26 @@ pub fn spawn_scheduler(
                         loopcd_applied: false,
                         kv_vram_mib,
                         free_vram_mib,
+                        pool: Some(PoolTelemetry {
+                            cartridge_mode: if use_prefix { "monolithic".into() } else { "none".into() },
+                            tier: Some(if use_prefix { "shared-prefix".into() } else { "none".into() }),
+                            chunks: if use_prefix && !shared_prefix_label.is_empty() {
+                                vec![shared_prefix_label.clone()]
+                            } else {
+                                Vec::new()
+                            },
+                            vram_hit: if use_prefix { "pinned".into() } else { "none".into() },
+                            route_ms: Some(0.0),
+                            s3_fetch_ms: Some(0.0),
+                            dma_ms: Some(0.0),
+                            prefill_ms: Some(prefill_ms),
+                            ttft_ms,
+                            decode_tok_s: 0.0,
+                            active_vram_mib: kv_vram_mib,
+                            dec_slab_hit_pct: None,
+                        }),
                     };
+                    drop(item.stream_tx);
                     let _ = item.reply.send(Ok(resp));
                     free_lanes.push((lane_id, lane));
                 } else {
@@ -623,6 +1117,7 @@ pub fn spawn_scheduler(
                         lane_id,
                         lane,
                         reply: item.reply,
+                        stream_tx: item.stream_tx,
                         started_at: item.enqueued_at,
                         prefill_ms,
                         ttft_ms,
@@ -638,8 +1133,9 @@ pub fn spawn_scheduler(
                         gpu_greedy,
                         tok_synced: is_greedy && !use_prefix,
                         use_prefix,
+                        prefix_label: shared_prefix_label.clone(),
                         effort_applied,
-                        splitter,
+                        decoder,
                         include_thinking: item.req.include_thinking,
                         peak_active: cur_active,
                     });
@@ -743,8 +1239,7 @@ pub fn spawn_scheduler(
             }
 
             // 3. Remaining single non-prefix / LoopCD lanes
-            for idx in serial_start..active.len() {
-                let job = &mut active[idx];
+            for (idx, job) in active.iter_mut().enumerate().skip(serial_start) {
                 eng.swap_lane(&mut job.lane);
                 eng.loopcd.set(job.loopcd);
                 if !job.tok_synced || !job.gpu_greedy {
@@ -772,61 +1267,129 @@ pub fn spawn_scheduler(
             }
 
             // Apply emitted tokens & retire completed lanes
-            let mut completed: Vec<(usize, &'static str)> = Vec::new();
+            // Tuple: (active_idx, hit_length, stream_disconnected)
+            let mut completed: Vec<(usize, bool, bool)> = Vec::new();
             for (idx, next_tok) in stepped_toks {
                 let job = &mut active[idx];
                 job.n_past += 1;
                 job.gen_tokens += 1;
                 job.cur_tok = next_tok;
 
-                let done_reason = if next_tok == eos {
-                    Some("stop")
+                let done = if next_tok == eos {
+                    Some((false, false))
                 } else {
-                    job.splitter.push(&tk, next_tok);
-                    if job.gen_tokens >= job.max_tokens || job.n_past + 2 >= eng.max_ctx {
-                        Some("length")
+                    let events = job.decoder.push_token(&tk, next_tok);
+                    let (saw_end, disc) = forward_stream_events(&job.stream_tx, events);
+                    if disc {
+                        Some((false, true))
+                    } else if saw_end {
+                        Some((false, false))
+                    } else if job.gen_tokens >= job.max_tokens || job.n_past + 2 >= eng.max_ctx {
+                        Some((true, false))
                     } else {
                         None
                     }
                 };
-                if let Some(reason) = done_reason {
-                    completed.push((idx, reason));
+                if let Some((is_len, disc)) = done {
+                    completed.push((idx, is_len, disc));
                 }
             }
-            completed.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-            for (idx, reason) in completed {
+            completed.sort_unstable_by_key(|a| std::cmp::Reverse(a.0));
+            for (idx, is_len, stream_disconnected) in completed {
                 let mut finished = active.swap_remove(idx);
-                finished.splitter.finish();
+                if stream_disconnected {
+                    drop(finished.stream_tx);
+                    let _ = finished
+                        .reply
+                        .send(Err("stream consumer disconnected".into()));
+                    free_lanes.push((finished.lane_id, finished.lane));
+                    continue;
+                }
+                let (tail_events, reason) = finished.decoder.finish(is_len);
+                let (_, disc_tail) = forward_stream_events(&finished.stream_tx, tail_events);
+                if disc_tail {
+                    drop(finished.stream_tx);
+                    let _ = finished
+                        .reply
+                        .send(Err("stream consumer disconnected".into()));
+                    free_lanes.push((finished.lane_id, finished.lane));
+                    continue;
+                }
+                if !finished.decoder.parse_errors.is_empty() {
+                    drop(finished.stream_tx);
+                    let _ = finished.reply.send(Err(format!(
+                        "ToolParseError: {}",
+                        finished.decoder.parse_errors.join("; ")
+                    )));
+                    free_lanes.push((finished.lane_id, finished.lane));
+                    continue;
+                }
                 let dec_s = finished
                     .decode_start
                     .elapsed()
                     .max(Duration::from_nanos(1))
                     .as_secs_f64();
+                let decode_tok_s = (finished.gen_tokens.saturating_sub(1)) as f64 / dec_s;
                 let kv_vram_mib =
-                    (finished.lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64 / 1_048_576.0;
+                    (finished.lane.kv_and_sparse_bytes() + eng.shared_prefix_bytes()) as f64
+                        / 1_048_576.0;
                 let free_vram_mib = eng.gpu.free_vram().0 as f64 / 1_048_576.0;
                 let resp = InferenceResponse {
-                    text: finished.splitter.text,
+                    text: finished.decoder.text,
                     thinking: if finished.include_thinking {
-                        finished.splitter.think_text
+                        finished.decoder.think_text
                     } else {
                         String::new()
                     },
+                    tool_calls: finished.decoder.tool_calls,
                     prefix_tokens: finished.prefix_tokens,
                     prompt_tokens: finished.prompt_tokens,
                     completion_tokens: finished.gen_tokens,
                     ttft_ms: finished.ttft_ms,
                     prefill_ms: finished.prefill_ms,
                     total_ms: finished.started_at.elapsed().as_secs_f64() * 1e3,
-                    decode_tok_s: (finished.gen_tokens.saturating_sub(1)) as f64 / dec_s,
+                    decode_tok_s,
                     lane_id: finished.lane_id,
                     peak_active_lanes: finished.peak_active,
                     finish_reason: reason.into(),
                     effort_applied: finished.effort_applied,
-                    loopcd_applied: finished.loopcd.enabled() && !finished.use_prefix && finished.gen_tokens > 1,
+                    loopcd_applied: finished.loopcd.enabled()
+                        && !finished.use_prefix
+                        && finished.gen_tokens > 1,
                     kv_vram_mib,
                     free_vram_mib,
+                    pool: Some(PoolTelemetry {
+                        cartridge_mode: if finished.use_prefix {
+                            "monolithic".into()
+                        } else {
+                            "none".into()
+                        },
+                        tier: Some(if finished.use_prefix {
+                            "shared-prefix".into()
+                        } else {
+                            "none".into()
+                        }),
+                        chunks: if finished.use_prefix && !finished.prefix_label.is_empty() {
+                            vec![finished.prefix_label]
+                        } else {
+                            Vec::new()
+                        },
+                        vram_hit: if finished.use_prefix {
+                            "pinned".into()
+                        } else {
+                            "none".into()
+                        },
+                        route_ms: Some(0.0),
+                        s3_fetch_ms: Some(0.0),
+                        dma_ms: Some(0.0),
+                        prefill_ms: Some(finished.prefill_ms),
+                        ttft_ms: finished.ttft_ms,
+                        decode_tok_s,
+                        active_vram_mib: kv_vram_mib,
+                        dec_slab_hit_pct: None,
+                    }),
                 };
+                drop(finished.stream_tx);
                 let _ = finished.reply.send(Ok(resp));
                 free_lanes.push((finished.lane_id, finished.lane));
             }
@@ -840,4 +1403,68 @@ pub fn spawn_scheduler(
         .recv()
         .map_err(|_| "GPU worker exited during load".to_string())??;
     Ok((SchedulerHandle { tx, info }, jh))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_pool_telemetry_sanitizes_non_finite_and_empty_chunks() {
+        let tel = PoolTelemetry {
+            cartridge_mode: "pool".into(),
+            tier: Some("primary".into()),
+            chunks: vec!["".into(), "core_curated".into(), "chunk_1".into()],
+            vram_hit: "slab_hit".into(),
+            route_ms: Some(f64::INFINITY),
+            s3_fetch_ms: Some(f64::NAN),
+            dma_ms: Some(-5.0),
+            prefill_ms: Some(12.34),
+            ttft_ms: f64::INFINITY,
+            decode_tok_s: f64::NAN,
+            active_vram_mib: -10.0,
+            dec_slab_hit_pct: Some(142.5),
+        };
+        let v = tel.to_json_val();
+        let chunks = v.get("chunks").unwrap().as_arr().unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].as_str(), Some("core_curated"));
+        assert_eq!(v.get("ttft_ms").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("decode_tok_s").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("active_vram_mib").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("route_ms").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("s3_fetch_ms").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("dma_ms").and_then(JsonValue::as_f64), Some(0.0));
+        assert_eq!(v.get("dec_slab_hit_pct").and_then(JsonValue::as_f64), Some(100.0));
+    }
+
+    #[test]
+    fn test_forward_stream_events_detects_disconnect_and_end_sampling() {
+        let (tx, rx) = mpsc::channel();
+        let opt_tx = Some(tx);
+        let (saw_end, disc) = forward_stream_events(
+            &opt_tx,
+            vec![
+                StreamEvent::ContentDelta("hi".into()),
+                StreamEvent::ModelEndSampling,
+            ],
+        );
+        assert!(saw_end);
+        assert!(!disc);
+        assert_eq!(rx.recv().unwrap(), StreamEvent::ContentDelta("hi".into()));
+        assert_eq!(rx.recv().unwrap(), StreamEvent::ModelEndSampling);
+
+        // Dropping receiver signals disconnect immediately
+        drop(rx);
+        let (saw_end2, disc2) =
+            forward_stream_events(&opt_tx, vec![StreamEvent::ContentDelta("more".into())]);
+        assert!(!saw_end2);
+        assert!(disc2);
+
+        // Non-streaming (None) never reports disconnect
+        let (saw_end3, disc3) =
+            forward_stream_events(&None, vec![StreamEvent::ModelEndSampling]);
+        assert!(saw_end3);
+        assert!(!disc3);
+    }
 }
