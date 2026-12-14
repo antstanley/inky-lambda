@@ -1,0 +1,10 @@
+gpu,instance,engine,model,kv_mode,sparse,max_ctx,rung,depth,prompt_tokens,payload_mb,prefill_s,prefill_tok_s,decode_tok_s,wall_s,kv_idx_vram_mib,free_vram_mib,fp16_equiv_gib,needle_id,status,notes
+L40S 48GB,g6e.4xlarge,llama.cpp-mach (Stage 0),Majorana-1,fp16,false,327680,64K,0.35,75382,,50.8,1483.7,79.30,52.1,,,2.30,FIRMWARE-64K-D35-E671,PASS,Stage 0 llama-server FP16 KV baseline
+L40S 48GB,g6e.4xlarge,llama.cpp-mach (Stage 0),Majorana-1,fp16,false,327680,256K,0.35,301555,,482.0,625.7,42.00,485.8,,,9.22,FIRMWARE-256K-D35-EFEE,PASS,Stage 0 llama-server FP16 KV baseline
+Tesla T4 16GB,g4dn.2xlarge,inky-lambda,Majorana-1,wht_kv4,true,524288,64K,0.35,60058,0.150,546.3,109.9,30.78,548.4,747.5,8427.5,1.84,FIRMWARE-64K-D35-61B1,PASS,Live 64K NIAH on 16GB Turing T4 (Q4_K_M impossible)
+L40S 48GB,g6e.4xlarge,inky-lambda,Majorana-1,wht_kv4,true,4521984,64K,0.35,62580,0.155,62.33,1004.1,76.77,63.16,1459.6,37871.3,1.91,FIRMWARE-64K-D35-02B6,PASS,INK_CHUNK=256 8L Split-SoA
+L40S 48GB,g6e.4xlarge,inky-lambda,Majorana-1,wht_kv4,true,4521984,256K,0.35,256999,0.637,270.84,948.9,76.19,271.72,3073.5,36257.3,7.86,FIRMWARE-256K-D35-F188,PASS,INK_CHUNK=256 8L Split-SoA
+L40S 48GB,g6e.4xlarge,inky-lambda,Majorana-1,wht_kv4,true,4521984,512K,0.35,513804,1.273,571.84,898.5,74.10,572.79,5205.4,34127.3,15.71,FIRMWARE-512K-D35-D4D8,PASS,INK_CHUNK=256 8L Split-SoA
+L40S 48GB,g6e.4xlarge,inky-lambda,Majorana-1,wht_kv4,true,4521984,1M,0.35,1027627,2.545,1264.55,812.6,70.36,1265.65,9470.3,29861.3,31.41,FIRMWARE-1M-D35-08B4,PASS,1M verbatim NIAH PASS at 1.716 bpw
+L40S 48GB,g6e.4xlarge,inky-lambda,Majorana-1,wht_kv4,true,4521984,3.34M,0.35,3430003,8.496,6077.84,564.3,59.98,6079.59,29411.8,9919.3,104.85,FIRMWARE-3.34M-D35-0CF4,FAIL (needle missed),Live end-to-end 3.43M (+180K past Q4_K_M OOM cliff) at 60.0 tok/s; top_k=64 covers 0.24% of pages
+L40S 48GB,g6e.4xlarge,inky-lambda,Majorana-1,wht_kv4,true,4521984,4.28M,0.35,4400161,10.899,8758.58,502.4,56.15,8760.59,37465.1,1867.3,134.51,FIRMWARE-4.28M-D35-825C,FAIL (needle missed),Live end-to-end 4.40M (134.5 GiB FP16 KV equiv) at 56.15 tok/s with 1.82 GiB free; top_k=64 covers 0.19% of pages
