@@ -172,6 +172,26 @@ pub const SPARSE_KERNELS: &[&str] = &[
     "k_attn_sparse_wht2_chunk_paged",
 ];
 
+pub const TRELLIS_KERNELS: &[&str] = &[
+    "k_trellis_embed",
+    "k_trellis_rot_in",
+    "k_trellis_rot_in_grp",
+    "k_trellis_mm_dec_grp",
+    "k_trellis_rot_out_grp",
+    "k_trellis_mm_hash_b1",
+    "k_trellis_mm_head_b1",
+    "k_trellis_mm_moe_b1",
+    "k_trellis_mm_dec",
+    "k_trellis_mm_moe_prefill",
+    "k_trellis_mm_moe_simt",
+    "k_trellis_wdec_fp16",
+    "k_trellis_gemm_f16",
+    "k_trellis_rot_out",
+    "k_trellis_moe_comb_dec",
+    "k_trellis_head_dense",
+    "k_trellis_head_gather",
+];
+
 pub const PAGE_SK_WHT2_BYTES: usize = 272;
 pub const PAGE_MEAN_WHT4_BYTES: usize = 144;
 #[allow(dead_code)]
@@ -198,6 +218,184 @@ struct EmbedArgs {
     out1: u32,
     tok_index: u32,
     eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisEmbedArgs {
+    codes_off: u64,
+    rows_off: u64,
+    desc_off: u64,
+    scale_off: u64,
+    signs_off: u64,
+    lut_off: u64,
+    norm_off: u32,
+    out0: u32,
+    out1: u32,
+    tok_index: u32,
+    tok_mode: u32,
+    eps: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisRotInArgs {
+    desc_off: u64,
+    signs_off: u64,
+    io_off: u64,
+    xr_ptr: u64,
+    x_off: u32,
+    sel_off: u32,
+    perm_off: u32,
+    tiles_off: u32,
+    ntiles_off: u32,
+    m: u32,
+    n: u32,
+    #[allow(dead_code)]
+    n_part: u32,
+    rot_in: u32,
+    mode: u32,
+    gather: u32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisMmArgs {
+    codes_off: u64,
+    desc_off: u64,
+    gamma_off: u64,
+    lut_off: u64,
+    rbs_off: u64,
+    xr_ptr: u64,
+    z_ptr: u64,
+    sel_off: u32,
+    tiles_off: u32,
+    ntiles_off: u32,
+    m: u32,
+    n: u32,
+    n_part: u32,
+    rbs_g: u32,
+    mode: u32,
+    n_tok: u32,
+    n_split: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisWdecArgs {
+    codes_off: u64,
+    desc_off: u64,
+    gamma_off: u64,
+    lut_off: u64,
+    rbs_off: u64,
+    wd_ptr: u64,
+    m: u32,
+    n: u32,
+    rbs_g: u32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisGemmF16Args {
+    wd_ptr: u64,
+    xr_ptr: u64,
+    z_ptr: u64,
+    m: u32,
+    n: u32,
+    t: u32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisRotOutArgs {
+    desc_off: u64,
+    signs_off: u64,
+    scale_off: u64,
+    io_off: u64,
+    head_rs_off: u64,
+    z_ptr: u64,
+    dst_ptr: u64,
+    out_off: u32,
+    ldo: u32,
+    sel_off: u32,
+    tiles_off: u32,
+    ntiles_off: u32,
+    m: u32,
+    n: u32,
+    n_part: u32,
+    rot_out: u32,
+    mode: u32,
+    epi: u32,
+    res_off: i32,
+    cs_off: u32,
+    convw_off: u32,
+    row_base: u32,
+    beta: f32,
+    lbeta: f32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisCombArgs {
+    z_ptr: u64,
+    sel_off: u32,
+    out_off: u32,
+    res_off: i32,
+    cs_off: u32,
+    convw_off: u32,
+    mode: u32,
+    ro: u32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisHeadArgs {
+    dense_off: u64,
+    idx_off: u64,
+    head_tmp_ptr: u64,
+    x_off: u32,
+    out_off: u32,
+    ldo: u32,
+    n_trellis: u32,
+    n_dense: u32,
+    n_vocab: u32,
+    out_to_kv: u32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisGrpOp {
+    codes_off: u64,
+    desc_off: u64,
+    gamma_off: u64,
+    signs_off: u64,
+    scale_off: u64,
+    io_off: u64,
+    xr_ptr: u64,
+    z_ptr: u64,
+    x_off: u32,
+    out_off: u32,
+    m: u32,
+    n: u32,
+    rot_in: u32,
+    rot_out: u32,
+    blk_start: u32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct TrellisGrpArgs {
+    lut_off: u64,
+    n_ops: u32,
+    total_items: u32,
+    op: [TrellisGrpOp; 8],
 }
 
 #[repr(C)]
@@ -1489,13 +1687,155 @@ impl Pb {
         self.align();
         let off = self.data.len() as u32;
         let t = g.tensor(name);
-        assert_eq!(t.ty, T_F32, "{name} expected F32, got {}", type_name(t.ty));
-        for c in g.bytes(t).chunks_exact(4) {
-            let u = u32::from_le_bytes(c.try_into().unwrap());
-            let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
-            self.data.extend_from_slice(&(r as u16).to_le_bytes());
+        match t.ty {
+            T_F32 => {
+                for c in g.bytes(t).chunks_exact(4) {
+                    let u = u32::from_le_bytes(c.try_into().unwrap());
+                    let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
+                    self.data.extend_from_slice(&(r as u16).to_le_bytes());
+                }
+            }
+            T_BF16 => {
+                self.data.extend_from_slice(g.bytes(t));
+            }
+            _ => panic!("{name} expected F32/BF16, got {}", type_name(t.ty)),
         }
         off
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrellisWeight {
+    codes_off: u64,
+    desc_off: u64,
+    gamma_off: u64,
+    signs_off: u64,
+    scale_off: u64,
+    rbs_off: u64,
+    io_off: u64,
+    m: u32,
+    n: u32,
+    #[allow(dead_code)]
+    n_part: u32,
+    rot_in: u32,
+    rot_out: u32,
+    rbs_g: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct TrellisEmbed {
+    codes_off: u64,
+    rows_off: u64,
+    desc_off: u64,
+    scale_off: u64,
+    signs_off: u64,
+    lut_off: u64,
+}
+
+struct TrellisHead {
+    groups: Vec<TrellisWeight>,
+    rs_off: u64,
+    idx_off: u64,
+    dense_off: u64,
+    n_trellis: u32,
+    n_dense: u32,
+}
+
+struct TrellisLayer {
+    wq: TrellisWeight,
+    wgate: TrellisWeight,
+    wk: TrellisWeight,
+    wv: TrellisWeight,
+    wo: TrellisWeight,
+    wrel: TrellisWeight,
+    kconvp: Option<TrellisWeight>,
+    vconvp: Option<TrellisWeight>,
+    gu: TrellisWeight,
+    dn: TrellisWeight,
+    wsink_pb: u32,
+}
+
+struct TrellisScratch {
+    _buf: Buf,
+    xr_ptr: u64,
+    z_ptr: u64,
+    wd_ptr: u64,
+    head_tmp_ptr: u64,
+}
+
+struct TrellisModel {
+    lut_off: u64,
+    embed: TrellisEmbed,
+    head: TrellisHead,
+    layers: Vec<TrellisLayer>,
+    scratch: TrellisScratch,
+}
+
+fn load_trellis_weight(
+    g: &Gguf,
+    rot_map: &HashMap<String, (u32, u32)>,
+    base: &str,
+    weight_name: &str,
+    sfx: &str,
+    n_exp: u32,
+    m_all: u32,
+    n_in: u32,
+) -> TrellisWeight {
+    let &(rot_in, rot_out) = rot_map
+        .get(weight_name)
+        .unwrap_or_else(|| panic!("trellis: missing rotation entry for {weight_name}"));
+    let codes = g.tensor(&format!("{base}.trellis_codes{sfx}"));
+    let desc = g.tensor(&format!("{base}.trellis_desc{sfx}"));
+    let gamma = g.tensor(&format!("{base}.trellis_gamma{sfx}"));
+    let signs = g.tensor(&format!("{base}.trellis_signs{sfx}"));
+    let scale = g.tensor(&format!("{base}.trellis_scale{sfx}"));
+    let rbs = g.opt(&format!("{base}.trellis_rbs{sfx}"));
+    let io = g.opt(&format!("{base}.trellis_io_scale{sfx}"));
+    assert_eq!(codes.ty, T_I16, "{base}.trellis_codes{sfx} expected I16");
+    assert_eq!(desc.ty, T_I32, "{base}.trellis_desc{sfx} expected I32");
+    assert_eq!(gamma.ty, T_F16, "{base}.trellis_gamma{sfx} expected F16");
+    assert_eq!(signs.ty, T_I8, "{base}.trellis_signs{sfx} expected I8");
+    assert_eq!(scale.ty, T_F32, "{base}.trellis_scale{sfx} expected F32");
+    let n_mat = desc.ne[1] as u32;
+    assert_eq!(n_mat % n_exp, 0, "trellis {base}: n_mat {n_mat} not divisible by n_exp {n_exp}");
+    let n_part = n_mat / n_exp;
+    assert_eq!(m_all % n_part, 0, "trellis {base}: m_all {m_all} not divisible by n_part {n_part}");
+    let m = m_all / n_part;
+    assert_eq!(
+        gamma.ne[0] as u32,
+        m / 16 + n_in / 16,
+        "trellis {base}: gamma shape mismatch (got {}, expected {})",
+        gamma.ne[0],
+        m / 16 + n_in / 16
+    );
+    let (rbs_off, rbs_g) = match rbs {
+        Some(t) => {
+            assert_eq!(t.ty, T_F32);
+            (t.file_off, t.ne[0] as u32)
+        }
+        None => (u64::MAX, 0),
+    };
+    let io_off = match io {
+        Some(t) => {
+            assert_eq!(t.ty, T_F32);
+            t.file_off
+        }
+        None => u64::MAX,
+    };
+    TrellisWeight {
+        codes_off: codes.file_off,
+        desc_off: desc.file_off,
+        gamma_off: gamma.file_off,
+        signs_off: signs.file_off,
+        scale_off: scale.file_off,
+        rbs_off,
+        io_off,
+        m,
+        n: n_in,
+        n_part,
+        rot_in,
+        rot_out,
+        rbs_g,
     }
 }
 
@@ -1680,6 +2020,7 @@ pub struct Engine {
     situ_lbeta: f32,
     wscale: f32,
     pub softcap: f32,
+    trellis: Option<TrellisModel>,
     // SAFETY: `gpu` MUST remain the last field so Rust drops every `Buf` and `PinnedBuf`
     // before `Gpu::drop` calls `cuCtxDestroy_v2`.
     pub gpu: Gpu,
@@ -1714,8 +2055,34 @@ impl Engine {
             _ => panic!("missing sliding_window_pattern"),
         };
 
+        let is_trellis = g.kv.contains_key("trellis.weight_names");
+        let rot_map: HashMap<String, (u32, u32)> = if is_trellis {
+            let names = match g.kv.get("trellis.weight_names") {
+                Some(Value::AS(v)) => v,
+                _ => panic!("trellis.weight_names missing or wrong type"),
+            };
+            let rin = match g.kv.get("trellis.rot_in") {
+                Some(Value::AI(v)) => v,
+                _ => panic!("trellis.rot_in missing or wrong type"),
+            };
+            let rout = match g.kv.get("trellis.rot_out") {
+                Some(Value::AI(v)) => v,
+                _ => panic!("trellis.rot_out missing or wrong type"),
+            };
+            assert_eq!(names.len(), rin.len());
+            assert_eq!(names.len(), rout.len());
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (s.clone(), (rin[i] as u32, rout[i] as u32)))
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
         let mut pb = Pb { data: Vec::new() };
         let mut layers = Vec::with_capacity(N_PHYS);
+        let mut tr_layers = if is_trellis { Vec::with_capacity(N_PHYS) } else { Vec::new() };
         for i in 0..N_PHYS {
             let n = |s: &str| format!("blk.{i}.{s}");
             let swa = swa_pat[i];
@@ -1731,58 +2098,113 @@ impl Engine {
                 .opt(&n("attn_res_query.weight"))
                 .map(|t| if t.ne.len() > 1 { t.ne[1] as u32 } else { 1 })
                 .unwrap_or(0);
-            let layer = Layer {
-                swa,
-                wq: qw(&g, &n("attn_q.weight")),
-                wgate: qw(&g, &n("attn_gate.weight")),
-                wk: qw(&g, &n("attn_k.weight")),
-                wv: qw(&g, &n("attn_v.weight")),
-                wo: qw(&g, &n("attn_output.weight")),
-                wrel: qw(&g, &n("attn_rel.weight")),
-                wsink: qw(&g, &n("attn_sink_proj.weight")),
-                kconvp: g.opt(&n("attn_k_conv_proj.weight")).map(|_| qw(&g, &n("attn_k_conv_proj.weight"))),
-                vconvp: g.opt(&n("attn_v_conv_proj.weight")).map(|_| qw(&g, &n("attn_v_conv_proj.weight"))),
-                attn_norm,
-                q_inp_norm,
-                k_inp_norm,
-                v_inp_norm,
-                attn_res_query,
-                n_attn_q,
-                ffn_res_query: pb.f32(&g, &n("ffn_res_query.weight")),
-                ffn_norm: pb.f32(&g, &n("ffn_norm.weight")),
-                q_clip: pb.f32(&g, &n("attn_q_clip.weight")),
-                rel_clip: pb.f32(&g, &n("attn_rel_clip.weight")),
-                rel_bias: pb.f32(&g, &n("attn_rel_bias.weight")),
-                k_conv: pb.f32(&g, &n("attn_k_conv.weight")),
-                v_conv: pb.f32(&g, &n("attn_v_conv.weight")),
-                attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight")),
-                ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight")),
-                router: pb.bf16(&g, &n("ffn_gate_inp.weight")),
-                exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
-                gu: qw(&g, &n("ffn_gate_up_exps.weight")),
-                dn: qw(&g, &n("ffn_down_exps.weight")),
+
+            let layer = if is_trellis {
+                let has_kconv = g.opt(&n("attn_k_conv_proj.trellis_codes")).is_some();
+                let has_vconv = g.opt(&n("attn_v_conv_proj.trellis_codes")).is_some();
+                let lt = |base: &str, m_all: u32, n_in: u32, n_exp: u32| {
+                    load_trellis_weight(&g, &rot_map, &n(base), &n(&format!("{base}.weight")), "", n_exp, m_all, n_in)
+                };
+                let wsink_pb = pb.bf16(&g, &n("attn_sink_proj.weight"));
+                tr_layers.push(TrellisLayer {
+                    wq: lt("attn_q", (NH * HD) as u32, E as u32, 1),
+                    wgate: lt("attn_gate", (NH * HD) as u32, E as u32, 1),
+                    wk: lt("attn_k", (NKV * HD) as u32, E as u32, 1),
+                    wv: lt("attn_v", (NKV * HD) as u32, E as u32, 1),
+                    wo: lt("attn_output", E as u32, (NH * HD) as u32, 1),
+                    wrel: lt("attn_rel", (NREL * NH) as u32, E as u32, 1),
+                    kconvp: if has_kconv { Some(lt("attn_k_conv_proj", (4 * NKV) as u32, E as u32, 1)) } else { None },
+                    vconvp: if has_vconv { Some(lt("attn_v_conv_proj", (4 * NKV) as u32, E as u32, 1)) } else { None },
+                    gu: lt("ffn_gate_up_exps", (2 * FF) as u32, E as u32, NEXP as u32),
+                    dn: lt("ffn_down_exps", E as u32, FF as u32, NEXP as u32),
+                    wsink_pb,
+                });
+                Layer {
+                    swa,
+                    wq: QW::default(),
+                    wgate: QW::default(),
+                    wk: QW::default(),
+                    wv: QW::default(),
+                    wo: QW::default(),
+                    wrel: QW::default(),
+                    wsink: QW::default(),
+                    kconvp: if has_kconv { Some(QW::default()) } else { None },
+                    vconvp: if has_vconv { Some(QW::default()) } else { None },
+                    attn_norm,
+                    q_inp_norm,
+                    k_inp_norm,
+                    v_inp_norm,
+                    attn_res_query,
+                    n_attn_q,
+                    ffn_res_query: pb.f32(&g, &n("ffn_res_query.weight")),
+                    ffn_norm: pb.f32(&g, &n("ffn_norm.weight")),
+                    q_clip: pb.f32(&g, &n("attn_q_clip.weight")),
+                    rel_clip: pb.f32(&g, &n("attn_rel_clip.weight")),
+                    rel_bias: pb.f32(&g, &n("attn_rel_bias.weight")),
+                    k_conv: pb.f32(&g, &n("attn_k_conv.weight")),
+                    v_conv: pb.f32(&g, &n("attn_v_conv.weight")),
+                    attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight")),
+                    ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight")),
+                    router: pb.bf16(&g, &n("ffn_gate_inp.weight")),
+                    exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
+                    gu: QW::default(),
+                    dn: QW::default(),
+                }
+            } else {
+                let l = Layer {
+                    swa,
+                    wq: qw(&g, &n("attn_q.weight")),
+                    wgate: qw(&g, &n("attn_gate.weight")),
+                    wk: qw(&g, &n("attn_k.weight")),
+                    wv: qw(&g, &n("attn_v.weight")),
+                    wo: qw(&g, &n("attn_output.weight")),
+                    wrel: qw(&g, &n("attn_rel.weight")),
+                    wsink: qw(&g, &n("attn_sink_proj.weight")),
+                    kconvp: g.opt(&n("attn_k_conv_proj.weight")).map(|_| qw(&g, &n("attn_k_conv_proj.weight"))),
+                    vconvp: g.opt(&n("attn_v_conv_proj.weight")).map(|_| qw(&g, &n("attn_v_conv_proj.weight"))),
+                    attn_norm,
+                    q_inp_norm,
+                    k_inp_norm,
+                    v_inp_norm,
+                    attn_res_query,
+                    n_attn_q,
+                    ffn_res_query: pb.f32(&g, &n("ffn_res_query.weight")),
+                    ffn_norm: pb.f32(&g, &n("ffn_norm.weight")),
+                    q_clip: pb.f32(&g, &n("attn_q_clip.weight")),
+                    rel_clip: pb.f32(&g, &n("attn_rel_clip.weight")),
+                    rel_bias: pb.f32(&g, &n("attn_rel_bias.weight")),
+                    k_conv: pb.f32(&g, &n("attn_k_conv.weight")),
+                    v_conv: pb.f32(&g, &n("attn_v_conv.weight")),
+                    attn_post_conv: pb.f32(&g, &n("attn_post_conv.weight")),
+                    ffn_post_conv: pb.f32(&g, &n("ffn_post_conv.weight")),
+                    router: pb.bf16(&g, &n("ffn_gate_inp.weight")),
+                    exp_bias: pb.f32(&g, &n("exp_probs_b.bias")),
+                    gu: qw(&g, &n("ffn_gate_up_exps.weight")),
+                    dn: qw(&g, &n("ffn_down_exps.weight")),
+                };
+                assert_eq!(l.gu.ty, T_Q4_K, "layer {i} gate_up expected Q4_K, got {}", type_name(l.gu.ty));
+                assert!(
+                    l.dn.ty == T_Q8_0 || l.dn.ty == T_Q5_0,
+                    "layer {i} down expected Q8_0/Q5_0, got {}",
+                    type_name(l.dn.ty)
+                );
+                for w in [&l.wq, &l.wgate, &l.wk, &l.wv, &l.wo, &l.wrel, &l.wsink] {
+                    assert!(w.ty == T_Q4_K || w.ty == T_Q6_K, "unsupported dense weight type {}", type_name(w.ty));
+                }
+                for (label, opt_w) in [("kconvp", &l.kconvp), ("vconvp", &l.vconvp)] {
+                    if let Some(w) = opt_w {
+                        assert!(
+                            w.ty == T_Q4_K || w.ty == T_Q6_K,
+                            "layer {i} {label} expected Q4_K/Q6_K, got {}",
+                            type_name(w.ty)
+                        );
+                        assert_eq!(w.rows, 32, "layer {i} {label} expected 32 rows, got {}", w.rows);
+                        assert_eq!(w.k, E as u32, "layer {i} {label} expected k={E}, got {}", w.k);
+                    }
+                }
+                l
             };
             assert!(layer.swa == (layer.attn_norm >= 0));
-            assert_eq!(layer.gu.ty, T_Q4_K, "layer {i} gate_up expected Q4_K, got {}", type_name(layer.gu.ty));
-            assert!(
-                layer.dn.ty == T_Q8_0 || layer.dn.ty == T_Q5_0,
-                "layer {i} down expected Q8_0/Q5_0, got {}",
-                type_name(layer.dn.ty)
-            );
-            for w in [&layer.wq, &layer.wgate, &layer.wk, &layer.wv, &layer.wo, &layer.wrel, &layer.wsink] {
-                assert!(w.ty == T_Q4_K || w.ty == T_Q6_K, "unsupported dense weight type {}", type_name(w.ty));
-            }
-            for (label, opt_w) in [("kconvp", &layer.kconvp), ("vconvp", &layer.vconvp)] {
-                if let Some(w) = opt_w {
-                    assert!(
-                        w.ty == T_Q4_K || w.ty == T_Q6_K,
-                        "layer {i} {label} expected Q4_K/Q6_K, got {}",
-                        type_name(w.ty)
-                    );
-                    assert_eq!(w.rows, 32, "layer {i} {label} expected 32 rows, got {}", w.rows);
-                    assert_eq!(w.k, E as u32, "layer {i} {label} expected k={E}, got {}", w.k);
-                }
-            }
             layers.push(layer);
         }
 
@@ -1807,12 +2229,63 @@ impl Engine {
         let tok_norm = pb.f32(&g, "token_embd_norm.weight");
         let output_norm = pb.f32(&g, "output_norm.weight");
         let output_res_query = pb.f32(&g, "output_res_query.weight");
-        let tok_embd = qw(&g, "token_embd.weight");
-        let output = qw(&g, "output.weight");
-        assert_eq!(tok_embd.ty, T_Q4_K, "token_embd expected Q4_K, got {}", type_name(tok_embd.ty));
-        assert!(output.ty == T_Q6_K || output.ty == T_Q4_K, "output expected Q6_K/Q4_K, got {}", type_name(output.ty));
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
-        let n_vocab_pad = output.rows as usize;
+        let (tok_embd, output, n_vocab_pad, tr_meta) = if is_trellis {
+            let lut_t = g.tensor("output.trellis_lut");
+            assert_eq!(lut_t.ty, T_F16);
+            let embed = TrellisEmbed {
+                codes_off: g.tensor("token_embd.trellis_codes").file_off,
+                rows_off: g.tensor("token_embd.trellis_rows").file_off,
+                desc_off: g.tensor("token_embd.trellis_desc").file_off,
+                scale_off: g.tensor("token_embd.trellis_scale").file_off,
+                signs_off: g.tensor("token_embd.trellis_signs").file_off,
+                lut_off: g.tensor("token_embd.trellis_lut").file_off,
+            };
+            let rs_t = g.tensor("output.trellis_rs");
+            let idx_t = g.tensor("output.trellis_idx");
+            let dense_t = g.opt("output.trellis_dense");
+            let mut groups = Vec::new();
+            let mut n_trellis = 0u32;
+            for gi in 0.. {
+                let sfx = format!("_{gi}");
+                if g.opt(&format!("output.trellis_desc{sfx}")).is_none() {
+                    break;
+                }
+                let gam = g.tensor(&format!("output.trellis_gamma{sfx}"));
+                let m_g = (gam.ne[0] as u32 - (E as u32) / 16) * 16;
+                let tw = load_trellis_weight(&g, &rot_map, "output", "output.weight", &sfx, 1, m_g, E as u32);
+                assert_eq!(tw.rot_out, 1, "trellis output group {gi} expected rot_out=1");
+                n_trellis += m_g;
+                groups.push(tw);
+            }
+            assert!(!groups.is_empty(), "trellis: no output head groups found");
+            assert_eq!(rs_t.ne[0] as u32, n_trellis);
+            let (dense_off, n_dense) = match dense_t {
+                Some(dt) => {
+                    assert_eq!(dt.ty, T_F32);
+                    assert_eq!(dt.ne[0] as usize, E);
+                    (dt.file_off, dt.ne[1] as u32)
+                }
+                None => (u64::MAX, 0),
+            };
+            let head = TrellisHead {
+                groups,
+                rs_off: rs_t.file_off,
+                idx_off: idx_t.file_off,
+                dense_off,
+                n_trellis,
+                n_dense,
+            };
+            let nvp = idx_t.ne[0] as usize;
+            (QW::default(), QW::default(), nvp, Some((lut_t.file_off, embed, head)))
+        } else {
+            let te = qw(&g, "token_embd.weight");
+            let out = qw(&g, "output.weight");
+            assert_eq!(te.ty, T_Q4_K, "token_embd expected Q4_K, got {}", type_name(te.ty));
+            assert!(out.ty == T_Q6_K || out.ty == T_Q4_K, "output expected Q6_K/Q4_K, got {}", type_name(out.ty));
+            let nvp = out.rows as usize;
+            (te, out, nvp, None)
+        };
 
         let fatbin = match kv_mode {
             KvMode::Fp16 => FATBIN_FP16,
@@ -1823,6 +2296,9 @@ impl Engine {
         if kv_mode == KvMode::Kv4 {
             klist.extend_from_slice(SPARSE_KERNELS);
             klist.extend_from_slice(EMEANS_KERNELS);
+        }
+        if is_trellis {
+            klist.extend_from_slice(TRELLIS_KERNELS);
         }
         let gpu = Gpu::new(fatbin, &klist);
         let (free_vram, total_vram) = gpu.free_vram();
@@ -1864,7 +2340,21 @@ impl Engine {
         let pbuf = gpu.buffer_with(&pb.data);
 
         let ar = Arena::new(MAX_SPLIT, n_vocab_pad);
-        let default_chunk = if total_vram > (32usize << 30) { 1024 } else { 512 };
+        let default_chunk = if is_trellis {
+            if total_vram > (32usize << 30) {
+                512
+            } else if total_vram > (12usize << 30) {
+                256
+            } else if total_vram > (8usize << 30) {
+                128
+            } else {
+                64
+            }
+        } else if total_vram > (32usize << 30) {
+            1024
+        } else {
+            512
+        };
         assert!(max_ctx >= 64 && max_ctx % 64 == 0, "context size must be a positive multiple of 64");
         let chunk: usize = std::env::var("INK_CHUNK")
             .ok()
@@ -1872,6 +2362,44 @@ impl Engine {
             .unwrap_or(default_chunk)
             .min(max_ctx);
         assert!(chunk >= 32 && chunk % 32 == 0 && chunk <= 4096);
+
+        let trellis = tr_meta.map(|(lut_off, embed, head)| {
+            let align256 = |x: usize| (x + 255) & !255;
+            let max_t = chunk.max(MAX_BATCH_LANES);
+            let max_head_m = head.groups.iter().map(|gr| gr.m as usize).max().unwrap_or(0);
+            let xr_bytes = align256(((max_t * TOPK * 2 * E).max(max_t * NH * HD)) * 4);
+            let z_bytes = align256(
+                ((max_t * TOPK * 2 * FF)
+                    .max(max_t * TOPK * E)
+                    .max(max_t * NH * HD)
+                    .max(MAX_BATCH_LANES * max_head_m))
+                    * 4,
+            );
+            let wd_bytes = align256((NH * HD) * E * 2);
+            let htmp_bytes = align256(MAX_BATCH_LANES * 200_064 * 4);
+            let total_s = xr_bytes + z_bytes + wd_bytes + htmp_bytes;
+            let sbuf = gpu.buffer_zeroed(total_s);
+            let base = sbuf.ptr;
+            let scratch = TrellisScratch {
+                _buf: sbuf,
+                xr_ptr: base,
+                z_ptr: base + xr_bytes as u64,
+                wd_ptr: base + (xr_bytes + z_bytes) as u64,
+                head_tmp_ptr: base + (xr_bytes + z_bytes + wd_bytes) as u64,
+            };
+            eprintln!(
+                "[inky-lambda] trellis mode enabled (Majorana/bitshift-trellis, {} head groups, {:.1} MiB scratch)",
+                head.groups.len(),
+                total_s as f64 / (1 << 20) as f64
+            );
+            TrellisModel {
+                lut_off,
+                embed,
+                head,
+                layers: tr_layers,
+                scratch,
+            }
+        });
 
         let act = gpu.buffer_zeroed(ar.total as usize * 4);
         let mut slot_kind = Vec::with_capacity(N_SLOT);
@@ -1921,6 +2449,7 @@ impl Engine {
             situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
             wscale: g.f(&a("expert_weights_scale")) as f32,
             softcap: g.f(&a("final_logit_softcapping")) as f32,
+            trellis,
             g,
             gpu,
             w,
@@ -3730,6 +4259,618 @@ impl Engine {
         self.go(cls, "k_mv", self.kv_swa.borrow().ptr, &a, (tg as usize, 1, 1), 128);
     }
 
+    // -------------------------------------------------------------------------
+    // Majorana-1 bitshift-trellis dispatch helpers (no-op for standard Inkling Q4_K GGUFs)
+
+    fn trellis_embed(&self, tr: &TrellisModel, out0: u32, out1: u32, tok_index: u32, tok_mode: u32, count: usize) {
+        let ea = TrellisEmbedArgs {
+            codes_off: tr.embed.codes_off,
+            rows_off: tr.embed.rows_off,
+            desc_off: tr.embed.desc_off,
+            scale_off: tr.embed.scale_off,
+            signs_off: tr.embed.signs_off,
+            lut_off: tr.embed.lut_off,
+            norm_off: self.tok_norm,
+            out0,
+            out1,
+            tok_index,
+            tok_mode,
+            eps: self.eps,
+        };
+        self.go(C_EMBED, "k_trellis_embed", self.kv_swa.borrow().ptr, &ea, (count, 1, 1), 256);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trellis_dense_dec(
+        &self,
+        tr: &TrellisModel,
+        cls: u32,
+        tw: &TrellisWeight,
+        in_off: u32,
+        out_off: u32,
+        epi: u32,
+        res_off: i32,
+        cs_off: u32,
+        convw_off: u32,
+    ) {
+        let kv_ptr = self.kv_swa.borrow().ptr;
+        let ri = TrellisRotInArgs {
+            desc_off: tw.desc_off,
+            signs_off: tw.signs_off,
+            io_off: tw.io_off,
+            xr_ptr: tr.scratch.xr_ptr,
+            x_off: in_off,
+            m: tw.m,
+            n: tw.n,
+            n_part: 1,
+            rot_in: tw.rot_in,
+            mode: 0,
+            ..Default::default()
+        };
+        self.go(cls, "k_trellis_rot_in", kv_ptr, &ri, (1, 1, 1), 256);
+
+        let sm = (self.gpu.info.sm_count as usize).max(1);
+        let nb = (tw.n / 16) as usize;
+        let mb = (tw.m / 16) as usize;
+        let n_split = if nb >= 128 && mb * 2 <= sm * 3 { 2 } else { 1 };
+        let mm = TrellisMmArgs {
+            codes_off: tw.codes_off,
+            desc_off: tw.desc_off,
+            gamma_off: tw.gamma_off,
+            lut_off: tr.lut_off,
+            rbs_off: tw.rbs_off,
+            xr_ptr: tr.scratch.xr_ptr,
+            z_ptr: tr.scratch.z_ptr,
+            m: tw.m,
+            n: tw.n,
+            n_part: 1,
+            rbs_g: tw.rbs_g,
+            mode: 0,
+            n_tok: 1,
+            n_split: n_split as u32,
+            ..Default::default()
+        };
+        let gx = (mb * n_split).max(1);
+        self.go(cls, "k_trellis_mm_hash_b1", kv_ptr, &mm, (gx, 1, 1), 256);
+
+        let ro = TrellisRotOutArgs {
+            desc_off: tw.desc_off,
+            signs_off: tw.signs_off,
+            scale_off: tw.scale_off,
+            io_off: tw.io_off,
+            z_ptr: tr.scratch.z_ptr,
+            out_off,
+            ldo: tw.m,
+            m: tw.m,
+            n: tw.n,
+            n_part: 1,
+            rot_out: tw.rot_out,
+            mode: 0,
+            epi,
+            res_off,
+            cs_off,
+            convw_off,
+            pad0: n_split as u32,
+            ..Default::default()
+        };
+        let ro_gy = if tw.rot_out == 256 && tw.m % 256 == 0 { (tw.m / 256) as usize } else { 1 };
+        self.go(cls, "k_trellis_rot_out", kv_ptr, &ro, (1, ro_gy, 1), 256);
+    }
+
+    fn trellis_qkv_dec_grp(&self, tr: &TrellisModel, ops: &[(&TrellisWeight, u32, u32)]) {
+        assert!(!ops.is_empty() && ops.len() <= 8);
+        let kv_ptr = self.kv_swa.borrow().ptr;
+        let mut ga = TrellisGrpArgs {
+            lut_off: tr.lut_off,
+            n_ops: ops.len() as u32,
+            total_items: 0,
+            op: [TrellisGrpOp::default(); 8],
+        };
+        let mut xr_off = 0u64;
+        let mut z_off = 0u64;
+        let mut blk = 0u32;
+        let mut all_rot256 = true;
+        let n0 = ops[0].0.n;
+        for (i, &(tw, in_off, out_off)) in ops.iter().enumerate() {
+            if tw.rot_in != 256 || tw.n != n0 || tw.n % 256 != 0 {
+                all_rot256 = false;
+            }
+            ga.op[i] = TrellisGrpOp {
+                codes_off: tw.codes_off,
+                desc_off: tw.desc_off,
+                gamma_off: tw.gamma_off,
+                signs_off: tw.signs_off,
+                scale_off: tw.scale_off,
+                io_off: tw.io_off,
+                xr_ptr: tr.scratch.xr_ptr + xr_off,
+                z_ptr: tr.scratch.z_ptr + z_off,
+                x_off: in_off,
+                out_off,
+                m: tw.m,
+                n: tw.n,
+                rot_in: tw.rot_in,
+                rot_out: tw.rot_out,
+                blk_start: blk,
+                pad0: 0,
+            };
+            xr_off += (tw.n as u64 * 4 + 255) & !255;
+            z_off += (tw.m as u64 * 4 + 255) & !255;
+            blk += (tw.m / 16).div_ceil(2);
+        }
+        ga.total_items = blk;
+        let ri_gy = if all_rot256 { (n0 / 256) as usize } else { 1 };
+        let mm_gx = (blk as usize).max(1);
+        self.go(C_QKV, "k_trellis_rot_in_grp", kv_ptr, &ga, (ops.len(), ri_gy, 1), 256);
+        self.go(C_QKV, "k_trellis_mm_dec_grp", kv_ptr, &ga, (mm_gx, 1, 1), 256);
+        self.go(C_QKV, "k_trellis_rot_out_grp", kv_ptr, &ga, (ops.len(), 1, 1), 256);
+    }
+
+    fn trellis_dense_multi(
+        &self,
+        tr: &TrellisModel,
+        cls: u32,
+        tw: &TrellisWeight,
+        in_off: u32,
+        out_off: u32,
+        t: usize,
+        use_wmma: bool,
+    ) {
+        let kv_ptr = self.kv_swa.borrow().ptr;
+        let ri = TrellisRotInArgs {
+            desc_off: tw.desc_off,
+            signs_off: tw.signs_off,
+            io_off: tw.io_off,
+            xr_ptr: tr.scratch.xr_ptr,
+            x_off: in_off,
+            m: tw.m,
+            n: tw.n,
+            n_part: 1,
+            rot_in: tw.rot_in,
+            mode: 0,
+            ..Default::default()
+        };
+        self.go(cls, "k_trellis_rot_in", kv_ptr, &ri, (t, 1, 1), 256);
+
+        if use_wmma && t >= 8 {
+            let wd = TrellisWdecArgs {
+                codes_off: tw.codes_off,
+                desc_off: tw.desc_off,
+                gamma_off: tw.gamma_off,
+                lut_off: tr.lut_off,
+                rbs_off: tw.rbs_off,
+                wd_ptr: tr.scratch.wd_ptr,
+                m: tw.m,
+                n: tw.n,
+                rbs_g: tw.rbs_g,
+                pad0: 0,
+            };
+            let total_rows = ((tw.m / 16) * (tw.n / 16) * 16) as usize;
+            self.go(cls, "k_trellis_wdec_fp16", kv_ptr, &wd, (total_rows.div_ceil(256), 1, 1), 256);
+
+            let gm = TrellisGemmF16Args {
+                wd_ptr: tr.scratch.wd_ptr,
+                xr_ptr: tr.scratch.xr_ptr,
+                z_ptr: tr.scratch.z_ptr,
+                m: tw.m,
+                n: tw.n,
+                t: t as u32,
+                pad0: 0,
+            };
+            self.go(
+                cls,
+                "k_trellis_gemm_f16",
+                kv_ptr,
+                &gm,
+                ((tw.m as usize).div_ceil(64), t.div_ceil(64), 1),
+                256,
+            );
+        } else {
+            let mm = TrellisMmArgs {
+                codes_off: tw.codes_off,
+                desc_off: tw.desc_off,
+                gamma_off: tw.gamma_off,
+                lut_off: tr.lut_off,
+                rbs_off: tw.rbs_off,
+                xr_ptr: tr.scratch.xr_ptr,
+                z_ptr: tr.scratch.z_ptr,
+                m: tw.m,
+                n: tw.n,
+                n_part: 1,
+                rbs_g: tw.rbs_g,
+                mode: if t == 1 { 0 } else { 2 },
+                n_tok: t as u32,
+                ..Default::default()
+            };
+            let mb = (tw.m / 16) as usize;
+            let gx = if t == 1 { mb.div_ceil(2) } else { mb };
+            self.go(cls, "k_trellis_mm_dec", kv_ptr, &mm, (gx, 1, 1), 256);
+        }
+
+        let ro = TrellisRotOutArgs {
+            desc_off: tw.desc_off,
+            signs_off: tw.signs_off,
+            scale_off: tw.scale_off,
+            io_off: tw.io_off,
+            z_ptr: tr.scratch.z_ptr,
+            out_off,
+            ldo: tw.m,
+            m: tw.m,
+            n: tw.n,
+            n_part: 1,
+            rot_out: tw.rot_out,
+            mode: 0,
+            epi: 0,
+            ..Default::default()
+        };
+        self.go(cls, "k_trellis_rot_out", kv_ptr, &ro, (t, 1, 1), 256);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trellis_moe_dec(
+        &self,
+        tr: &TrellisModel,
+        kv_ptr: u64,
+        tl: &TrellisLayer,
+        l: &Layer,
+        x_off: u32,
+        sel_off: u32,
+        act_off: u32,
+        out_off: u32,
+        res_off: i32,
+        cs_off: u32,
+        ro_state: bool,
+    ) {
+        // Gate + Up (n_part=2, m=FF, n=E)
+        let gu = &tl.gu;
+        let ri_gu = TrellisRotInArgs {
+            desc_off: gu.desc_off,
+            signs_off: gu.signs_off,
+            io_off: gu.io_off,
+            xr_ptr: tr.scratch.xr_ptr,
+            x_off,
+            sel_off,
+            m: gu.m,
+            n: gu.n,
+            n_part: 2,
+            rot_in: gu.rot_in,
+            mode: 1,
+            gather: 0,
+            ..Default::default()
+        };
+        let gu_ri_gz = if gu.rot_in == 256 && gu.n % 256 == 0 { (gu.n / 256) as usize } else { 1 };
+        self.go(C_GU, "k_trellis_rot_in", kv_ptr, &ri_gu, (TOPK, 2, gu_ri_gz), 256);
+
+        let mm_gu = TrellisMmArgs {
+            codes_off: gu.codes_off,
+            desc_off: gu.desc_off,
+            gamma_off: gu.gamma_off,
+            lut_off: tr.lut_off,
+            rbs_off: u64::MAX,
+            xr_ptr: tr.scratch.xr_ptr,
+            z_ptr: tr.scratch.z_ptr,
+            sel_off,
+            m: gu.m,
+            n: gu.n,
+            n_part: 2,
+            mode: 1,
+            n_tok: 1,
+            ..Default::default()
+        };
+        let gu_items = ((gu.m / 16) as usize).div_ceil(2) * 2 * TOPK;
+        self.go(C_GU, "k_trellis_mm_moe_b1", kv_ptr, &mm_gu, (gu_items.max(1), 1, 1), 256);
+
+        let ro_gu = TrellisRotOutArgs {
+            desc_off: gu.desc_off,
+            signs_off: gu.signs_off,
+            scale_off: gu.scale_off,
+            io_off: gu.io_off,
+            z_ptr: tr.scratch.z_ptr,
+            out_off: act_off,
+            ldo: gu.m,
+            sel_off,
+            m: gu.m,
+            n: gu.n,
+            n_part: 2,
+            rot_out: gu.rot_out,
+            mode: 1,
+            beta: self.situ_beta,
+            lbeta: self.situ_lbeta,
+            ..Default::default()
+        };
+        self.go(C_GU, "k_trellis_rot_out", kv_ptr, &ro_gu, (TOPK, 1, 1), 256);
+
+        // Down (n_part=1, m=E, n=FF)
+        let dn = &tl.dn;
+        let ri_dn = TrellisRotInArgs {
+            desc_off: dn.desc_off,
+            signs_off: dn.signs_off,
+            io_off: dn.io_off,
+            xr_ptr: tr.scratch.xr_ptr,
+            x_off: act_off,
+            sel_off,
+            m: dn.m,
+            n: dn.n,
+            n_part: 1,
+            rot_in: dn.rot_in,
+            mode: 1,
+            gather: 1,
+            ..Default::default()
+        };
+        let dn_ri_gz = if dn.rot_in == 256 && dn.n % 256 == 0 { (dn.n / 256) as usize } else { 1 };
+        self.go(C_DOWN, "k_trellis_rot_in", kv_ptr, &ri_dn, (TOPK, 1, dn_ri_gz), 256);
+
+        let mm_dn = TrellisMmArgs {
+            codes_off: dn.codes_off,
+            desc_off: dn.desc_off,
+            gamma_off: dn.gamma_off,
+            lut_off: tr.lut_off,
+            rbs_off: u64::MAX,
+            xr_ptr: tr.scratch.xr_ptr,
+            z_ptr: tr.scratch.z_ptr,
+            sel_off,
+            m: dn.m,
+            n: dn.n,
+            n_part: 1,
+            mode: 1,
+            n_tok: 1,
+            ..Default::default()
+        };
+        let dn_items = ((dn.m / 16) as usize).div_ceil(2) * TOPK;
+        self.go(C_DOWN, "k_trellis_mm_moe_b1", kv_ptr, &mm_dn, (dn_items.max(1), 1, 1), 256);
+
+        let ro_dn = TrellisRotOutArgs {
+            desc_off: dn.desc_off,
+            signs_off: dn.signs_off,
+            scale_off: dn.scale_off,
+            io_off: dn.io_off,
+            z_ptr: tr.scratch.z_ptr,
+            sel_off,
+            m: dn.m,
+            n: dn.n,
+            n_part: 1,
+            rot_out: dn.rot_out,
+            mode: 2,
+            ..Default::default()
+        };
+        let dn_ro_gy = if dn.rot_out == 256 && dn.m % 256 == 0 { (dn.m / 256) as usize } else { 1 };
+        self.go(C_DOWN, "k_trellis_rot_out", kv_ptr, &ro_dn, (TOPK, dn_ro_gy, 1), 256);
+
+        let comb = TrellisCombArgs {
+            z_ptr: tr.scratch.z_ptr,
+            sel_off,
+            out_off,
+            res_off,
+            cs_off,
+            convw_off: l.ffn_post_conv,
+            mode: 0,
+            ro: ro_state as u32,
+            pad0: 0,
+        };
+        self.go(C_DOWN, "k_trellis_moe_comb_dec", kv_ptr, &comb, (E / 256, 1, 1), 256);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn trellis_moe_grouped(
+        &self,
+        tr: &TrellisModel,
+        kv_ptr: u64,
+        tl: &TrellisLayer,
+        x_off: u32,
+        perm_off: u32,
+        tiles_off: u32,
+        ntiles_off: u32,
+        act_off: u32,
+        yd_off: u32,
+        tile: usize,
+        max_tiles: usize,
+    ) {
+        assert!(tile <= 64, "k_trellis_mm_moe_prefill requires tile <= 64");
+        // Gate + Up (n_part=2, m=FF, n=E)
+        let gu = &tl.gu;
+        let ri_gu = TrellisRotInArgs {
+            desc_off: gu.desc_off,
+            signs_off: gu.signs_off,
+            io_off: gu.io_off,
+            xr_ptr: tr.scratch.xr_ptr,
+            x_off,
+            perm_off,
+            tiles_off,
+            ntiles_off,
+            m: gu.m,
+            n: gu.n,
+            n_part: 2,
+            rot_in: gu.rot_in,
+            mode: 2,
+            gather: 1,
+            ..Default::default()
+        };
+        self.go(C_GU, "k_trellis_rot_in", kv_ptr, &ri_gu, (tile, max_tiles, 2), 256);
+
+        let mm_gu = TrellisMmArgs {
+            codes_off: gu.codes_off,
+            desc_off: gu.desc_off,
+            gamma_off: gu.gamma_off,
+            lut_off: tr.lut_off,
+            rbs_off: u64::MAX,
+            xr_ptr: tr.scratch.xr_ptr,
+            z_ptr: tr.scratch.z_ptr,
+            tiles_off,
+            ntiles_off,
+            m: gu.m,
+            n: gu.n,
+            n_part: 2,
+            ..Default::default()
+        };
+        if tile >= 16 {
+            self.go(C_GU, "k_trellis_mm_moe_prefill", kv_ptr, &mm_gu, ((gu.m as usize).div_ceil(64), 2, max_tiles), 256);
+        } else {
+            self.go(C_GU, "k_trellis_mm_moe_simt", kv_ptr, &mm_gu, ((gu.m / 16) as usize, 2, max_tiles), 256);
+        }
+
+        let ro_gu = TrellisRotOutArgs {
+            desc_off: gu.desc_off,
+            signs_off: gu.signs_off,
+            scale_off: gu.scale_off,
+            io_off: gu.io_off,
+            z_ptr: tr.scratch.z_ptr,
+            out_off: act_off,
+            ldo: gu.m,
+            tiles_off,
+            ntiles_off,
+            m: gu.m,
+            n: gu.n,
+            n_part: 2,
+            rot_out: gu.rot_out,
+            mode: 3,
+            beta: self.situ_beta,
+            lbeta: self.situ_lbeta,
+            ..Default::default()
+        };
+        self.go(C_GU, "k_trellis_rot_out", kv_ptr, &ro_gu, (tile, max_tiles, 1), 256);
+
+        // Down (n_part=1, m=E, n=FF)
+        let dn = &tl.dn;
+        let ri_dn = TrellisRotInArgs {
+            desc_off: dn.desc_off,
+            signs_off: dn.signs_off,
+            io_off: dn.io_off,
+            xr_ptr: tr.scratch.xr_ptr,
+            x_off: act_off,
+            perm_off,
+            tiles_off,
+            ntiles_off,
+            m: dn.m,
+            n: dn.n,
+            n_part: 1,
+            rot_in: dn.rot_in,
+            mode: 2,
+            gather: 0,
+            ..Default::default()
+        };
+        self.go(C_DOWN, "k_trellis_rot_in", kv_ptr, &ri_dn, (tile, max_tiles, 1), 256);
+
+        let mm_dn = TrellisMmArgs {
+            codes_off: dn.codes_off,
+            desc_off: dn.desc_off,
+            gamma_off: dn.gamma_off,
+            lut_off: tr.lut_off,
+            rbs_off: u64::MAX,
+            xr_ptr: tr.scratch.xr_ptr,
+            z_ptr: tr.scratch.z_ptr,
+            tiles_off,
+            ntiles_off,
+            m: dn.m,
+            n: dn.n,
+            n_part: 1,
+            ..Default::default()
+        };
+        if tile >= 16 {
+            self.go(C_DOWN, "k_trellis_mm_moe_prefill", kv_ptr, &mm_dn, ((dn.m as usize).div_ceil(64), 1, max_tiles), 256);
+        } else {
+            self.go(C_DOWN, "k_trellis_mm_moe_simt", kv_ptr, &mm_dn, ((dn.m / 16) as usize, 1, max_tiles), 256);
+        }
+
+        let ro_dn = TrellisRotOutArgs {
+            desc_off: dn.desc_off,
+            signs_off: dn.signs_off,
+            scale_off: dn.scale_off,
+            io_off: dn.io_off,
+            z_ptr: tr.scratch.z_ptr,
+            out_off: yd_off,
+            ldo: dn.m,
+            tiles_off,
+            ntiles_off,
+            m: dn.m,
+            n: dn.n,
+            n_part: 1,
+            rot_out: dn.rot_out,
+            mode: 4,
+            ..Default::default()
+        };
+        self.go(C_DOWN, "k_trellis_rot_out", kv_ptr, &ro_dn, (tile, max_tiles, 1), 256);
+    }
+
+    fn trellis_head(&self, tr: &TrellisModel, x_off: u32, out_off: u32, ldo: u32, t: usize, out_to_kv: Option<u64>) {
+        let kv_ptr = out_to_kv.unwrap_or_else(|| self.kv_swa.borrow().ptr);
+        let mut row_base = 0u32;
+        for g in &tr.head.groups {
+            let ri = TrellisRotInArgs {
+                desc_off: g.desc_off,
+                signs_off: g.signs_off,
+                io_off: u64::MAX,
+                xr_ptr: tr.scratch.xr_ptr,
+                x_off,
+                m: g.m,
+                n: g.n,
+                n_part: 1,
+                rot_in: g.rot_in,
+                mode: 0,
+                ..Default::default()
+            };
+            self.go(C_LMHEAD, "k_trellis_rot_in", kv_ptr, &ri, (t, 1, 1), 256);
+
+            let mm = TrellisMmArgs {
+                codes_off: g.codes_off,
+                desc_off: g.desc_off,
+                gamma_off: g.gamma_off,
+                lut_off: tr.lut_off,
+                rbs_off: g.rbs_off,
+                xr_ptr: tr.scratch.xr_ptr,
+                z_ptr: tr.scratch.z_ptr,
+                m: g.m,
+                n: g.n,
+                n_part: 1,
+                rbs_g: g.rbs_g,
+                mode: if t == 1 { 4 } else { 2 },
+                n_tok: t as u32,
+                ..Default::default()
+            };
+            let mb = (g.m / 16) as usize;
+            if t == 1 {
+                let sm = (self.gpu.info.sm_count as usize).max(1);
+                let gx = mb.div_ceil(2).min(sm * 3).max(1);
+                self.go(C_LMHEAD, "k_trellis_mm_head_b1", kv_ptr, &mm, (gx, 1, 1), 256);
+            } else {
+                self.go(C_LMHEAD, "k_trellis_mm_dec", kv_ptr, &mm, (mb, 1, 1), 256);
+            }
+
+            let ro = TrellisRotOutArgs {
+                desc_off: g.desc_off,
+                signs_off: g.signs_off,
+                scale_off: g.scale_off,
+                io_off: u64::MAX,
+                head_rs_off: tr.head.rs_off,
+                z_ptr: tr.scratch.z_ptr,
+                dst_ptr: tr.scratch.head_tmp_ptr,
+                m: g.m,
+                n: g.n,
+                n_part: 1,
+                rot_out: 1,
+                mode: 7,
+                row_base,
+                ..Default::default()
+            };
+            self.go(C_LMHEAD, "k_trellis_rot_out", kv_ptr, &ro, ((g.m as usize).div_ceil(256), t, 1), 256);
+            row_base += g.m;
+        }
+
+        let ha = TrellisHeadArgs {
+            dense_off: tr.head.dense_off,
+            idx_off: tr.head.idx_off,
+            head_tmp_ptr: tr.scratch.head_tmp_ptr,
+            x_off,
+            out_off,
+            ldo,
+            n_trellis: tr.head.n_trellis,
+            n_dense: tr.head.n_dense,
+            n_vocab: self.n_vocab as u32,
+            out_to_kv: out_to_kv.is_some() as u32,
+            pad0: 0,
+        };
+        self.go(C_LMHEAD, "k_trellis_head_dense", kv_ptr, &ha, ((tr.head.n_dense as usize).max(1), t, 1), 128);
+        self.go(C_LMHEAD, "k_trellis_head_gather", kv_ptr, &ha, (self.n_vocab.div_ceil(256), t, 1), 256);
+    }
+
     fn mix(&self, cls: u32, jobs: &[MixJob]) {
         self.mix_t(cls, jobs, 1);
     }
@@ -4028,17 +5169,21 @@ impl Engine {
     fn encode_step_inner(&self, pos: usize, logits: bool, argmax: bool, graph_splits: Option<(usize, usize)>) {
         let ar = self.ar;
         let dyn_pos = graph_splits.is_some();
-        let ea = EmbedArgs {
-            emb_lo: self.tok_embd.off as u32,
-            emb_hi: (self.tok_embd.off >> 32) as u32,
-            row_bytes: self.tok_embd.row_bytes,
-            norm_off: self.tok_norm,
-            out0: Arena::vec(0),
-            out1: Arena::vec(0),
-            tok_index: if dyn_pos { u32::MAX } else { pos as u32 },
-            eps: self.eps,
-        };
-        self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (1, 1, 1), 256);
+        if let Some(tr) = &self.trellis {
+            self.trellis_embed(tr, Arena::vec(0), Arena::vec(0), pos as u32, if dyn_pos { 1 } else { 0 }, 1);
+        } else {
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32,
+                emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes,
+                norm_off: self.tok_norm,
+                out0: Arena::vec(0),
+                out1: Arena::vec(0),
+                tok_index: if dyn_pos { u32::MAX } else { pos as u32 },
+                eps: self.eps,
+            };
+            self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (1, 1, 1), 256);
+        }
 
         self.done.set(0);
         let mut va = VecAlloc { next: 1, n: N_VEC };
@@ -4086,7 +5231,11 @@ impl Engine {
                 est.push(e_cur);
                 let j = self.mix_job(&est, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
                 self.mix(C_OMIX, &[j]);
-                self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits_early)]);
+                if let Some(tr) = &self.trellis {
+                    self.trellis_head(tr, ar.fout, ar.logits_early, self.n_vocab_pad as u32, 1, None);
+                } else {
+                    self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits_early)]);
+                }
             }
         }
 
@@ -4099,7 +5248,11 @@ impl Engine {
             st.push(cur);
             let j = self.mix_job(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32]);
             self.mix(C_OMIX, &[j]);
-            self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            if let Some(tr) = &self.trellis {
+                self.trellis_head(tr, ar.fout, ar.logits, self.n_vocab_pad as u32, 1, None);
+            } else {
+                self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            }
 
             // Static GPU-side LoopCD blend when greedy (keeps greedy decode 100% GPU-pipelined!)
             if do_loopcd && !lcd.adaptive && argmax {
@@ -4209,19 +5362,36 @@ impl Engine {
         }
 
         // ---- QKV + gate + rel + sink (+ dynamic conv taps on full layers)
-        let mut segs = vec![
-            Self::seg(&l.wq, xin[0], ar.q),
-            Self::seg(&l.wgate, xin[0], ar.gate),
-            Self::seg(&l.wrel, xin[0], ar.rel),
-            Self::seg(&l.wsink, xin[0], ar.sink),
-            Self::seg(&l.wk, xin[1], ar.k),
-            Self::seg(&l.wv, xin[2], ar.v),
-        ];
-        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
-            segs.push(Self::seg(kp, xin[1], ar.kdyn));
-            segs.push(Self::seg(vp, xin[2], ar.vdyn));
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            let mut ops: Vec<(&TrellisWeight, u32, u32)> = vec![
+                (&tl.wq, xin[0], ar.q),
+                (&tl.wgate, xin[0], ar.gate),
+                (&tl.wrel, xin[0], ar.rel),
+                (&tl.wk, xin[1], ar.k),
+                (&tl.wv, xin[2], ar.v),
+            ];
+            if let (Some(kp), Some(vp)) = (&tl.kconvp, &tl.vconvp) {
+                ops.push((kp, xin[1], ar.kdyn));
+                ops.push((vp, xin[2], ar.vdyn));
+            }
+            self.trellis_qkv_dec_grp(tr, &ops);
+            self.mv(C_QKV, &[Self::seg_pb(tl.wsink_pb, NH as u32, E as u32, xin[0], ar.sink)]);
+        } else {
+            let mut segs = vec![
+                Self::seg(&l.wq, xin[0], ar.q),
+                Self::seg(&l.wgate, xin[0], ar.gate),
+                Self::seg(&l.wrel, xin[0], ar.rel),
+                Self::seg(&l.wsink, xin[0], ar.sink),
+                Self::seg(&l.wk, xin[1], ar.k),
+                Self::seg(&l.wv, xin[2], ar.v),
+            ];
+            if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
+                segs.push(Self::seg(kp, xin[1], ar.kdyn));
+                segs.push(Self::seg(vp, xin[2], ar.vdyn));
+            }
+            self.mv(C_QKV, &segs);
         }
-        self.mv(C_QKV, &segs);
 
         // ---- Flash-Decoding split-K attention + combine (or Sparse KvPageWht2 on full layers >= 9K)
         let (kb, vb, kcap) = self.kv_slot(slot);
@@ -4700,12 +5870,20 @@ impl Engine {
         live.push(cur);
         live.extend_from_slice(pinned);
         let mid = va.alloc(&live);
-        let mut so = Self::seg(&l.wo, ar.attn_g, Arena::vec(mid));
-        so.epi = if ro_state { 2 } else { 1 };
-        so.res_off = if block_start { -1 } else { Arena::vec(cur) as i32 };
-        so.cs_off = cs_slot + (2 * NKV * HD * 3) as u32;
-        so.convw_off = l.attn_post_conv;
-        self.mv(C_WO, &[so]);
+        let wo_epi = if ro_state { 2 } else { 1 };
+        let wo_res = if block_start { -1 } else { Arena::vec(cur) as i32 };
+        let wo_cs = cs_slot + (2 * NKV * HD * 3) as u32;
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            self.trellis_dense_dec(tr, C_WO, &tl.wo, ar.attn_g, Arena::vec(mid), wo_epi, wo_res, wo_cs, l.attn_post_conv);
+        } else {
+            let mut so = Self::seg(&l.wo, ar.attn_g, Arena::vec(mid));
+            so.epi = wo_epi;
+            so.res_off = wo_res;
+            so.cs_off = wo_cs;
+            so.convw_off = l.attn_post_conv;
+            self.mv(C_WO, &[so]);
+        }
         if block_start {
             blocks.push(cur);
         }
@@ -4775,8 +5953,25 @@ impl Engine {
             pad: [ro_state as u32, 0, 0],
         };
         self.go(C_TOPK, "k_topk", kv_ptr, &ma, (1, 1, 1), 32);
-        self.go(C_GU, "k_moe_gu", kv_ptr, &ma, (FF / 4, TOPK, 1), 128);
-        self.go(C_DOWN, "k_moe_down", kv_ptr, &ma, (E / 4, 1, 1), 128);
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            self.trellis_moe_dec(
+                tr,
+                kv_ptr,
+                tl,
+                l,
+                x_off,
+                sel,
+                ar.act,
+                Arena::vec(out),
+                Arena::vec(mid) as i32,
+                cs_slot + ((2 * NKV * HD + E) * 3) as u32,
+                ro_state,
+            );
+        } else {
+            self.go(C_GU, "k_moe_gu", kv_ptr, &ma, (FF / 4, TOPK, 1), 128);
+            self.go(C_DOWN, "k_moe_down", kv_ptr, &ma, (E / 4, 1, 1), 128);
+        }
 
         if !ro_state {
             self.last_out.set(out);
@@ -4899,17 +6094,21 @@ impl Engine {
         let _ = pfx_len;
         assert!(t <= self.ba.get().cap, "batch arena not allocated");
         let b = self.ba.get();
-        let ea = EmbedArgs {
-            emb_lo: self.tok_embd.off as u32,
-            emb_hi: (self.tok_embd.off >> 32) as u32,
-            row_bytes: self.tok_embd.row_bytes,
-            norm_off: self.tok_norm,
-            out0: b.vec(0),
-            out1: b.vec(0),
-            tok_index: p0 as u32,
-            eps: self.eps,
-        };
-        self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (t, 1, 1), 256);
+        if let Some(tr) = &self.trellis {
+            self.trellis_embed(tr, b.vec(0), b.vec(0), p0 as u32, 0, t);
+        } else {
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32,
+                emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes,
+                norm_off: self.tok_norm,
+                out0: b.vec(0),
+                out1: b.vec(0),
+                tok_index: p0 as u32,
+                eps: self.eps,
+            };
+            self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (t, 1, 1), 256);
+        }
 
         let mut va = VecAlloc { next: 1, n: B_NVEC };
         let mut blocks: Vec<usize> = Vec::new();
@@ -4955,7 +6154,11 @@ impl Engine {
             st.push(b.vec(cur) + last);
             let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ar.fout], &[self.output_norm as i32], 0);
             self.mix(C_OMIX, &[j]);
-            self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            if let Some(tr) = &self.trellis {
+                self.trellis_head(tr, ar.fout, ar.logits, self.n_vocab_pad as u32, 1, None);
+            } else {
+                self.mv(C_LMHEAD, &[Self::seg(&self.output, ar.fout, ar.logits)]);
+            }
             if argmax {
                 let nparts = 128u32;
                 let am = ArgmaxArgs {
@@ -5032,19 +6235,46 @@ impl Engine {
         }
 
         // ---- QKV projections
-        let mut segs = vec![
-            Self::gseg(&l.wq, xin[0], b.q),
-            Self::gseg(&l.wgate, xin[0], b.gate),
-            Self::gseg(&l.wrel, xin[0], b.rel),
-            Self::gseg(&l.wsink, xin[0], b.sink),
-            Self::gseg(&l.wk, xin[1], b.k),
-            Self::gseg(&l.wv, xin[2], b.v),
-        ];
-        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
-            segs.push(Self::gseg(kp, xin[1], b.kdyn));
-            segs.push(Self::gseg(vp, xin[2], b.vdyn));
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            self.trellis_dense_multi(tr, C_QKV, &tl.wq, xin[0], b.q, t, true);
+            self.trellis_dense_multi(tr, C_QKV, &tl.wgate, xin[0], b.gate, t, true);
+            self.trellis_dense_multi(tr, C_QKV, &tl.wrel, xin[0], b.rel, t, true);
+            let sink_seg = GSeg {
+                w_lo: tl.wsink_pb,
+                w_hi: 0,
+                row_bytes: (E * 2) as u32,
+                wtype: T_BF16,
+                nrows: NH as u32,
+                k: E as u32,
+                in_off: xin[0],
+                out_off: b.sink,
+                ldo: NH as u32,
+                wsrc: 1,
+                ..Default::default()
+            };
+            self.gemm(C_QKV, &[sink_seg], t);
+            self.trellis_dense_multi(tr, C_QKV, &tl.wk, xin[1], b.k, t, true);
+            self.trellis_dense_multi(tr, C_QKV, &tl.wv, xin[2], b.v, t, true);
+            if let (Some(kp), Some(vp)) = (&tl.kconvp, &tl.vconvp) {
+                self.trellis_dense_multi(tr, C_QKV, kp, xin[1], b.kdyn, t, false);
+                self.trellis_dense_multi(tr, C_QKV, vp, xin[2], b.vdyn, t, false);
+            }
+        } else {
+            let mut segs = vec![
+                Self::gseg(&l.wq, xin[0], b.q),
+                Self::gseg(&l.wgate, xin[0], b.gate),
+                Self::gseg(&l.wrel, xin[0], b.rel),
+                Self::gseg(&l.wsink, xin[0], b.sink),
+                Self::gseg(&l.wk, xin[1], b.k),
+                Self::gseg(&l.wv, xin[2], b.v),
+            ];
+            if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
+                segs.push(Self::gseg(kp, xin[1], b.kdyn));
+                segs.push(Self::gseg(vp, xin[2], b.vdyn));
+            }
+            self.gemm(C_QKV, &segs, t);
         }
-        self.gemm(C_QKV, &segs, t);
 
         // ---- KV prep + sliding-window scratch sync (supports zero-copy SharedPrefix cascade!)
         let (kb, vb, kcap) = self.kv_slot(slot);
@@ -5422,7 +6652,12 @@ impl Engine {
         }
 
         // ---- Output projection + post-conv + residual
-        self.gemm(C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            self.trellis_dense_multi(tr, C_WO, &tl.wo, b.attn_g, b.wo_y, t, true);
+        } else {
+            self.gemm(C_WO, &[Self::gseg(&l.wo, b.attn_g, b.wo_y)], t);
+        }
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone();
         live.push(cur);
@@ -5491,51 +6726,56 @@ impl Engine {
         self.go(C_TOPK, "k_moe_route", kv_ptr, &ra, (1, 1, 1), 1024);
 
         let max_tiles = (t * TOPK).div_ceil(tile) + NEXP;
-        let gu = MoeGemmArgs {
-            w_lo: l.gu.off as u32,
-            w_hi: (l.gu.off >> 32) as u32,
-            expert_bytes: l.gu.expert_bytes as u32,
-            row_bytes: l.gu.row_bytes,
-            wtype: l.gu.ty,
-            nrows: (2 * FF) as u32,
-            k: es,
-            x_off: x,
-            gather: 1,
-            perm_off: b.perm,
-            tiles_off: b.tiles,
-            ntiles_off: b.ntiles,
-            out_off: b.act,
-            ldo: FF as u32,
-            situ: 1,
-            pad: 0,
-            beta: self.situ_beta,
-            lbeta: self.situ_lbeta,
-            pad2: [0.0; 2],
-        };
-        self.go(C_GU, "k_moe_gemm", kv_ptr, &gu, (FF / 32, max_tiles, 1), 256);
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            self.trellis_moe_grouped(tr, kv_ptr, tl, x, b.perm, b.tiles, b.ntiles, b.act, b.yd, tile, max_tiles);
+        } else {
+            let gu = MoeGemmArgs {
+                w_lo: l.gu.off as u32,
+                w_hi: (l.gu.off >> 32) as u32,
+                expert_bytes: l.gu.expert_bytes as u32,
+                row_bytes: l.gu.row_bytes,
+                wtype: l.gu.ty,
+                nrows: (2 * FF) as u32,
+                k: es,
+                x_off: x,
+                gather: 1,
+                perm_off: b.perm,
+                tiles_off: b.tiles,
+                ntiles_off: b.ntiles,
+                out_off: b.act,
+                ldo: FF as u32,
+                situ: 1,
+                pad: 0,
+                beta: self.situ_beta,
+                lbeta: self.situ_lbeta,
+                pad2: [0.0; 2],
+            };
+            self.go(C_GU, "k_moe_gemm", kv_ptr, &gu, (FF / 32, max_tiles, 1), 256);
 
-        let dn = MoeGemmArgs {
-            w_lo: l.dn.off as u32,
-            w_hi: (l.dn.off >> 32) as u32,
-            expert_bytes: l.dn.expert_bytes as u32,
-            row_bytes: l.dn.row_bytes,
-            wtype: l.dn.ty,
-            nrows: es,
-            k: FF as u32,
-            x_off: b.act,
-            gather: 0,
-            perm_off: b.perm,
-            tiles_off: b.tiles,
-            ntiles_off: b.ntiles,
-            out_off: b.yd,
-            ldo: es,
-            situ: 0,
-            pad: 0,
-            beta: 0.0,
-            lbeta: 0.0,
-            pad2: [0.0; 2],
-        };
-        self.go(C_DOWN, "k_moe_gemm", kv_ptr, &dn, (E / 64, max_tiles, 1), 256);
+            let dn = MoeGemmArgs {
+                w_lo: l.dn.off as u32,
+                w_hi: (l.dn.off >> 32) as u32,
+                expert_bytes: l.dn.expert_bytes as u32,
+                row_bytes: l.dn.row_bytes,
+                wtype: l.dn.ty,
+                nrows: es,
+                k: FF as u32,
+                x_off: b.act,
+                gather: 0,
+                perm_off: b.perm,
+                tiles_off: b.tiles,
+                ntiles_off: b.ntiles,
+                out_off: b.yd,
+                ldo: es,
+                situ: 0,
+                pad: 0,
+                beta: 0.0,
+                lbeta: 0.0,
+                pad2: [0.0; 2],
+            };
+            self.go(C_DOWN, "k_moe_gemm", kv_ptr, &dn, (E / 64, max_tiles, 1), 256);
+        }
 
         let ca = MoeCombArgs { yd_off: b.yd, inv_off: b.inv, sel_off: b.sel, out_off: b.ffn_y };
         self.go(C_DOWN, "k_moe_comb_b", kv_ptr, &ca, (E / 256, t, 1), 256);
@@ -5728,17 +6968,21 @@ impl Engine {
         let encode_batch_body = || {
             // 3. Embed all B tokens simultaneously
             let ba = self.ba.get();
-            let ea = EmbedArgs {
-                emb_lo: self.tok_embd.off as u32,
-                emb_hi: (self.tok_embd.off >> 32) as u32,
-                row_bytes: self.tok_embd.row_bytes,
-                norm_off: self.tok_norm,
-                out0: ba.vec(0),
-                out1: ba.vec(0),
-                tok_index: 0,
-                eps: self.eps,
-            };
-            self.go(C_EMBED, "k_embed_lanes", self.kv_swa.borrow().ptr, &ea, (b, 1, 1), 256);
+            if let Some(tr) = &self.trellis {
+                self.trellis_embed(tr, ba.vec(0), ba.vec(0), 0, 2, b);
+            } else {
+                let ea = EmbedArgs {
+                    emb_lo: self.tok_embd.off as u32,
+                    emb_hi: (self.tok_embd.off >> 32) as u32,
+                    row_bytes: self.tok_embd.row_bytes,
+                    norm_off: self.tok_norm,
+                    out0: ba.vec(0),
+                    out1: ba.vec(0),
+                    tok_index: 0,
+                    eps: self.eps,
+                };
+                self.go(C_EMBED, "k_embed_lanes", self.kv_swa.borrow().ptr, &ea, (b, 1, 1), 256);
+            }
 
             // 4. 48 virtual looped transformer layers
             let mut va = VecAlloc { next: 1, n: B_NVEC };
@@ -5779,7 +7023,11 @@ impl Engine {
             st.push(ba.vec(cur));
             let j = self.mix_job_off(&st, self.output_res_query as i32, 1, &[ba.fin], &[self.output_norm as i32], E as u32);
             self.mix_t(C_OMIX, &[j], b);
-            self.mv_b(C_LMHEAD, &[Self::gseg(&self.output, ba.fin, 0)], b, Some(blogits_ptr));
+            if let Some(tr) = &self.trellis {
+                self.trellis_head(tr, ba.fin, 0, self.n_vocab_pad as u32, b, Some(blogits_ptr));
+            } else {
+                self.mv_b(C_LMHEAD, &[Self::gseg(&self.output, ba.fin, 0)], b, Some(blogits_ptr));
+            }
 
             let nparts = 128u32;
             let am = ArgmaxArgs {
@@ -5938,19 +7186,46 @@ impl Engine {
         }
 
         // ---- QKV + gate + rel + sink (+ dynamic conv taps) — reads weights ONCE for all B lanes!
-        let mut segs = vec![
-            Self::gseg(&l.wq, xin[0], ba.q),
-            Self::gseg(&l.wgate, xin[0], ba.gate),
-            Self::gseg(&l.wrel, xin[0], ba.rel),
-            Self::gseg(&l.wsink, xin[0], ba.sink),
-            Self::gseg(&l.wk, xin[1], ba.k),
-            Self::gseg(&l.wv, xin[2], ba.v),
-        ];
-        if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
-            segs.push(Self::gseg(kp, xin[1], ba.kdyn));
-            segs.push(Self::gseg(vp, xin[2], ba.vdyn));
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            self.trellis_dense_multi(tr, C_QKV, &tl.wq, xin[0], ba.q, b, false);
+            self.trellis_dense_multi(tr, C_QKV, &tl.wgate, xin[0], ba.gate, b, false);
+            self.trellis_dense_multi(tr, C_QKV, &tl.wrel, xin[0], ba.rel, b, false);
+            let sink_seg = GSeg {
+                w_lo: tl.wsink_pb,
+                w_hi: 0,
+                row_bytes: (E * 2) as u32,
+                wtype: T_BF16,
+                nrows: NH as u32,
+                k: E as u32,
+                in_off: xin[0],
+                out_off: ba.sink,
+                ldo: NH as u32,
+                wsrc: 1,
+                ..Default::default()
+            };
+            self.mv_b(C_QKV, &[sink_seg], b, None);
+            self.trellis_dense_multi(tr, C_QKV, &tl.wk, xin[1], ba.k, b, false);
+            self.trellis_dense_multi(tr, C_QKV, &tl.wv, xin[2], ba.v, b, false);
+            if let (Some(kp), Some(vp)) = (&tl.kconvp, &tl.vconvp) {
+                self.trellis_dense_multi(tr, C_QKV, kp, xin[1], ba.kdyn, b, false);
+                self.trellis_dense_multi(tr, C_QKV, vp, xin[2], ba.vdyn, b, false);
+            }
+        } else {
+            let mut segs = vec![
+                Self::gseg(&l.wq, xin[0], ba.q),
+                Self::gseg(&l.wgate, xin[0], ba.gate),
+                Self::gseg(&l.wrel, xin[0], ba.rel),
+                Self::gseg(&l.wsink, xin[0], ba.sink),
+                Self::gseg(&l.wk, xin[1], ba.k),
+                Self::gseg(&l.wv, xin[2], ba.v),
+            ];
+            if let (Some(kp), Some(vp)) = (&l.kconvp, &l.vconvp) {
+                segs.push(Self::gseg(kp, xin[1], ba.kdyn));
+                segs.push(Self::gseg(vp, xin[2], ba.vdyn));
+            }
+            self.mv_b(C_QKV, &segs, b, None);
         }
-        self.mv_b(C_QKV, &segs, b, None);
 
         // ---- Multi-lane Flash-Decoding split-K attention (zero KV copies, FP16/KV8/KV4)
         let (is_swa, slot_idx) = self.slot_kind[slot];
@@ -5991,7 +7266,12 @@ impl Engine {
         self.go(C_COMB, "k_attn_combine_lanes", kv_dummy, &ca, (NH, b, 1), 128);
 
         // ---- Output projection + per-lane post-conv + residual
-        self.mv_b(C_WO, &[Self::gseg(&l.wo, ba.attn_g, ba.wo_y)], b, None);
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            self.trellis_dense_multi(tr, C_WO, &tl.wo, ba.attn_g, ba.wo_y, b, false);
+        } else {
+            self.mv_b(C_WO, &[Self::gseg(&l.wo, ba.attn_g, ba.wo_y)], b, None);
+        }
         let block_start = ip % BLOCK == 0;
         let mut live: Vec<usize> = blocks.clone();
         live.push(cur);
@@ -6057,51 +7337,56 @@ impl Engine {
         self.go(C_TOPK, "k_moe_route", kv_dummy, &ra, (1, 1, 1), 1024);
 
         let max_tiles = b * TOPK;
-        let gu = MoeGemmArgs {
-            w_lo: l.gu.off as u32,
-            w_hi: (l.gu.off >> 32) as u32,
-            expert_bytes: l.gu.expert_bytes as u32,
-            row_bytes: l.gu.row_bytes,
-            wtype: l.gu.ty,
-            nrows: (2 * FF) as u32,
-            k: es,
-            x_off: x,
-            gather: 1,
-            perm_off: ba.perm,
-            tiles_off: ba.tiles,
-            ntiles_off: ba.ntiles,
-            out_off: ba.act,
-            ldo: FF as u32,
-            situ: 1,
-            pad: 0,
-            beta: self.situ_beta,
-            lbeta: self.situ_lbeta,
-            pad2: [0.0; 2],
-        };
-        self.go(C_GU, "k_moe_dir_gu_b", kv_dummy, &gu, (FF / 4, max_tiles, 1), 128);
+        if let Some(tr) = &self.trellis {
+            let tl = &tr.layers[ip];
+            self.trellis_moe_grouped(tr, kv_dummy, tl, x, ba.perm, ba.tiles, ba.ntiles, ba.act, ba.yd, 8, max_tiles);
+        } else {
+            let gu = MoeGemmArgs {
+                w_lo: l.gu.off as u32,
+                w_hi: (l.gu.off >> 32) as u32,
+                expert_bytes: l.gu.expert_bytes as u32,
+                row_bytes: l.gu.row_bytes,
+                wtype: l.gu.ty,
+                nrows: (2 * FF) as u32,
+                k: es,
+                x_off: x,
+                gather: 1,
+                perm_off: ba.perm,
+                tiles_off: ba.tiles,
+                ntiles_off: ba.ntiles,
+                out_off: ba.act,
+                ldo: FF as u32,
+                situ: 1,
+                pad: 0,
+                beta: self.situ_beta,
+                lbeta: self.situ_lbeta,
+                pad2: [0.0; 2],
+            };
+            self.go(C_GU, "k_moe_dir_gu_b", kv_dummy, &gu, (FF / 4, max_tiles, 1), 128);
 
-        let dn = MoeGemmArgs {
-            w_lo: l.dn.off as u32,
-            w_hi: (l.dn.off >> 32) as u32,
-            expert_bytes: l.dn.expert_bytes as u32,
-            row_bytes: l.dn.row_bytes,
-            wtype: l.dn.ty,
-            nrows: es,
-            k: FF as u32,
-            x_off: ba.act,
-            gather: 0,
-            perm_off: ba.perm,
-            tiles_off: ba.tiles,
-            ntiles_off: ba.ntiles,
-            out_off: ba.yd,
-            ldo: es,
-            situ: 0,
-            pad: 0,
-            beta: 0.0,
-            lbeta: 0.0,
-            pad2: [0.0; 2],
-        };
-        self.go(C_DOWN, "k_moe_dir_dn_b", kv_dummy, &dn, (E / 4, max_tiles, 1), 128);
+            let dn = MoeGemmArgs {
+                w_lo: l.dn.off as u32,
+                w_hi: (l.dn.off >> 32) as u32,
+                expert_bytes: l.dn.expert_bytes as u32,
+                row_bytes: l.dn.row_bytes,
+                wtype: l.dn.ty,
+                nrows: es,
+                k: FF as u32,
+                x_off: ba.act,
+                gather: 0,
+                perm_off: ba.perm,
+                tiles_off: ba.tiles,
+                ntiles_off: ba.ntiles,
+                out_off: ba.yd,
+                ldo: es,
+                situ: 0,
+                pad: 0,
+                beta: 0.0,
+                lbeta: 0.0,
+                pad2: [0.0; 2],
+            };
+            self.go(C_DOWN, "k_moe_dir_dn_b", kv_dummy, &dn, (E / 4, max_tiles, 1), 128);
+        }
 
         let mca = MoeCombArgs { yd_off: ba.yd, inv_off: ba.inv, sel_off: ba.sel, out_off: ba.ffn_y };
         self.go(C_DOWN, "k_moe_comb_b", kv_dummy, &mca, (E / 256, b, 1), 256);
@@ -6181,6 +7466,16 @@ mod tests {
         assert_eq!(size_of::<SlabGatherArgs>(), 48);
         assert_eq!(size_of::<SparseAttnPagedArgs>(), 128);
         assert_eq!(size_of::<SparseChunkAttnPagedArgs>(), 136);
+        assert_eq!(size_of::<TrellisEmbedArgs>(), 72);
+        assert_eq!(size_of::<TrellisRotInArgs>(), 80);
+        assert_eq!(size_of::<TrellisMmArgs>(), 96);
+        assert_eq!(size_of::<TrellisWdecArgs>(), 64);
+        assert_eq!(size_of::<TrellisGemmF16Args>(), 40);
+        assert_eq!(size_of::<TrellisRotOutArgs>(), 128);
+        assert_eq!(size_of::<TrellisCombArgs>(), 40);
+        assert_eq!(size_of::<TrellisHeadArgs>(), 56);
+        assert_eq!(size_of::<TrellisGrpOp>(), 96);
+        assert_eq!(size_of::<TrellisGrpArgs>(), 16 + 8 * 96);
 
         // Max param payload (DevPtrs + MvArgs) must stay << 4096 bytes
         assert!(size_of::<DevPtrs>() + size_of::<MvArgs>() < 2048);

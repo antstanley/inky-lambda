@@ -1,0 +1,17 @@
+gpu,instance,model,cartridge_source,suite,mode,slab_pages,leaders,centroids,far_v_u3,qa_pass,qa_total,route_hit,route_total,avg_ctx_k,peak_kv_idx_mib,peak_total_vram_mib,avg_ttft_ms,full_hit_ttft_ms,avg_decode_tok_s,slab_hit_pct,notes
+L40S 48GB,g6e.4xlarge,Majorana-1,Q4_K_M (zero-repack),REG-20,bulk-dma,,8L,true,false,20,20,20,20,213.5,2598.7,,1227.3,200.1,76.9,,100% recall zero-repack cross-quant
+L40S 48GB,g6e.4xlarge,Majorana-1,Q4_K_M (zero-repack),REG-20,host-paged,256,8L,true,false,20,20,20,20,213.5,432.2,,1286.0,231.5,72.0,87.76,100% recall zero-repack HERO Stacked
+L40S 48GB,g6e.4xlarge,Majorana-1,Q4_K_M (zero-repack),Complex-30,bulk-dma,,8L,true,false,23,30,28,30,280.5,4048.0,,1733.5,,76.6,,Zero-repack cross-quant Bulk-DMA
+L40S 48GB,g6e.4xlarge,Majorana-1,Q4_K_M (zero-repack),Complex-30,host-paged,256,8L,true,false,25,30,28,30,280.5,458.4,,1764.7,,70.8,84.20,6/6 deep_body; 6/6 hub_credit; 6/6 adversarial
+L40S 48GB,g6e.4xlarge,Majorana-1S,Q4_K_M (zero-repack),REG-20,host-paged,256,8L,true,false,20,20,20,20,213.5,432.2,,1283.0,228.8,72.7,87.64,1.5 bpw model reading Q4_K_M cartridges at 100%
+L40S 48GB,g6e.4xlarge,Majorana-1S,Q4_K_M (zero-repack),Complex-30,host-paged,256,8L,true,false,24,30,28,30,280.5,458.4,,1765.3,,71.3,83.98,1.5 bpw model on Complex-30 zero-repack
+L40S 48GB,g6e.4xlarge,Majorana-1,Majorana-1 (native),REG-9 (4 chunks),host-paged,256,8L,true,false,9,9,9,9,187.8,432.2,,1015.2,232.1,73.0,90.47,+1.6% higher slab hit than cross-quant
+L40S 48GB,g6e.4xlarge,Majorana-1,Majorana-1 (native),Complex-6 (4 chunks),host-paged,256,8L,true,false,6,6,6,6,273.2,458.4,,1394.0,,70.8,85.55,Recovers C10_cc_longlora_65k (79.5%->85.0% slab hit)
+L4 24GB,g6.2xlarge,Majorana-1,Q4_K_M (zero-repack),Complex-30,bulk-dma,,8L,true,false,24,30,28,30,280.5,4045.7,11756,3402.8,,49.9,,Zero OOM on 24GB L4 (Q4_K_M OOMed on C04)
+L4 24GB,g6.2xlarge,Majorana-1,Q4_K_M (zero-repack),REG-20,host-paged,256,8L,true,false,20,20,20,20,213.5,429.9,6356,2237.9,407.7,48.5,87.92,+12.8% faster than Q4_K_M on L4 (43.0 tok/s)
+L4 24GB,g6.2xlarge,Majorana-1,Q4_K_M (zero-repack),Complex-30,host-paged,256,8L,true,false,27,30,28,30,280.5,456.2,6388,3548.3,,47.7,84.26,27/28 routed (96.4%)! +12.2% faster than Q4_K_M on L4
+L4 24GB,g6.2xlarge,Majorana-1S,Q4_K_M (zero-repack),REG-20,host-paged,128,4L-basin,false,true,20,20,20,20,213.5,239.4,5432,4006.4,611.0,50.0,74.08,5.30 GiB total VRAM for 16.74M tokens at 50.0 tok/s
+Tesla T4 16GB,g4dn.2xlarge,Majorana-1,Q4_K_M (zero-repack),REG-20,bulk-dma,,8L,true,false,20,20,20,20,213.5,2596.5,8403,2655.0,1098.0,29.8,,Bulk-DMA k=2 on 16GB T4 (impossible on 24GB with Q4_K_M)
+Tesla T4 16GB,g4dn.2xlarge,Majorana-1,Q4_K_M (zero-repack),REG-20,host-paged,256,8L,true,false,20,20,20,20,213.5,429.9,6267,3360.7,1126.2,28.6,87.93,6.12 GiB total VRAM for 16.74M tokens on 70W T4
+Tesla T4 16GB,g4dn.2xlarge,Majorana-1,Q4_K_M (zero-repack),Complex-30,host-paged,256,8L,true,false,27,30,28,30,280.5,456.2,6299,4777.5,,27.9,84.26,27/28 routed (96.4%) in 6.15 GiB total VRAM on 70W T4
+Tesla T4 16GB,g4dn.2xlarge,Majorana-1S,Q4_K_M (zero-repack),REG-20,host-paged,128,4L-basin,false,true,20,20,20,20,213.5,239.4,5351,5721.7,1690.2,29.5,74.08,5.23 GiB total VRAM floor for 16.74M tokens at 20/20!

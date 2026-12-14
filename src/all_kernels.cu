@@ -11,3 +11,4 @@
 #include "batch.cu"
 #include "sparse.cu"
 #include "emeans.cu"
+#include "trellis.cu"

@@ -1,0 +1,15 @@
+gpu,instance,vram_advertised_gib,cuda_total_gib,cuda_empty_free_gib,model,model_gib,config,workload,peak_nvidia_smi_mib,peak_nvidia_smi_gib,decode_tok_s,status,notes
+NVIDIA L4-6Q (1/4 L4 vGPU),g6f.2xlarge,6.00,5.78,4.725,Majorana-1S,4.67,kv4 c=4096 INK_CHUNK=64,short_run,,,0,OOM (-95 MiB),GRID vGPU + CUDA 13.0 reserves 1.058 GiB on bare cuCtxCreate_v2
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1S,4.67,kv4 c=2048 INK_CHUNK=32,bench_64,5061,4.94,36.60,PASS,SUB-5 GiB FLOOR for 26.07B model! Fits bare-metal 6GB GPUs
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1S,4.67,kv4 sparse 4L no-cent c=32768 INK_CHUNK=32,bench_64,5061,4.94,36.49,PASS,32K sparse capacity in 4.94 GiB peak VRAM
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1S,4.67,kv4 c=16384 INK_CHUNK=64,bench_64,5065,4.95,36.51,PASS,16K dense WHT-KV4 in 4.95 GiB peak VRAM
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1S,4.67,fp16 c=2048 INK_CHUNK=64,bench_64,5075,4.96,36.50,PASS,FP16 KV short context in 4.96 GiB peak VRAM
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1S,4.67,host-paged slab=128 far-v-u3 4L no-cent INK_CHUNK=32,Macro-RAG 16.74M REG-20 (20/20),5351,5.23,29.50,PASS,5.23 GiB TOTAL VRAM for 26B model + 16.74M live corpus!
+NVIDIA L4 (bare-metal passthrough),g6.2xlarge,22.49,22.04,21.84,Majorana-1S,4.67,host-paged slab=128 far-v-u3 4L no-cent INK_CHUNK=32,Macro-RAG 16.74M REG-20 (20/20),5432,5.30,50.00,PASS,5.30 GiB total VRAM on L4 at 50.0 tok/s (20/20 recall)
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1,5.32,kv4 c=2048 INK_CHUNK=64,bench_64,5733,5.60,35.82,PASS,1.716 bpw full Majorana-1 fits bare-metal 6GB GPUs!
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1,5.32,fp16 c=2048 INK_CHUNK=64,bench_64,5743,5.61,35.90,PASS,FP16 KV short context in 5.61 GiB
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1,5.32,host-paged slab=256 8L,Macro-RAG 16.74M REG-20 (20/20),6267,6.12,28.60,PASS,Fits 8GB consumer GPUs with ~1.7 GiB headroom
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1,5.32,host-paged slab=256 8L,Macro-RAG 16.74M Complex-30 (27/30),6299,6.15,27.90,PASS,27/30 Complex-30 in 6.15 GiB total VRAM
+NVIDIA L4 (bare-metal passthrough),g6.2xlarge,22.49,22.04,21.84,Majorana-1,5.32,host-paged slab=256 8L,Macro-RAG 16.74M Complex-30 (27/30),6388,6.24,47.70,PASS,27/30 Complex-30 on L4 in 6.24 GiB
+Tesla T4 (bare-metal passthrough),g4dn.2xlarge,15.00,14.56,14.46,Majorana-1,5.32,bulk-dma k=2 8L,Macro-RAG 16.74M REG-20 (20/20),8403,8.21,29.80,PASS,Bulk-DMA k=2 fits 12GB/16GB GPU (Q4_K_M OOMed on 24GB)
+NVIDIA L4 (bare-metal passthrough),g6.2xlarge,22.49,22.04,21.84,Majorana-1,5.32,bulk-dma k=2 8L,Macro-RAG 16.74M Complex-30 (24/30),11756,11.48,49.90,PASS,Peak 456K stitched Bulk-DMA in 11.48 GiB

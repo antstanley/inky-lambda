@@ -1,0 +1,54 @@
+gpu,instance,arch,engine,model,bpw,model_gib,workload,kv_mode,context_toks,lanes,vram_load_ms,prefill_tok_s,decode_tok_s,agg_decode_tok_s,kv_idx_mib,notes
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda (feat/majorana-1),Inkling-2-Mini-Q4_K_M,4.85,16.28,bench_short_128,fp16,150,1,1690.0,297.2,119.33,119.33,36,Zero-regression check vs main 119.57 tok/s
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda (feat/majorana-1),Inkling-2-Mini-Q4_K_M,4.85,16.28,bench_short_128,wht_kv4,150,1,1710.0,296.4,118.48,118.48,10,Zero-regression check vs main 118.99 tok/s
+L40S 48GB,g6e.4xlarge,sm_89,llama.cpp-mach (Stage 0),Majorana-1,1.716,5.32,llama_bench_pp512_tg128,fp16,512,1,,3056.1,118.49,118.49,,Baseline reference (2040 MHz -fa 1 -ngl 99)
+L40S 48GB,g6e.4xlarge,sm_89,llama.cpp-mach (Stage 0),Majorana-1,1.716,5.32,llama_bench_pp2048,fp16,2048,1,,2895.6,,,,Baseline reference
+L40S 48GB,g6e.4xlarge,sm_89,llama.cpp-mach (Stage 0),Majorana-1,1.716,5.32,llama_bench_d32768_tg64,fp16,32768,1,,,96.77,96.77,,FP16 KV at 32K
+L40S 48GB,g6e.4xlarge,sm_89,llama.cpp-mach (Stage 0),Majorana-1,1.716,5.32,llama_bench_d32768_tg64,q4_0,32768,1,,,101.01,101.01,,Q4_0 KV at 32K
+L40S 48GB,g6e.4xlarge,sm_89,llama.cpp-mach (Stage 0),Majorana-1S,1.500,4.67,llama_bench_pp512_tg128,fp16,512,1,,3057.5,119.37,119.37,,1.5 bpw baseline reference
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_short_128,fp16,150,1,842.6,189.5,94.14,94.14,36,Exact 32/32 raw greedy parity with llama.cpp-mach
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_short_128,int8,150,1,820.2,189.5,93.84,93.84,18,2.1x faster cold VRAM load than Q4_K_M
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_short_128,wht_kv4,150,1,815.5,189.0,93.62,93.62,10,WHT-KV4 short decode
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_short_128_loopcd,wht_kv4,150,1,823.2,188.8,82.02,82.02,10,LoopCD omega=0.5
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1S,1.500,4.67,bench_short_128,fp16,150,1,765.6,192.0,95.25,95.25,36,2.2x faster cold VRAM load than Q4_K_M
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1S,1.500,4.67,bench_short_128,wht_kv4,150,1,764.2,191.6,94.70,94.70,10,WHT-KV4 short decode
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1S,1.500,4.67,bench_short_128_loopcd,wht_kv4,150,1,767.0,191.8,82.91,82.91,10,LoopCD omega=0.5
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,prefill_512,wht_kv4,541,1,817.4,1242.9,89.56,89.56,32,Fused in-SMEM decode + WMMA MoE prefill (chunk=512)
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,prefill_2k,wht_kv4,2038,1,816.8,1673.7,85.51,85.51,61,FP16 KV: 1689.2 tok/s prefill / 86.14 tok/s decode
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,prefill_4k,wht_kv4,3685,1,820.7,1592.0,83.53,83.53,75,FP16 KV: 1606.7 tok/s prefill / 84.23 tok/s decode
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,prefill_8k,wht_kv4,8003,1,820.1,1611.9,79.75,79.75,113,FP16 KV: 1629.1 tok/s prefill / 80.58 tok/s decode
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,prefill_32k,wht_kv4,31851,1,824.2,1413.4,78.34,78.34,324,FP16 KV: 1445.0 tok/s prefill / 77.71 tok/s decode
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_1,wht_kv4,152,1,833.8,,86.13,86.13,,avg_ttft=124.2ms
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_2,wht_kv4,154,2,828.5,,44.30,88.60,,avg_ttft=195.0ms
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_4,wht_kv4,155,4,827.1,,29.86,119.44,,avg_ttft=330.0ms
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_8,wht_kv4,155,8,832.9,,21.81,174.44,,avg_ttft=589.9ms
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_16,wht_kv4,155,16,830.3,,14.39,230.19,,avg_ttft=1109.6ms
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1S,1.500,4.67,bench_lanes_16,wht_kv4,155,16,784.9,,14.54,232.70,,avg_ttft=1097.9ms
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,ikv_pack_43k,wht_kv4,43621,1,826.5,1262.2,,,408.4,43.6K codebase packed in 34.56s (408.4 MiB .ikv)
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,ikv_shared_prefix_1L,wht_kv4,43621,1,828.3,,50.25,50.25,408.2,Mounted in 255.4ms; avg_ttft=172.7ms
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,ikv_shared_prefix_4L,wht_kv4,43621,4,831.8,,25.37,101.48,408.2,Zero-copy shared prefix across 4 lanes; avg_ttft=440.5ms
+L40S 48GB,g6e.4xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,ikv_shared_prefix_8L,wht_kv4,43621,8,832.9,,17.31,138.48,408.2,Zero-copy shared prefix across 8 lanes; avg_ttft=783.8ms
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_short_128,fp16,150,1,805.8,102.4,59.72,59.72,36,+35% faster than Q4_K_M on L4 (300 GB/s DRAM + 48 MiB L2)
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_short_128,wht_kv4,150,1,811.7,101.9,59.77,59.77,10,Exact 32/32 raw greedy parity (61.22 tok/s raw)
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_short_128_loopcd,wht_kv4,150,1,807.4,101.6,50.52,50.52,10,LoopCD omega=0.5 on 72W L4
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1S,1.500,4.67,bench_short_128,wht_kv4,150,1,750.7,104.4,60.96,60.96,10,+43% faster than Q4_K_M Stacked on L4
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,prefill_2k,wht_kv4,2038,1,806.8,511.2,56.30,56.30,61,chunk=256 on L4 24GB
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,prefill_8k,wht_kv4,8003,1,807.8,496.8,53.39,53.39,113,chunk=256 on L4 24GB
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_1,wht_kv4,152,1,,,53.86,53.86,,avg_ttft=230.8ms
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_4,wht_kv4,155,4,,,16.91,67.63,,avg_ttft=611.1ms
+L4 24GB,g6.2xlarge,sm_89,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_8,wht_kv4,155,8,,,11.17,89.37,,avg_ttft=1113.6ms
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,bench_short_128,fp16,150,1,1310.0,35.7,35.82,35.82,36,Exact 32/32 raw greedy parity on Turing sm_75 (37.02 tok/s raw)
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,bench_short_128,int8,150,1,1310.0,35.7,35.58,35.58,18,70W T4 320 GB/s DRAM
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,bench_short_128,wht_kv4,150,1,1310.0,35.6,35.70,35.70,10,5.60 GiB total nvidia-smi VRAM (Q4_K_M impossible on 16GB)
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,bench_short_128_loopcd,wht_kv4,150,1,1310.0,35.5,30.37,30.37,10,LoopCD omega=0.5 on T4
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1S,1.500,4.67,bench_short_128,fp16,150,1,1200.0,36.5,36.33,36.33,36,4.96 GiB total nvidia-smi VRAM
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1S,1.500,4.67,bench_short_128,wht_kv4,150,1,1210.0,36.5,36.26,36.26,10,4.94 GiB total nvidia-smi VRAM (5061 MiB)
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1S,1.500,4.67,bench_short_128_loopcd,wht_kv4,150,1,1200.0,36.4,30.92,30.92,10,LoopCD omega=0.5 on T4
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,prefill_512,wht_kv4,541,1,1320.0,152.3,34.83,34.83,32,Turing WMMA Tensor Core MoE prefill
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,prefill_2k,wht_kv4,2038,1,1320.0,178.6,33.88,33.88,61,chunk=256 on T4
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,prefill_4k,wht_kv4,3685,1,1320.0,175.0,33.29,33.29,75,chunk=256 on T4
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,prefill_8k,wht_kv4,8003,1,1310.0,173.6,32.26,32.26,113,chunk=256 on T4
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_1,wht_kv4,152,1,,,29.90,29.90,,avg_ttft=664.4ms
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_2,wht_kv4,154,2,,,13.62,27.23,,avg_ttft=1031.8ms
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_4,wht_kv4,155,4,,,8.28,33.13,,avg_ttft=1734.5ms
+Tesla T4 16GB,g4dn.2xlarge,sm_75,inky-lambda,Majorana-1,1.716,5.32,bench_lanes_8,wht_kv4,155,8,,,5.25,42.03,,avg_ttft=3191.0ms
