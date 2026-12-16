@@ -402,6 +402,17 @@ pub fn partition_pages(
     surprisal_bits: Option<&[f32]>,
     spec: &Ikvc2Spec,
 ) -> Vec<PagePartition> {
+    partition_pages_ex(orig_toks, toks, tok_bytes, surprisal_bits, spec, None).0
+}
+
+pub fn partition_pages_ex(
+    orig_toks: usize,
+    toks: &[u32],
+    tok_bytes: Option<&[Vec<u8>]>,
+    surprisal_bits: Option<&[f32]>,
+    spec: &Ikvc2Spec,
+    override_cutoff: Option<f32>,
+) -> (Vec<PagePartition>, f32) {
     let page_toks = spec.page_toks.max(1);
     let n_pages = orig_toks.div_ceil(page_toks);
     let idf = if toks.len() == orig_toks {
@@ -489,17 +500,35 @@ pub fn partition_pages(
     let mut is_hi = vec![false; orig_toks];
     let mut page_hi_cnt = vec![0usize; n_pages];
     let mut chosen = 0usize;
-    for &(_, t) in &order {
-        if chosen >= target_hi {
-            break;
+    let mut cutoff_score = f32::INFINITY;
+    if let Some(cut) = override_cutoff {
+        // Exact full-corpus threshold equivalence for spliced pages (respects frozen `hard_cap` = 48).
+        cutoff_score = cut;
+        for &(sc, t) in &order {
+            if sc < cut {
+                break;
+            }
+            let p = t / page_toks;
+            if page_hi_cnt[p] >= hard_cap {
+                continue;
+            }
+            is_hi[t] = true;
+            page_hi_cnt[p] += 1;
         }
-        let p = t / page_toks;
-        if page_hi_cnt[p] >= hard_cap {
-            continue;
+    } else {
+        for &(sc, t) in &order {
+            if chosen >= target_hi {
+                break;
+            }
+            let p = t / page_toks;
+            if page_hi_cnt[p] >= hard_cap {
+                continue;
+            }
+            is_hi[t] = true;
+            page_hi_cnt[p] += 1;
+            cutoff_score = sc;
+            chosen += 1;
         }
-        is_hi[t] = true;
-        page_hi_cnt[p] += 1;
-        chosen += 1;
     }
 
     // 4. Materialize per-page sorted `hi_toks` and in-order `bg_clusters` (`1..=bg_merge`)
@@ -526,7 +555,7 @@ pub fn partition_pages(
             bg_clusters,
         });
     }
-    pages
+    (pages, cutoff_score)
 }
 
 /// Pack a `rank`-dim vector into 2-bit Lloyd-Max or 1-bit sign codes + FP16 RMS scale.
@@ -748,6 +777,7 @@ pub struct Ikvc2Cartridge {
     pub mean_q_scale_bg: f64,
     pub mean_v_gain_hi: f64,
     pub mean_v_gain_bg: f64,
+    pub salience_cutoff: f32,
 }
 
 impl Ikvc2Cartridge {
@@ -759,15 +789,16 @@ impl Ikvc2Cartridge {
         surprisal_bits: Option<&[f32]>,
         spec: Ikvc2Spec,
     ) -> Result<Self, String> {
-        Self::from_ikv_with_proj(cart, tok_bytes, surprisal_bits, spec, None)
+        Self::from_ikv_with_proj_and_cutoff(cart, tok_bytes, surprisal_bits, spec, None, None)
     }
 
-    pub fn from_ikv_with_proj(
+    pub fn from_ikv_with_proj_and_cutoff(
         cart: &IkvCartridge,
         tok_bytes: Option<&[Vec<u8>]>,
         surprisal_bits: Option<&[f32]>,
         spec: Ikvc2Spec,
         fixed_proj: Option<(&[f32], &[f32])>,
+        override_cutoff: Option<f32>,
     ) -> Result<Self, String> {
         if cart.header.kv_mode != KvMode::Kv4 {
             return Err("Ikvc2Cartridge::from_ikv requires a WHT-KV4 (.ikv --kv4) cartridge".into());
@@ -778,7 +809,14 @@ impl Ikvc2Cartridge {
         let n_streams = n_full * NKV;
         let rb = 68usize;
 
-        let partitions = partition_pages(orig_toks, &cart.toks, tok_bytes, surprisal_bits, &spec);
+        let (partitions, salience_cutoff) = partition_pages_ex(
+            orig_toks,
+            &cart.toks,
+            tok_bytes,
+            surprisal_bits,
+            &spec,
+            override_cutoff,
+        );
         let n_pages = partitions.len();
         let mut page_dir = Vec::with_capacity(n_pages);
         let mut hi_map: Vec<usize> = Vec::new();
@@ -1206,6 +1244,7 @@ impl Ikvc2Cartridge {
             mean_q_scale_bg: sum_q_bg / ns,
             mean_v_gain_hi: sum_v_hi / ns,
             mean_v_gain_bg: sum_v_bg / ns,
+            salience_cutoff,
         })
     }
 
@@ -1399,6 +1438,7 @@ impl Ikvc2Cartridge {
             mean_q_scale_bg: self.mean_q_scale_bg,
             mean_v_gain_hi: self.mean_v_gain_hi,
             mean_v_gain_bg: self.mean_v_gain_bg,
+            salience_cutoff: self.salience_cutoff,
         }
     }
 
@@ -1603,6 +1643,7 @@ impl Ikvc2Cartridge {
             mean_q_scale_bg: needle_cart.mean_q_scale_bg,
             mean_v_gain_hi: needle_cart.mean_v_gain_hi,
             mean_v_gain_bg: needle_cart.mean_v_gain_bg,
+            salience_cutoff: filler_cart.salience_cutoff,
         }
     }
 
@@ -1791,6 +1832,7 @@ impl Ikvc2Cartridge {
             mean_q_scale_bg: self.mean_q_scale_bg,
             mean_v_gain_hi: self.mean_v_gain_hi,
             mean_v_gain_bg: self.mean_v_gain_bg,
+            salience_cutoff: self.salience_cutoff,
         }
     }
 
@@ -2102,6 +2144,7 @@ impl Ikvc2Cartridge {
             mean_q_scale_bg: mean_q_bg,
             mean_v_gain_hi: mean_v_hi,
             mean_v_gain_bg: mean_v_bg,
+            salience_cutoff: 0.0,
         })
     }
 
@@ -2565,7 +2608,7 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
     let run_scale1m = suite == "all" || suite == "scale1m";
     let run_lanes = suite == "all" || suite == "lanes";
     let run_kl200 = suite == "kl200" || suite == "check3b";
-    let run_check3b = suite == "check3b";
+    let run_check3b = suite == "check3b" || suite == "check3b_niah";
 
     let eng = Engine::load_with(model_path, o.ctx, KvMode::Kv4);
     let tk = Tokenizer::load(&eng.g);
@@ -3426,6 +3469,22 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
             },
         )
         .unwrap();
+        let c2_kv4_comb = Ikvc2Cartridge::from_ikv(
+            &base_cart,
+            Some(&tok_bytes),
+            Some(&surprisal),
+            Ikvc2Spec {
+                hi_mode: Ikvc2HiMode::Wht128Kv4,
+                hi_max_per_page: o.hi_max_per_page,
+                salience_mode: SalienceMode::Combined,
+                build_sparse_idx: true,
+                sparse_leaders: o.sparse_leaders,
+                q_damp: o.q_damp,
+                sink_jensen: o.sink_jensen,
+                ..Default::default()
+            },
+        )
+        .unwrap();
         let c2_pca64 = if n_orig <= 300_000 {
             Some(
                 Ikvc2Cartridge::from_ikv(
@@ -3550,6 +3609,11 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
             eval_kl_arm("ikvc2_kv2_sparse_edited", "combined", true, true, c2_kv2_comb.sparse_leaders, c2_kv2_comb.hi_fraction * 100.0, c2_kv2_comb.global_bytes_per_tok(true), c2_kv2_comb.mean_q_scale_hi, c2_kv2_comb.mean_q_scale_bg, c2_kv2_comb.swa_len, &c2_kv2_comb.kv_swa, &c2_kv2_comb.cs);
             eng.clear_ikvc2();
 
+            // Arm 5b: IKVC2-KV4 frozen-edited (4-bit WHT on hi + 2-bit 8:1 on bg)
+            c2_kv4_comb.mount(&eng, true, false, 512).unwrap();
+            eval_kl_arm("ikvc2_kv4_edited", "combined", true, false, 0, c2_kv4_comb.hi_fraction * 100.0, c2_kv4_comb.global_bytes_per_tok(false), c2_kv4_comb.mean_q_scale_hi, c2_kv4_comb.mean_q_scale_bg, c2_kv4_comb.swa_len, &c2_kv4_comb.kv_swa, &c2_kv4_comb.cs);
+            eng.clear_ikvc2();
+
             // Arm 6 & 7: IKVC2-PCA64 unedited & frozen-edited (when <= 300K)
             if let Some(ref c2p) = c2_pca64 {
                 c2p.mount(&eng, false, false, 512).unwrap();
@@ -3611,9 +3675,18 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
                 eng.gpu.sync();
                 let ndl_ikv = eng.extract_ikv(8, 256, &ndl_toks, 0, 8, tr.trial_id.clone());
                 let ndl_tb = decode_cart_tok_bytes(&tk, &ndl_ikv.toks);
-                let ndl_surp = eng.compute_token_surprisal_1pass(&ndl_ikv.toks);
+                // Contextual 1-pass surprisal: prepend 256 real preceding corpus tokens so there is
+                // zero cold-start surprisal distortion on the first 64 tokens of `ndl_toks`!
+                let ctx_start = dst_tok0.saturating_sub(256);
+                let ctx_len = dst_tok0 - ctx_start;
+                let mut surp_in = Vec::with_capacity(ctx_len + 256);
+                surp_in.extend_from_slice(&base_cart.toks[ctx_start..dst_tok0]);
+                surp_in.extend_from_slice(&ndl_ikv.toks);
+                let full_surp = eng.compute_token_surprisal_1pass(&surp_in);
+                let ndl_surp = full_surp[ctx_len..ctx_len + 256].to_vec();
                 let mut qv = Vec::new();
-                qv.extend(tk.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>", true));
+                // Close raw BOS-stripped document stream cleanly before user turn (matches `run --ikv`)
+                qv.extend(tk.encode("<|end_message|><|message_system|><|content_text|>Thinking effort level: 0<|end_message|>", true));
                 qv.extend(tk.encode("<|message_user|><|content_text|>", true));
                 qv.extend(tk.encode(&tr.question, false));
                 qv.extend(tk.encode("<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>", true));
@@ -3623,6 +3696,25 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
 
             let n_trials = trials.len();
             let mut results_map: Vec<(&str, Vec<bool>, f64, f64, f64, f64, f64)> = Vec::new();
+
+            // Arm -1: No-cartridge prior floor (proves 0/15 parametric memorization of held-out tags!)
+            {
+                let mut hits = Vec::with_capacity(n_trials);
+                let mut sum_tps = 0.0f64;
+                for tr in &trials {
+                    let mut pq = Vec::new();
+                    pq.extend(tk.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>", true));
+                    pq.extend(tk.encode(&tr.question, false));
+                    pq.extend(tk.encode("<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>", true));
+                    eng.reset();
+                    eng.reserve(pq.len() + 64, true);
+                    let (ans, tps, _) = eval_prompt_over_mounted(&eng, &tk, 0, &pq, 24);
+                    hits.push(ans.contains(&tr.tag));
+                    sum_tps += tps;
+                }
+                eng.reset();
+                results_map.push(("no_cartridge_prior_floor", hits, 0.0, query_nvidia_smi_vram_mib(), sum_tps / n_trials as f64, 0.0, 0.0));
+            }
 
             // Arm 0: WHT-KV4 ceiling (when fits in VRAM, e.g. 256K or 1M without ballast)
             if n_orig <= 1_100_000 && crate::cuda::get_vram_cap_mib() == 0 {
@@ -3734,14 +3826,32 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
                 };
                 for (ti, tr) in trials.iter().enumerate() {
                     let (ref ndl_ikv, ref ndl_tb, ref ndl_surp, ref qv, dst_page) = trial_ndls[ti];
-                    let ndl_c2 = Ikvc2Cartridge::from_ikv_with_proj(
+                    // Use the EXACT global salience cutoff from `base_c2` for non-Random arms so the
+                    // spliced pages get the bit-identical `hi` mask that full-corpus packing produces
+                    // (while Random keeps equal 7.81% budget).
+                    let cut = if matches!(sal, SalienceMode::Random) {
+                        None
+                    } else {
+                        Some(base_c2.salience_cutoff)
+                    };
+                    let ndl_c2 = Ikvc2Cartridge::from_ikv_with_proj_and_cutoff(
                         ndl_ikv,
                         Some(ndl_tb),
                         Some(ndl_surp),
                         spec_ndl,
                         fixed_proj,
+                        cut,
                     )
                     .unwrap();
+                    if ti == 0 {
+                        println!(
+                            "  [CHECK3B-DIAG {arm_lbl:24}] base_cutoff={:.2} | needle_2pg_hi={} (pg0={}, pg1={}) / 256",
+                            base_c2.salience_cutoff,
+                            ndl_c2.total_hi,
+                            ndl_c2.page_dir[0].hi_cnt,
+                            ndl_c2.page_dir[1].hi_cnt
+                        );
+                    }
                     let spliced = base_c2.splice_pages(&ndl_c2, dst_page);
                     spliced.mount(&eng, edited, sp_on, 512).unwrap();
                     if ti == 0 {
@@ -3781,6 +3891,14 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
             let (h_sp, kv_sp, smi_sp, tps_sp, bpt_sp, hip_sp) =
                 run_ikvc2_15("ikvc2_kv2_sparse_edited", &c2_kv2_comb, SalienceMode::Combined, true, true);
             results_map.push(("ikvc2_kv2_sparse_edited", h_sp, kv_sp, smi_sp, tps_sp, bpt_sp, hip_sp));
+
+            let (h_k4, kv_k4, smi_k4, tps_k4, bpt_k4, hip_k4) =
+                run_ikvc2_15("ikvc2_kv4_edited", &c2_kv4_comb, SalienceMode::Combined, true, false);
+            results_map.push(("ikvc2_kv4_edited", h_k4, kv_k4, smi_k4, tps_k4, bpt_k4, hip_k4));
+
+            let (h_k4s, kv_k4s, smi_k4s, tps_k4s, bpt_k4s, hip_k4s) =
+                run_ikvc2_15("ikvc2_kv4_sparse_edited", &c2_kv4_comb, SalienceMode::Combined, true, true);
+            results_map.push(("ikvc2_kv4_sparse_edited", h_k4s, kv_k4s, smi_k4s, tps_k4s, bpt_k4s, hip_k4s));
 
             if let Some(ref c2p) = c2_pca64 {
                 let (h_pu, kv_pu, smi_pu, tps_pu, bpt_pu, hip_pu) =
