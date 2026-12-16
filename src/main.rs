@@ -7,6 +7,7 @@ mod emeans;
 mod engine;
 mod gguf;
 mod ikv;
+mod ikvc2;
 mod json;
 mod lambda;
 mod lanes;
@@ -59,6 +60,8 @@ commands:
   bench-compress    Phase A ilogs compression + drift + --ikv + --spec-unzip benchmark suite
   pack-ikvc         Phase B compress WHT-KV4 .ikv into direct-attention ultra-compressed .ikvc
   bench-ikvc        Phase B direct-compressed .ikvc + zero-SGD weight-space edit potato benchmark
+  pack-ikvc2        Frontier 1 Adaptive Salience-Split .ikv -> .ikvc2 packer (dual WSP + KvPageWht2)
+  bench-ikvc2       Frontier 1 Adaptive Salience-Split .ikvc2 full NIAH / Q&A / 1M / lanes benchmark
   ikv-stats         byte-level sub-stream Shannon entropy audit of a WHT-KV4 .ikv cartridge
   ikv-compress      zero-dep split-stream lossless .ikv -> .ikvz (IKVZ1) rANS compressor (BLAKE3)
   ikv-decompress    lossless .ikvz -> .ikv decompressor with strict BLAKE3-256 verification
@@ -129,7 +132,13 @@ options:
   --spec-unzip            enable speculative LZP/.ikv-copy draft unzipping in decompress
   --draft-k K             speculative draft window K=4..32 for --spec-unzip (default 16)
   --ikvc-preset P         direct-attention .ikvc preset: 2x|4x|4x-pca|5x|8x|8x-pca|16x|15x-pca
-  --csv-out PATH          append benchmark rows to CSV (bench-compress / bench-ikvc / tier3-eval)
+  --ikvc2 PATH            mount Adaptive Salience-Split .ikvc2 cartridge (run/bench-lanes/serve)
+  --ikvc2-mode M          IKVC2 high-salience stream mode: pca64|kv2|kv4 (default kv2)
+  --salience-mode M       IKVC2 salience partitioner: combined|lexical|surprisal|random (default combined)
+  --hi-max-per-page N     IKVC2 high-salience tokens per 128-tok page (default 10 = 7.81%)
+  --no-sparse-idx         omit embedded KvPageWht2 sparse cards during pack-ikvc2
+  --ikvc2-suite S         bench-ikvc2 suite: all|niah5|qa|scale1m|lanes (default all)
+  --csv-out PATH          append benchmark rows to CSV (bench-compress / bench-ikvc / bench-ikvc2 / tier3-eval)
   --niah-toks N           max scaled token context for potato VRAM ladder in bench-ikvc (default 1048576)
   --q-damp F              inverse-attenuation damping exponent for IKVC weight-space edit (default 0.65)
   --sink-jensen F         Jensen distortion sink shift for IKVC weight-space edit (default 0.0)
@@ -146,6 +155,7 @@ options:
 
 struct Opts {
     model: String,
+    model_set: bool,
     prompt: String,
     input_file: Option<String>,
     out_path: Option<String>,
@@ -195,6 +205,12 @@ struct Opts {
     spec_unzip: bool,
     draft_k: usize,
     ikvc_preset: String,
+    ikvc2_path: Option<String>,
+    ikvc2_mode: ikvc2::Ikvc2HiMode,
+    salience_mode: ikvc2::SalienceMode,
+    hi_max_per_page: usize,
+    build_sparse_idx: bool,
+    ikvc2_suite: String,
     csv_out: Option<String>,
     niah_toks: usize,
     q_damp: f32,
@@ -214,6 +230,7 @@ fn parse() -> (String, Opts) {
     let cmd = args.next().unwrap_or_else(|| "help".into());
     let mut o = Opts {
         model: DEFAULT_MODEL.into(),
+        model_set: false,
         prompt: "Write a haiku about the ocean.".into(),
         input_file: None,
         out_path: None,
@@ -263,6 +280,12 @@ fn parse() -> (String, Opts) {
         spec_unzip: false,
         draft_k: 16,
         ikvc_preset: "8x".into(),
+        ikvc2_path: None,
+        ikvc2_mode: ikvc2::Ikvc2HiMode::Wht128Kv2,
+        salience_mode: ikvc2::SalienceMode::Combined,
+        hi_max_per_page: 10,
+        build_sparse_idx: true,
+        ikvc2_suite: "all".into(),
         csv_out: None,
         niah_toks: 1_048_576,
         q_damp: 0.65,
@@ -284,7 +307,10 @@ fn parse() -> (String, Opts) {
             })
         };
         match a.as_str() {
-            "-m" | "--model" => o.model = v(),
+            "-m" | "--model" => {
+                o.model = v();
+                o.model_set = true;
+            }
             "-p" | "--prompt" => o.prompt = v(),
             "-f" | "--file" => {
                 let p = v();
@@ -298,6 +324,8 @@ fn parse() -> (String, Opts) {
                         | "bench-compress"
                         | "pack-ikvc"
                         | "bench-ikvc"
+                        | "pack-ikvc2"
+                        | "bench-ikvc2"
                 ) {
                     o.prompt = std::fs::read_to_string(&p).expect("read prompt file");
                 }
@@ -436,6 +464,25 @@ fn parse() -> (String, Opts) {
             "--spec-unzip" => o.spec_unzip = true,
             "--draft-k" => o.draft_k = v().parse::<usize>().unwrap().clamp(2, 32),
             "--ikvc-preset" => o.ikvc_preset = v(),
+            "--ikvc2" => {
+                o.ikvc2_path = Some(v());
+                engine::set_kv_mode(KvMode::Kv4);
+            }
+            "--ikvc2-mode" => {
+                o.ikvc2_mode = ikvc2::Ikvc2HiMode::parse(&v()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
+            }
+            "--salience-mode" => {
+                o.salience_mode = ikvc2::SalienceMode::parse(&v()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
+            }
+            "--hi-max-per-page" => o.hi_max_per_page = v().parse().unwrap(),
+            "--no-sparse-idx" => o.build_sparse_idx = false,
+            "--ikvc2-suite" => o.ikvc2_suite = v(),
             "--csv-out" => o.csv_out = Some(v()),
             "--niah-toks" => o.niah_toks = v().parse().unwrap(),
             "--q-damp" => o.q_damp = v().parse().unwrap(),
@@ -734,6 +781,40 @@ fn mount_ikvs_and_prefill_query(o: &Opts, sess: &mut Session<'_>, tk: &Tokenizer
 }
 
 fn run(o: &Opts) {
+    if let Some(ref ikvc2_path) = o.ikvc2_path {
+        let c2 = ikvc2::Ikvc2Cartridge::load(ikvc2_path)
+            .unwrap_or_else(|e| panic!("load --ikvc2 {ikvc2_path}: {e}"));
+        let need_ctx = (c2.orig_toks + o.n + 512).max(o.ctx).div_ceil(64) * 64;
+        let eng = Engine::load_with(&o.model, need_ctx, KvMode::Kv4);
+        eng.set_active_passes(o.loop_passes);
+        if o.sparse.enabled {
+            eng.set_sparse(o.sparse);
+        }
+        let tk = Tokenizer::load(&eng.g);
+        let use_sp = o.sparse.enabled && c2.sparse_sk.is_some();
+        c2.mount(&eng, true, use_sp, (o.n + 512).max(512))
+            .unwrap_or_else(|e| panic!("mount --ikvc2: {e}"));
+        let qtoks = if o.raw {
+            tk.encode(&o.prompt, true)
+        } else {
+            let mut v = tk.encode("<|message_user|><|content_text|>", true);
+            v.extend(tk.encode(&o.prompt, false));
+            v.extend(tk.encode("<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>", true));
+            v
+        };
+        let (ans, tps, _lg) = compress::eval_prompt_over_mounted(&eng, &tk, c2.orig_toks, &qtoks, o.n);
+        if !o.quiet {
+            println!("{ans}");
+        }
+        eprintln!(
+            "[inky-lambda] ikvc2={} ({}, {} tok, sparse={use_sp}) | kv={:.1} MiB | decode={tps:.2} tok/s",
+            ikvc2_path,
+            c2.hi_mode.name(),
+            c2.orig_toks,
+            eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0
+        );
+        return;
+    }
     let eng = Engine::load(&o.model, o.ctx);
     eng.set_active_passes(o.loop_passes);
     eng.loopcd.set(o.loopcd);
@@ -2577,7 +2658,7 @@ fn bench_lanes(o: &Opts) {
     let kv_mode = engine::get_kv_mode();
     let n_tokens = if o.n_set { o.n } else { 128 };
     let n_lanes = o.lanes;
-    let ikv_uri = o.ikvs.first().cloned();
+    let ikv_uri = o.ikvc2_path.clone().or_else(|| o.ikvs.first().cloned());
     let sched_cfg = lanes::SchedulerConfig {
         model_path: o.model.clone(),
         max_ctx: o.ctx,
@@ -2666,7 +2747,7 @@ fn bench_lanes(o: &Opts) {
 fn main() {
     let (cmd, o) = parse();
     let kv_mode = engine::get_kv_mode();
-    let first_ikv = o.ikvs.first().cloned();
+    let first_ikv = o.ikvc2_path.clone().or_else(|| o.ikvs.first().cloned());
     match cmd.as_str() {
         "info" => info(),
         "run" => run(&o),
@@ -2729,6 +2810,37 @@ fn main() {
                 "pack-ikvc" => compress::cmd_pack_ikvc(&co),
                 "bench-ikvc" => compress::cmd_bench_ikvc(&co),
                 _ => unreachable!(),
+            }
+        }
+        "pack-ikvc2" | "bench-ikvc2" => {
+            let leaders_u8 = match o.sparse.leaders {
+                SparseLeaderMode::Basin4 | SparseLeaderMode::CrossPass4 => 4u8,
+                SparseLeaderMode::Full8 => 8u8,
+            };
+            let co2 = ikvc2::Ikvc2CliOpts {
+                model: if cmd == "pack-ikvc2" && !o.model_set {
+                    None
+                } else {
+                    Some(o.model.clone())
+                },
+                ikv_path: o.ikvs.first().cloned(),
+                out_path: o.out_path.clone(),
+                ctx: o.ctx,
+                hi_mode: o.ikvc2_mode,
+                salience_mode: o.salience_mode,
+                hi_max_per_page: o.hi_max_per_page,
+                sparse_leaders: leaders_u8,
+                build_sparse_idx: o.build_sparse_idx,
+                q_damp: o.q_damp,
+                sink_jensen: o.sink_jensen,
+                csv_out: o.csv_out.clone(),
+                suite: o.ikvc2_suite.clone(),
+                niah_toks: o.niah_toks,
+            };
+            if cmd == "pack-ikvc2" {
+                ikvc2::cmd_pack_ikvc2(&co2);
+            } else {
+                ikvc2::cmd_bench_ikvc2(&co2);
             }
         }
         "ikv-stats" => {

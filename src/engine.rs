@@ -181,6 +181,10 @@ pub const SPARSE_KERNELS: &[&str] = &[
     "k_attn_sparse_wht2_paged",
     "k_attn_sparse_wht2_chunk_paged",
     "k_attn_ikvc",
+    "k_surprisal_batch",
+    "k_attn_ikvc_v2",
+    "k_attn_ikvc_v2_sparse",
+    "k_attn_ikvc_v2_lanes",
 ];
 
 pub const TRELLIS_KERNELS: &[&str] = &[
@@ -1407,6 +1411,7 @@ pub struct SharedPrefix {
     pub kv_full: Buf,
     pub kv_swa: Buf,
     pub cs: Buf,
+    pub ikvc2: Option<Ikvc2GpuState>,
     pub prefix_len: usize,
     pub swa_cap: usize,
     pub swa_len: usize,
@@ -1990,6 +1995,191 @@ impl IkvcGpuState {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct SurprisalBatchArgs {
+    logits_ptr: u64,
+    out_bits_ptr: u64,
+    n_vocab: u32,
+    stride: u32,
+    pos0: u32,
+    count: u32,
+    softcap: f32,
+    pad0: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Ikvc2AttnArgs {
+    hi_k_codes_ptr: u64,
+    hi_v_codes_ptr: u64,
+    hi_k_scales_ptr: u64,
+    hi_v_scales_ptr: u64,
+    bg_k_codes_ptr: u64,
+    bg_v_codes_ptr: u64,
+    bg_k_scales_ptr: u64,
+    bg_v_scales_ptr: u64,
+    bg_mult_ptr: u64,
+    edits_hi_ptr: u64,
+    edits_bg_ptr: u64,
+    proj_k_ptr: u64,
+    proj_v_ptr: u64,
+    pos: u32,
+    cap: u32,
+    slot_idx: u32,
+    orig_toks: u32,
+    total_hi: u32,
+    total_bg: u32,
+    hi_mode: u32,
+    bg_k_bits: u32,
+    bg_v_bits: u32,
+    nsplit: u32,
+    q_off: u32,
+    r_off: u32,
+    sink_off: u32,
+    part_off: u32,
+    relbias_w: u32,
+    flags: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Ikvc2SparseAttnArgs {
+    hi_k_codes_ptr: u64,
+    hi_v_codes_ptr: u64,
+    hi_k_scales_ptr: u64,
+    hi_v_scales_ptr: u64,
+    bg_k_codes_ptr: u64,
+    bg_v_codes_ptr: u64,
+    bg_k_scales_ptr: u64,
+    bg_v_scales_ptr: u64,
+    bg_mult_ptr: u64,
+    edits_hi_ptr: u64,
+    edits_bg_ptr: u64,
+    proj_k_ptr: u64,
+    proj_v_ptr: u64,
+    page_dir_ptr: u64,
+    mean_ptr: u64,
+    aux_ptr: u64,
+    pos: u32,
+    cap: u32,
+    slot_idx: u32,
+    orig_toks: u32,
+    total_hi: u32,
+    total_bg: u32,
+    hi_mode: u32,
+    bg_k_bits: u32,
+    bg_v_bits: u32,
+    nsplit: u32,
+    q_off: u32,
+    r_off: u32,
+    sink_off: u32,
+    part_off: u32,
+    relbias_w: u32,
+    flags: u32,
+    n_pages: u32,
+    mask_words: u32,
+    topk_off: u32,
+    topk_cnt_off: u32,
+    ret_mask_off: u32,
+    use_centroids: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Ikvc2LanesAttnArgs {
+    hi_k_codes_ptr: u64,
+    hi_v_codes_ptr: u64,
+    hi_k_scales_ptr: u64,
+    hi_v_scales_ptr: u64,
+    bg_k_codes_ptr: u64,
+    bg_v_codes_ptr: u64,
+    bg_k_scales_ptr: u64,
+    bg_v_scales_ptr: u64,
+    bg_mult_ptr: u64,
+    edits_hi_ptr: u64,
+    edits_bg_ptr: u64,
+    proj_k_ptr: u64,
+    proj_v_ptr: u64,
+    b: u32,
+    slot_idx: u32,
+    orig_toks: u32,
+    cs_off: u32,
+    total_hi: u32,
+    total_bg: u32,
+    hi_mode: u32,
+    bg_k_bits: u32,
+    bg_v_bits: u32,
+    nsplit: u32,
+    q_off: u32,
+    k_off: u32,
+    v_off: u32,
+    r_off: u32,
+    sink_off: u32,
+    part_off: u32,
+    kdyn_off: i32,
+    vdyn_off: i32,
+    kconv_w: u32,
+    vconv_w: u32,
+    qclip_w: u32,
+    relclip_w: u32,
+    relbias_w: u32,
+    pad0: u32,
+    log_alpha: f32,
+    log_floor: f32,
+}
+
+pub struct Ikvc2GpuState {
+    page_dir: Buf,
+    hi_k_codes: Buf,
+    hi_v_codes: Buf,
+    hi_k_scales: Option<Buf>,
+    hi_v_scales: Option<Buf>,
+    bg_k_codes: Buf,
+    bg_v_codes: Buf,
+    bg_k_scales: Buf,
+    bg_v_scales: Buf,
+    bg_mult: Buf,
+    edits_hi: Option<Buf>,
+    edits_bg: Option<Buf>,
+    proj_k: Option<Buf>,
+    proj_v: Option<Buf>,
+    sparse_sk: Option<Buf>,
+    sparse_mean: Option<Buf>,
+    sparse_leaders: SparseLeaderMode,
+    orig_toks: usize,
+    #[allow(dead_code)]
+    page_toks: usize,
+    n_pages: usize,
+    total_hi: usize,
+    total_bg: usize,
+    hi_mode: u8,
+    bg_k_bits: usize,
+    bg_v_bits: usize,
+    edit_gen: u64,
+}
+
+impl Ikvc2GpuState {
+    fn total_vram_bytes(&self) -> usize {
+        self.page_dir.len()
+            + self.hi_k_codes.len()
+            + self.hi_v_codes.len()
+            + self.hi_k_scales.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.hi_v_scales.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.bg_k_codes.len()
+            + self.bg_v_codes.len()
+            + self.bg_k_scales.len()
+            + self.bg_v_scales.len()
+            + self.bg_mult.len()
+            + self.edits_hi.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.edits_bg.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.proj_k.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.proj_v.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.sparse_sk.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.sparse_mean.as_ref().map(|b| b.len()).unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GraphKey {
     kv_swa_ptr: u64,
@@ -2027,6 +2217,9 @@ struct GraphKey {
     loopcd_adaptive: bool,
     ikvc_ptr: u64,
     ikvc_edit_gen: u64,
+    ikvc2_ptr: u64,
+    ikvc2_sparse: bool,
+    ikvc2_edit_gen: u64,
     active_passes: usize,
 }
 
@@ -2098,6 +2291,7 @@ pub struct Engine {
     sparse_ivf: RefCell<Option<LaneSparseIvf>>,
     host_paged: RefCell<Option<HostPagedState>>,
     ikvc: RefCell<Option<IkvcGpuState>>,
+    ikvc2: RefCell<Option<Ikvc2GpuState>>,
     det_simt_moe: Cell<bool>,
     shared_prefix: RefCell<Option<SharedPrefix>>,
     decode_graph: RefCell<Option<(GraphKey, CudaGraph)>>,
@@ -2638,6 +2832,7 @@ impl Engine {
             sparse_ivf: RefCell::new(None),
             host_paged: RefCell::new(None),
             ikvc: RefCell::new(None),
+            ikvc2: RefCell::new(None),
             det_simt_moe: Cell::new(false),
             shared_prefix: RefCell::new(None),
             decode_graph: RefCell::new(None),
@@ -2753,6 +2948,8 @@ impl Engine {
             hp.local_pos_base + local_cap
         } else if let Some(ref ikvc) = *self.ikvc.borrow() {
             ikvc.orig_toks + local_cap
+        } else if let Some(ref ikvc2) = *self.ikvc2.borrow() {
+            ikvc2.orig_toks + local_cap
         } else {
             local_cap
         }
@@ -2778,8 +2975,20 @@ impl Engine {
             .unwrap_or(0)
     }
 
+    pub fn ikvc2_vram_bytes(&self) -> usize {
+        self.ikvc2
+            .borrow()
+            .as_ref()
+            .map(|k| k.total_vram_bytes())
+            .unwrap_or(0)
+    }
+
     pub fn active_kv_and_index_vram_bytes(&self) -> usize {
-        self.kv_bytes() + self.sparse_bytes() + self.host_paged_vram_bytes() + self.ikvc_vram_bytes()
+        self.kv_bytes()
+            + self.sparse_bytes()
+            + self.host_paged_vram_bytes()
+            + self.ikvc_vram_bytes()
+            + self.ikvc2_vram_bytes()
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -2826,8 +3035,26 @@ impl Engine {
         self.shared_prefix
             .borrow()
             .as_ref()
-            .map(|p| p.kv_full.len() + p.kv_swa.len() + p.cs.len())
+            .map(|p| {
+                p.kv_full.len()
+                    + p.kv_swa.len()
+                    + p.cs.len()
+                    + p.ikvc2.as_ref().map(|k| k.total_vram_bytes()).unwrap_or(0)
+            })
             .unwrap_or(0)
+    }
+
+    pub fn shared_prefix_has_ikvc2(&self) -> bool {
+        self.shared_prefix
+            .borrow()
+            .as_ref()
+            .is_some_and(|p| p.ikvc2.is_some())
+    }
+
+    pub fn clear_shared_prefix(&self) {
+        self.gpu.sync();
+        self.batch_graphs.borrow_mut().clear();
+        self.shared_prefix.borrow_mut().take();
     }
 
     pub fn shared_prefix_bos_stripped(&self) -> u32 {
@@ -3780,7 +4007,12 @@ impl Engine {
             )
         };
         self.gpu.upload_at(&self.ctr, 192 * 4, bytes);
-        Some((pfx.prefix_len, pfx.kv_full.ptr))
+        let pfx_key_ptr = pfx
+            .ikvc2
+            .as_ref()
+            .map(|k| k.bg_k_codes.ptr)
+            .unwrap_or(pfx.kv_full.ptr);
+        Some((pfx.prefix_len, pfx_key_ptr))
     }
 
     /// Copy the mounted `SharedPrefix` conv state (3.66 MiB D2D, ~5 us) into `self.cs`.
@@ -4143,11 +4375,114 @@ impl Engine {
             kv_full,
             kv_swa,
             cs,
+            ikvc2: None,
             prefix_len,
             swa_cap: EXT,
             swa_len,
             bos_stripped: h.bos_stripped,
             label: h.label.clone(),
+        });
+        Ok(prefix_len)
+    }
+
+    /// Mount an `.ikvc2` cartridge ONCE into VRAM as an immutable zero-copy `SharedPrefix`,
+    /// serving up to `MAX_BATCH_LANES = 16` concurrent inference lanes with zero prefix duplication!
+    pub fn load_shared_prefix_ikvc2(
+        &self,
+        c2: &crate::ikvc2::Ikvc2Cartridge,
+        edited: bool,
+        label: &str,
+    ) -> Result<usize, String> {
+        if self.kv_mode != KvMode::Kv4 {
+            return Err("load_shared_prefix_ikvc2 requires --kv4 mode".into());
+        }
+        let prefix_len = c2.orig_toks;
+        if prefix_len + 64 >= self.max_ctx {
+            return Err(format!(
+                "shared ikvc2 prefix ({prefix_len} tok) leaves insufficient room inside max_ctx {}",
+                self.max_ctx
+            ));
+        }
+        let n_swa = self.slot_kind.iter().filter(|k| k.0).count();
+        let rb = self.kv_mode.row_bytes();
+        let swa_len = c2.swa_len;
+        let kv_swa = self.gpu.buffer_zeroed(n_swa * 2 * NKV * EXT * rb);
+        if swa_len > 0 && !c2.kv_swa.is_empty() {
+            let swa_tmp = self.gpu.buffer_with(&c2.kv_swa);
+            let sa = KvSliceArgs {
+                src_ptr: swa_tmp.ptr,
+                dst_ptr: kv_swa.ptr,
+                n_slots: n_swa as u32,
+                src_cap: swa_len as u32,
+                dst_cap: EXT as u32,
+                src_pos0: 0,
+                dst_pos0: (prefix_len - swa_len) as u32,
+                n_toks: swa_len as u32,
+                row_bytes: rb as u32,
+                src_ring: 0,
+                dst_ring: 1,
+                pad0: 0,
+            };
+            let p = self.ptrs_default();
+            self.gpu
+                .launch("k_kv_slice_copy", &p, &sa, (swa_len, n_swa * 2 * NKV, 1), 64);
+        }
+        let cs = if !c2.cs.is_empty() {
+            self.gpu.buffer_with(&c2.cs)
+        } else {
+            self.gpu.buffer_zeroed(self.cs.borrow().len())
+        };
+        let ed_hi = if edited { Some(c2.edits_hi.as_slice()) } else { None };
+        let ed_bg = if edited { Some(c2.edits_bg.as_slice()) } else { None };
+        let gpu_st = self.upload_ikvc2_gpu_state(
+            &c2.page_dir,
+            &c2.hi_k_codes,
+            &c2.hi_v_codes,
+            if c2.hi_k_scales.is_empty() { None } else { Some(&c2.hi_k_scales) },
+            if c2.hi_v_scales.is_empty() { None } else { Some(&c2.hi_v_scales) },
+            &c2.bg_k_codes,
+            &c2.bg_v_codes,
+            &c2.bg_k_scales,
+            &c2.bg_v_scales,
+            &c2.bg_mult,
+            ed_hi,
+            ed_bg,
+            c2.proj_k.as_deref(),
+            c2.proj_v.as_deref(),
+            None,
+            None,
+            c2.sparse_leaders,
+            c2.orig_toks,
+            c2.page_toks,
+            c2.n_pages,
+            c2.total_hi,
+            c2.total_bg,
+            c2.hi_mode as u8,
+            c2.bg_k_bits,
+            c2.bg_v_bits,
+        );
+        self.gpu.sync();
+        self.batch_graphs.borrow_mut().clear();
+        let total_mib =
+            (gpu_st.total_vram_bytes() + kv_swa.len() + cs.len()) as f64 / (1u64 << 20) as f64;
+        eprintln!(
+            "[inky-lambda] mounted zero-copy IKVC2 SharedPrefix '{}' ({prefix_len} tok, mode={}, hi={}, bg={}, {:.1} MiB VRAM)",
+            label,
+            c2.hi_mode.name(),
+            c2.total_hi,
+            c2.total_bg,
+            total_mib
+        );
+        *self.shared_prefix.borrow_mut() = Some(SharedPrefix {
+            kv_full: self.gpu.buffer_zeroed(4),
+            kv_swa,
+            cs,
+            ikvc2: Some(gpu_st),
+            prefix_len,
+            swa_cap: EXT,
+            swa_len,
+            bos_stripped: 0,
+            label: label.to_string(),
         });
         Ok(prefix_len)
     }
@@ -4318,6 +4653,9 @@ impl Engine {
         }
         if self.ikvc.borrow().is_some() {
             self.clear_ikvc();
+        }
+        if self.ikvc2.borrow().is_some() {
+            self.clear_ikvc2();
         }
     }
 
@@ -4516,6 +4854,368 @@ impl Engine {
             st.edit_gen = st.edit_gen.wrapping_add(1);
             self.gpu.sync();
         }
+    }
+
+    pub fn clear_ikvc2(&self) {
+        if self.decode_graph.borrow().is_some() {
+            self.gpu.sync();
+            self.decode_graph.borrow_mut().take();
+        }
+        self.ikvc2.borrow_mut().take();
+        let zero = [0u8; 8];
+        self.gpu.upload_at(&self.ctr, 8 * 4, &zero);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_ikvc2_gpu_state(
+        &self,
+        page_dir: &[crate::ikvc2::Ikvc2PageDir],
+        hi_k_codes: &[u32],
+        hi_v_codes: &[u32],
+        hi_k_scales: Option<&[u16]>,
+        hi_v_scales: Option<&[u16]>,
+        bg_k_codes: &[u32],
+        bg_v_codes: &[u32],
+        bg_k_scales: &[u16],
+        bg_v_scales: &[u16],
+        bg_mult: &[u8],
+        edits_hi: Option<&[IkvcHeadEdit]>,
+        edits_bg: Option<&[IkvcHeadEdit]>,
+        proj_k: Option<&[f32]>,
+        proj_v: Option<&[f32]>,
+        sparse_sk: Option<&[u8]>,
+        sparse_mean: Option<&[u8]>,
+        sparse_leaders: u8,
+        orig_toks: usize,
+        page_toks: usize,
+        n_pages: usize,
+        total_hi: usize,
+        total_bg: usize,
+        hi_mode: u8,
+        bg_k_bits: usize,
+        bg_v_bits: usize,
+    ) -> Ikvc2GpuState {
+        let as_u8_u32 = |s: &[u32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4)
+        };
+        let as_u8_u16 = |s: &[u16]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2)
+        };
+        let as_u8_f32 = |s: &[f32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4)
+        };
+        let buf_or_dummy = |b: &[u8]| -> Buf {
+            if b.is_empty() {
+                self.gpu.buffer_zeroed(4)
+            } else {
+                self.gpu.buffer_with(b)
+            }
+        };
+        let pdir_bytes = unsafe {
+            std::slice::from_raw_parts(page_dir.as_ptr() as *const u8, std::mem::size_of_val(page_dir))
+        };
+        let edits_buf = |ed: Option<&[IkvcHeadEdit]>| -> Option<Buf> {
+            ed.map(|e| {
+                let b = unsafe {
+                    std::slice::from_raw_parts(e.as_ptr() as *const u8, std::mem::size_of_val(e))
+                };
+                self.gpu.buffer_with(b)
+            })
+        };
+        Ikvc2GpuState {
+            page_dir: buf_or_dummy(pdir_bytes),
+            hi_k_codes: buf_or_dummy(as_u8_u32(hi_k_codes)),
+            hi_v_codes: buf_or_dummy(as_u8_u32(hi_v_codes)),
+            hi_k_scales: hi_k_scales.map(|s| buf_or_dummy(as_u8_u16(s))),
+            hi_v_scales: hi_v_scales.map(|s| buf_or_dummy(as_u8_u16(s))),
+            bg_k_codes: buf_or_dummy(as_u8_u32(bg_k_codes)),
+            bg_v_codes: buf_or_dummy(as_u8_u32(bg_v_codes)),
+            bg_k_scales: buf_or_dummy(as_u8_u16(bg_k_scales)),
+            bg_v_scales: buf_or_dummy(as_u8_u16(bg_v_scales)),
+            bg_mult: buf_or_dummy(bg_mult),
+            edits_hi: edits_buf(edits_hi),
+            edits_bg: edits_buf(edits_bg),
+            proj_k: proj_k.map(|p| self.gpu.buffer_with(as_u8_f32(p))),
+            proj_v: proj_v.map(|p| self.gpu.buffer_with(as_u8_f32(p))),
+            sparse_sk: sparse_sk.map(|b| self.gpu.buffer_with(b)),
+            sparse_mean: sparse_mean.map(|b| self.gpu.buffer_with(b)),
+            sparse_leaders: if sparse_leaders == 4 {
+                SparseLeaderMode::Basin4
+            } else {
+                SparseLeaderMode::Full8
+            },
+            orig_toks,
+            page_toks,
+            n_pages,
+            total_hi,
+            total_bg,
+            hi_mode,
+            bg_k_bits,
+            bg_v_bits,
+            edit_gen: 1,
+        }
+    }
+
+    fn ensure_ikvc2_sparse_aux(&self, page_toks: usize, n_pages: usize) {
+        let need = self
+            .sparse_aux
+            .borrow()
+            .as_ref()
+            .map(|a| a.page_toks != page_toks || a.max_pages < n_pages)
+            .unwrap_or(true);
+        if !need {
+            return;
+        }
+        let max_pages = n_pages.max(1);
+        let mask_words = max_pages.div_ceil(32).max(1);
+        let bg_count = NKV;
+        let align64 = |x: usize| x.div_ceil(64) * 64;
+        let scores_off = 0usize;
+        let topk_off0 = align64(scores_off + bg_count * max_pages);
+        let topk_cnt_off0 = align64(topk_off0 + bg_count * 128);
+        let ret_mask_off0 = align64(topk_cnt_off0 + bg_count);
+        let topk_off1 = align64(ret_mask_off0 + bg_count * mask_words);
+        let topk_cnt_off1 = align64(topk_off1 + bg_count * 128);
+        let ret_mask_off1 = align64(topk_cnt_off1 + bg_count);
+        let cand_val_off = align64(ret_mask_off1 + bg_count * mask_words);
+        let cand_idx_off = align64(cand_val_off + NKV * MAX_SCORE_SPLITS * 128);
+        let cand_cnt_off = align64(cand_idx_off + NKV * MAX_SCORE_SPLITS * 128);
+        let total_u32 = align64(cand_cnt_off + NKV * MAX_SCORE_SPLITS);
+        let aux_buf = self.gpu.buffer_zeroed(total_u32 * 4);
+        *self.sparse_aux.borrow_mut() = Some(SparseAux {
+            aux_buf,
+            page_toks,
+            max_pages,
+            mask_words,
+            scores_off: scores_off as u32,
+            topk_off: [topk_off0 as u32, topk_off1 as u32],
+            topk_cnt_off: [topk_cnt_off0 as u32, topk_cnt_off1 as u32],
+            ret_mask_off: [ret_mask_off0 as u32, ret_mask_off1 as u32],
+            cand_val_off: cand_val_off as u32,
+            cand_idx_off: cand_idx_off as u32,
+            cand_cnt_off: cand_cnt_off as u32,
+        });
+    }
+
+    /// Mount an Adaptive Salience-Split `.ikvc2` cartridge directly in VRAM (optionally with
+    /// embedded `KvPageWht2` sparse cards for `O(1)` 1M-4M sparse decode!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_ikvc2(
+        &self,
+        page_dir: &[crate::ikvc2::Ikvc2PageDir],
+        hi_k_codes: &[u32],
+        hi_v_codes: &[u32],
+        hi_k_scales: Option<&[u16]>,
+        hi_v_scales: Option<&[u16]>,
+        bg_k_codes: &[u32],
+        bg_v_codes: &[u32],
+        bg_k_scales: &[u16],
+        bg_v_scales: &[u16],
+        bg_mult: &[u8],
+        edits_hi: Option<&[IkvcHeadEdit]>,
+        edits_bg: Option<&[IkvcHeadEdit]>,
+        proj_k: Option<&[f32]>,
+        proj_v: Option<&[f32]>,
+        sparse_sk: Option<&[u8]>,
+        sparse_mean: Option<&[u8]>,
+        sparse_leaders: u8,
+        orig_toks: usize,
+        page_toks: usize,
+        n_pages: usize,
+        total_hi: usize,
+        total_bg: usize,
+        hi_mode: u8,
+        bg_k_bits: usize,
+        bg_v_bits: usize,
+        local_cap: usize,
+        kv_swa: Option<&[u8]>,
+        swa_len: usize,
+        cs: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if self.kv_mode != KvMode::Kv4 {
+            return Err("mount_ikvc2 requires --kv4 mode".into());
+        }
+        if orig_toks + local_cap > self.max_ctx {
+            return Err(format!(
+                "mount_ikvc2: orig_toks ({orig_toks}) + local_cap ({local_cap}) > max_ctx ({})",
+                self.max_ctx
+            ));
+        }
+        self.clear_ikvc();
+        self.clear_ikvc2();
+        self.clear_host_paged();
+        self.sparse_sum.borrow_mut().take();
+        self.sparse_ivf.borrow_mut().take();
+
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let n_swa = N_SLOT - n_full;
+        let rb = self.kv_mode.row_bytes();
+        let lcap = local_cap.max(256).div_ceil(64) * 64;
+        if self.swa_cap.get() < EXT {
+            *self.kv_swa.borrow_mut() = self.gpu.buffer_zeroed(n_swa * 2 * NKV * EXT * rb);
+            self.swa_cap.set(EXT);
+        }
+        *self.kv_full.borrow_mut() = self.gpu.buffer_zeroed(n_full * 2 * NKV * lcap * rb);
+        self.full_cap.set(lcap);
+        self.gpu.zero_async(&self.cs.borrow());
+        self.gpu.sync();
+
+        if sparse_sk.is_some() {
+            self.ensure_ikvc2_sparse_aux(page_toks, n_pages);
+        }
+
+        let gpu_st = self.upload_ikvc2_gpu_state(
+            page_dir,
+            hi_k_codes,
+            hi_v_codes,
+            hi_k_scales,
+            hi_v_scales,
+            bg_k_codes,
+            bg_v_codes,
+            bg_k_scales,
+            bg_v_scales,
+            bg_mult,
+            edits_hi,
+            edits_bg,
+            proj_k,
+            proj_v,
+            sparse_sk,
+            sparse_mean,
+            sparse_leaders,
+            orig_toks,
+            page_toks,
+            n_pages,
+            total_hi,
+            total_bg,
+            hi_mode,
+            bg_k_bits,
+            bg_v_bits,
+        );
+
+        let base_u32 = [orig_toks as u32, 0u32];
+        let base_bytes = unsafe { std::slice::from_raw_parts(base_u32.as_ptr() as *const u8, 8) };
+        self.gpu.upload_at(&self.ctr, 8 * 4, base_bytes);
+
+        if let (Some(swa_b), Some(cs_b)) = (kv_swa, cs) {
+            if swa_len > 0 {
+                self.restore_swa_tail_from_ikv(0, orig_toks, swa_len, swa_b, cs_b);
+            } else {
+                self.swa_valid_from.set(orig_toks);
+                self.gpu.upload_at(&self.cs.borrow(), 0, cs_b);
+            }
+        } else {
+            self.swa_valid_from.set(orig_toks);
+        }
+
+        *self.ikvc2.borrow_mut() = Some(gpu_st);
+        self.gpu.sync();
+        Ok(())
+    }
+
+    /// Fast on-GPU `1-pass` (`24`-slot) surprisal sweep over `toks`:
+    /// computes `s_t = -log2 p_theta(x_t | x_<t)` in bits for every token `t in 0..toks.len()`
+    /// via `k_surprisal_batch` (downloads only `4 * N` bytes once at the end!).
+    pub fn compute_token_surprisal_1pass(&self, toks: &[u32]) -> Vec<f32> {
+        let n = toks.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        let mut out = vec![8.0f32; n];
+        if n == 1 || !cfg!(cuda_enabled) {
+            return out;
+        }
+        let prev_passes = self.active_passes.get();
+        self.set_active_passes(1);
+        self.reset();
+        self.reserve_fresh(n.min(self.max_ctx), false);
+        self.set_tokens(0, toks);
+
+        let out_buf = self.gpu.buffer_zeroed(n * 4);
+        let blogits_ptr = {
+            let mut slot = self.batch_logits.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(self.gpu.buffer(MAX_BATCH_LANES * self.n_vocab_pad * 4));
+            }
+            slot.as_ref().unwrap().ptr
+        };
+
+        let n_eval = n - 1; // positions 0..n-1 predict toks[1..n]
+        let mut p0 = 0usize;
+        while p0 < n_eval {
+            let t = (n_eval - p0).min(self.chunk);
+            self.ensure_batch(t);
+            let b = self.ba.get();
+            // Run 1-pass prefill forward (24 slots) up to `b.fin`
+            if let Some(tr) = &self.trellis {
+                self.trellis_embed(tr, b.vec(0), b.vec(0), p0 as u32, 0, t);
+            } else {
+                let ea = EmbedArgs {
+                    emb_lo: self.tok_embd.off as u32,
+                    emb_hi: (self.tok_embd.off >> 32) as u32,
+                    row_bytes: self.tok_embd.row_bytes,
+                    norm_off: self.tok_norm,
+                    out0: b.vec(0),
+                    out1: b.vec(0),
+                    tok_index: p0 as u32,
+                    eps: self.eps,
+                };
+                self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (t, 1, 1), 256);
+            }
+            let mut va = VecAlloc { next: 1, n: B_NVEC };
+            let mut blocks: Vec<usize> = Vec::new();
+            let mut cur = 0usize;
+            for ip in 0..LOOP_START {
+                cur = self.layer_b(p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
+            }
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer_b(p0, t, slot_of(0, ip), ip, cur, &mut blocks, None, &mut va, &[], false);
+            }
+            for ip in LOOP_END..N_PHYS {
+                cur = self.layer_b(p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], false);
+            }
+            let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+            st.push(b.vec(cur));
+            let j = self.mix_job_off(
+                &st,
+                self.output_res_query as i32,
+                1,
+                &[b.fin],
+                &[self.output_norm as i32],
+                E as u32,
+            );
+            self.mix_t(C_OMIX, &[j], t);
+
+            let mut t0 = 0usize;
+            while t0 < t {
+                let sub = (t - t0).min(MAX_BATCH_LANES);
+                let fin_off = b.fin + (t0 * E) as u32;
+                if let Some(tr) = &self.trellis {
+                    self.trellis_head(tr, fin_off, 0, self.n_vocab_pad as u32, sub, Some(blogits_ptr));
+                } else {
+                    self.mv_b(C_LMHEAD, &[Self::gseg(&self.output, fin_off, 0)], sub, Some(blogits_ptr));
+                }
+                let sba = SurprisalBatchArgs {
+                    logits_ptr: blogits_ptr,
+                    out_bits_ptr: out_buf.ptr,
+                    n_vocab: self.n_vocab as u32,
+                    stride: self.n_vocab_pad as u32,
+                    pos0: (p0 + t0) as u32,
+                    count: sub as u32,
+                    softcap: self.softcap,
+                    pad0: 0,
+                };
+                self.go(C_ARGMAX, "k_surprisal_batch", self.kv_swa.borrow().ptr, &sba, (sub, 1, 1), 256);
+                t0 += sub;
+            }
+            p0 += t;
+        }
+        self.gpu.sync();
+        let out_bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, n * 4) };
+        self.gpu.download_at(&out_buf, 0, out_bytes);
+        out[0] = 8.0;
+        self.set_active_passes(prev_passes);
+        self.reset();
+        out
     }
 
     pub fn save_cs(&self) -> Vec<u8> {
@@ -5455,7 +6155,8 @@ impl Engine {
         assert!(pos < self.kv_capacity(), "K/V capacity exceeded: call reserve() first");
         let hp_active = self.host_paged.borrow().is_some();
         let ikvc_active = self.ikvc.borrow().is_some();
-        if self.sparse_cfg.get().enabled && !hp_active && !ikvc_active {
+        let ikvc2_active = self.ikvc2.borrow().is_some();
+        if self.sparse_cfg.get().enabled && !hp_active && !ikvc_active && !ikvc2_active {
             self.summarize_up_to(pos);
             if self.ivf_cfg.get().enabled {
                 if let Some(nfar) = self.sparse_nfar(pos) {
@@ -5496,7 +6197,7 @@ impl Engine {
             let full_nsplit = Self::graph_nsplit(self.full_cap.get());
             let sp_nfar = if hp_active {
                 self.host_paged.borrow().as_ref().map(|h| h.nfar).unwrap_or(0)
-            } else if ikvc_active {
+            } else if ikvc_active || ikvc2_active {
                 0
             } else {
                 self.sparse_nfar(pos).unwrap_or(0)
@@ -5575,6 +6276,11 @@ impl Engine {
             } else {
                 (0, 0)
             };
+            let (ikvc2_ptr, ikvc2_sparse, ikvc2_edit_gen) = if let Some(ref k) = *self.ikvc2.borrow() {
+                (k.bg_k_codes.ptr, k.sparse_sk.is_some(), k.edit_gen)
+            } else {
+                (0, false, 0)
+            };
             let key = GraphKey {
                 kv_swa_ptr: self.kv_swa.borrow().ptr,
                 kv_full_ptr: self.kv_full.borrow().ptr,
@@ -5611,6 +6317,9 @@ impl Engine {
                 loopcd_adaptive: lcd.adaptive,
                 ikvc_ptr,
                 ikvc_edit_gen,
+                ikvc2_ptr,
+                ikvc2_sparse,
+                ikvc2_edit_gen,
                 active_passes: self.active_passes.get(),
             };
             let mut slot = self.decode_graph.borrow_mut();
@@ -5871,7 +6580,174 @@ impl Engine {
         } else {
             self.kv_full.borrow().ptr
         };
-        if !l.swa && !ro_state && self.ikvc.borrow().is_some() {
+        if !l.swa && !ro_state && self.ikvc2.borrow().is_some() {
+            let ik2_ref = self.ikvc2.borrow();
+            let ik2 = ik2_ref.as_ref().unwrap();
+            let slot_idx_usize = self.slot_kind[slot].1;
+            let slot_idx = slot_idx_usize as u32;
+            let kpa = KvPrepDecWht4Args {
+                pos: pos as u32,
+                cap: kcap,
+                slot_idx,
+                cs_off: cs_slot,
+                q_off: ar.q,
+                k_off: ar.k,
+                v_off: ar.v,
+                r_off: ar.rel,
+                kdyn_off: if l.kconvp.is_some() { ar.kdyn as i32 } else { -1 },
+                vdyn_off: if l.vconvp.is_some() { ar.vdyn as i32 } else { -1 },
+                kconv_w: l.k_conv,
+                vconv_w: l.v_conv,
+                qclip_w: l.q_clip,
+                relclip_w: l.rel_clip,
+                tau,
+                flags: (if graph_splits.is_some() { 2 } else { 0 }) | 4,
+            };
+            self.go(C_KVPREP, "k_kvprep_wht4_dec", kv_ptr, &kpa, (NKV, 1, 1), 128);
+
+            if let Some(ref sk_buf) = ik2.sparse_sk {
+                let cfg = self.sparse_cfg.get();
+                let top_k = if cfg.top_k > 0 { cfg.top_k } else { 64 };
+                let pin_pages = cfg.pin_pages;
+                let use_centroids = cfg.use_centroids;
+                let aux_ref = self.sparse_aux.borrow();
+                let aux = aux_ref.as_ref().expect("sparse_aux initialized for ikvc2");
+                let leaders = ik2.sparse_leaders;
+                let is_leader = leaders.is_leader(slot_idx_usize);
+                let sk_idx = leaders.sk_idx(slot_idx_usize) as u32;
+                let aslot = leaders.aux_slot(slot_idx_usize);
+                let nfar = ik2.n_pages;
+
+                let max_ns = (SCORE_SMEM_MAX / top_k.max(1)).min(MAX_SCORE_SPLITS).max(1);
+                let nsplits = if nfar >= 4096 {
+                    32.min(max_ns)
+                } else if nfar >= 1024 {
+                    16.min(max_ns)
+                } else if nfar >= 256 {
+                    4.min(max_ns)
+                } else {
+                    1
+                };
+                if is_leader {
+                    let sca = ScoreWht2Args {
+                        sk_ptr: sk_buf.ptr,
+                        aux_ptr: aux.aux_buf.ptr,
+                        slot_idx: sk_idx,
+                        max_pages: ik2.n_pages as u32,
+                        nfar: nfar as u32,
+                        top_k: top_k as u32,
+                        pin_pages: pin_pages as u32,
+                        mask_words: aux.mask_words as u32,
+                        q_off: ar.q,
+                        sink_off: ar.sink,
+                        scores_off: aux.scores_off,
+                        topk_off: aux.topk_off[aslot],
+                        topk_cnt_off: aux.topk_cnt_off[aslot],
+                        ret_mask_off: aux.ret_mask_off[aslot],
+                        nsplits: nsplits as u32,
+                        cand_val_off: aux.cand_val_off,
+                        cand_idx_off: aux.cand_idx_off,
+                        cand_cnt_off: aux.cand_cnt_off,
+                    };
+                    if nsplits > 1 {
+                        self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (nsplits, NKV, 1), 256);
+                        self.go(C_SCORE, "k_topk_merge_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                    } else {
+                        self.go(C_SCORE, "k_score_pages_wht2", kv_ptr, &sca, (NKV, 1, 1), 256);
+                    }
+                }
+                let nsplit = if nfar >= 8192 { 16 } else { 8 }.min(MAX_SPLIT);
+                let sa = Ikvc2SparseAttnArgs {
+                    hi_k_codes_ptr: ik2.hi_k_codes.ptr,
+                    hi_v_codes_ptr: ik2.hi_v_codes.ptr,
+                    hi_k_scales_ptr: ik2.hi_k_scales.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    hi_v_scales_ptr: ik2.hi_v_scales.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    bg_k_codes_ptr: ik2.bg_k_codes.ptr,
+                    bg_v_codes_ptr: ik2.bg_v_codes.ptr,
+                    bg_k_scales_ptr: ik2.bg_k_scales.ptr,
+                    bg_v_scales_ptr: ik2.bg_v_scales.ptr,
+                    bg_mult_ptr: ik2.bg_mult.ptr,
+                    edits_hi_ptr: ik2.edits_hi.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    edits_bg_ptr: ik2.edits_bg.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    proj_k_ptr: ik2.proj_k.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    proj_v_ptr: ik2.proj_v.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    page_dir_ptr: ik2.page_dir.ptr,
+                    mean_ptr: ik2.sparse_mean.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    aux_ptr: aux.aux_buf.ptr,
+                    pos: pos as u32,
+                    cap: kcap,
+                    slot_idx,
+                    orig_toks: ik2.orig_toks as u32,
+                    total_hi: ik2.total_hi as u32,
+                    total_bg: ik2.total_bg as u32,
+                    hi_mode: ik2.hi_mode as u32,
+                    bg_k_bits: ik2.bg_k_bits as u32,
+                    bg_v_bits: ik2.bg_v_bits as u32,
+                    nsplit: nsplit as u32,
+                    q_off: ar.q,
+                    r_off: ar.rel,
+                    sink_off: ar.sink,
+                    part_off: ar.part,
+                    relbias_w: l.rel_bias,
+                    flags: if graph_splits.is_some() { 1 } else { 0 },
+                    n_pages: ik2.n_pages as u32,
+                    mask_words: aux.mask_words as u32,
+                    topk_off: aux.topk_off[aslot],
+                    topk_cnt_off: aux.topk_cnt_off[aslot],
+                    ret_mask_off: aux.ret_mask_off[aslot],
+                    use_centroids: use_centroids as u32,
+                };
+                self.go(C_ATTN, "k_attn_ikvc_v2_sparse", kv_ptr, &sa, (nsplit, NKV, 1), 128);
+                let ca = CombineArgs {
+                    part_off: ar.part,
+                    nsplit: nsplit as u32,
+                    gate_off: ar.gate,
+                    out_off: ar.attn_g,
+                };
+                self.go(C_COMB, "k_attn_combine", kv_ptr, &ca, (NH, 1, 1), 128);
+            } else {
+                let nsplit = ((ik2.total_hi + ik2.total_bg) / 256).clamp(1, 32).min(MAX_SPLIT);
+                let ia = Ikvc2AttnArgs {
+                    hi_k_codes_ptr: ik2.hi_k_codes.ptr,
+                    hi_v_codes_ptr: ik2.hi_v_codes.ptr,
+                    hi_k_scales_ptr: ik2.hi_k_scales.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    hi_v_scales_ptr: ik2.hi_v_scales.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    bg_k_codes_ptr: ik2.bg_k_codes.ptr,
+                    bg_v_codes_ptr: ik2.bg_v_codes.ptr,
+                    bg_k_scales_ptr: ik2.bg_k_scales.ptr,
+                    bg_v_scales_ptr: ik2.bg_v_scales.ptr,
+                    bg_mult_ptr: ik2.bg_mult.ptr,
+                    edits_hi_ptr: ik2.edits_hi.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    edits_bg_ptr: ik2.edits_bg.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    proj_k_ptr: ik2.proj_k.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    proj_v_ptr: ik2.proj_v.as_ref().map(|b| b.ptr).unwrap_or(0),
+                    pos: pos as u32,
+                    cap: kcap,
+                    slot_idx,
+                    orig_toks: ik2.orig_toks as u32,
+                    total_hi: ik2.total_hi as u32,
+                    total_bg: ik2.total_bg as u32,
+                    hi_mode: ik2.hi_mode as u32,
+                    bg_k_bits: ik2.bg_k_bits as u32,
+                    bg_v_bits: ik2.bg_v_bits as u32,
+                    nsplit: nsplit as u32,
+                    q_off: ar.q,
+                    r_off: ar.rel,
+                    sink_off: ar.sink,
+                    part_off: ar.part,
+                    relbias_w: l.rel_bias,
+                    flags: if graph_splits.is_some() { 1 } else { 0 },
+                };
+                self.go(C_ATTN, "k_attn_ikvc_v2", kv_ptr, &ia, (nsplit, NKV, 1), 128);
+                let ca = CombineArgs {
+                    part_off: ar.part,
+                    nsplit: nsplit as u32,
+                    gate_off: ar.gate,
+                    out_off: ar.attn_g,
+                };
+                self.go(C_COMB, "k_attn_combine", kv_ptr, &ca, (NH, 1, 1), 128);
+            }
+        } else if !l.swa && !ro_state && self.ikvc.borrow().is_some() {
             let ikvc_ref = self.ikvc.borrow();
             let ikvc = ikvc_ref.as_ref().unwrap();
             let slot_idx = self.slot_kind[slot].1 as u32;
@@ -7900,36 +8776,83 @@ impl Engine {
             self.mv_b(C_QKV, &segs, b, None);
         }
 
-        // ---- Multi-lane Flash-Decoding split-K attention (zero KV copies, FP16/KV8/KV4)
+        // ---- Multi-lane Flash-Decoding split-K attention (zero KV copies, FP16/KV8/KV4, or IKVC2 SharedPrefix!)
         let (is_swa, slot_idx) = self.slot_kind[slot];
         debug_assert_eq!(is_swa, l.swa);
-        let aa = AttnLanesArgs {
-            b: b as u32,
-            slot_idx: slot_idx as u32,
-            ring: l.swa as u32,
-            cs_off: cs_slot,
-            q_off: ba.q,
-            k_off: ba.k,
-            v_off: ba.v,
-            r_off: ba.rel,
-            sink_off: ba.sink,
-            kdyn_off: if l.kconvp.is_some() { ba.kdyn as i32 } else { -1 },
-            vdyn_off: if l.vconvp.is_some() { ba.vdyn as i32 } else { -1 },
-            part_off: self.ar.part,
-            kconv_w: l.k_conv,
-            vconv_w: l.v_conv,
-            qclip_w: l.q_clip,
-            relclip_w: l.rel_clip,
-            relbias_w: l.rel_bias,
-            log_alpha: self.log_alpha,
-            log_floor: self.log_floor,
-            nsplit: nsplit as u32,
-            gate_off: ba.gate,
-            out_off: ba.attn_g,
-            pad0: use_prefix as u32,
-            pad1: 0,
-        };
-        self.go(C_ATTN, "k_attn_lanes", kv_dummy, &aa, (nsplit, NKV, b), 128);
+        if !l.swa && use_prefix && self.shared_prefix_has_ikvc2() {
+            let pfx_ref = self.shared_prefix.borrow();
+            let ik2 = pfx_ref.as_ref().unwrap().ikvc2.as_ref().unwrap();
+            let la = Ikvc2LanesAttnArgs {
+                hi_k_codes_ptr: ik2.hi_k_codes.ptr,
+                hi_v_codes_ptr: ik2.hi_v_codes.ptr,
+                hi_k_scales_ptr: ik2.hi_k_scales.as_ref().map(|buf| buf.ptr).unwrap_or(0),
+                hi_v_scales_ptr: ik2.hi_v_scales.as_ref().map(|buf| buf.ptr).unwrap_or(0),
+                bg_k_codes_ptr: ik2.bg_k_codes.ptr,
+                bg_v_codes_ptr: ik2.bg_v_codes.ptr,
+                bg_k_scales_ptr: ik2.bg_k_scales.ptr,
+                bg_v_scales_ptr: ik2.bg_v_scales.ptr,
+                bg_mult_ptr: ik2.bg_mult.ptr,
+                edits_hi_ptr: ik2.edits_hi.as_ref().map(|buf| buf.ptr).unwrap_or(0),
+                edits_bg_ptr: ik2.edits_bg.as_ref().map(|buf| buf.ptr).unwrap_or(0),
+                proj_k_ptr: ik2.proj_k.as_ref().map(|buf| buf.ptr).unwrap_or(0),
+                proj_v_ptr: ik2.proj_v.as_ref().map(|buf| buf.ptr).unwrap_or(0),
+                b: b as u32,
+                slot_idx: slot_idx as u32,
+                orig_toks: ik2.orig_toks as u32,
+                cs_off: cs_slot,
+                total_hi: ik2.total_hi as u32,
+                total_bg: ik2.total_bg as u32,
+                hi_mode: ik2.hi_mode as u32,
+                bg_k_bits: ik2.bg_k_bits as u32,
+                bg_v_bits: ik2.bg_v_bits as u32,
+                nsplit: nsplit as u32,
+                q_off: ba.q,
+                k_off: ba.k,
+                v_off: ba.v,
+                r_off: ba.rel,
+                sink_off: ba.sink,
+                part_off: self.ar.part,
+                kdyn_off: if l.kconvp.is_some() { ba.kdyn as i32 } else { -1 },
+                vdyn_off: if l.vconvp.is_some() { ba.vdyn as i32 } else { -1 },
+                kconv_w: l.k_conv,
+                vconv_w: l.v_conv,
+                qclip_w: l.q_clip,
+                relclip_w: l.rel_clip,
+                relbias_w: l.rel_bias,
+                pad0: 0,
+                log_alpha: self.log_alpha,
+                log_floor: self.log_floor,
+            };
+            self.go(C_ATTN, "k_attn_ikvc_v2_lanes", kv_dummy, &la, (nsplit, NKV, b), 128);
+        } else {
+            let aa = AttnLanesArgs {
+                b: b as u32,
+                slot_idx: slot_idx as u32,
+                ring: l.swa as u32,
+                cs_off: cs_slot,
+                q_off: ba.q,
+                k_off: ba.k,
+                v_off: ba.v,
+                r_off: ba.rel,
+                sink_off: ba.sink,
+                kdyn_off: if l.kconvp.is_some() { ba.kdyn as i32 } else { -1 },
+                vdyn_off: if l.vconvp.is_some() { ba.vdyn as i32 } else { -1 },
+                part_off: self.ar.part,
+                kconv_w: l.k_conv,
+                vconv_w: l.v_conv,
+                qclip_w: l.q_clip,
+                relclip_w: l.rel_clip,
+                relbias_w: l.rel_bias,
+                log_alpha: self.log_alpha,
+                log_floor: self.log_floor,
+                nsplit: nsplit as u32,
+                gate_off: ba.gate,
+                out_off: ba.attn_g,
+                pad0: use_prefix as u32,
+                pad1: 0,
+            };
+            self.go(C_ATTN, "k_attn_lanes", kv_dummy, &aa, (nsplit, NKV, b), 128);
+        }
         let ca = CombineArgs {
             part_off: self.ar.part,
             nsplit: nsplit as u32,
@@ -8141,6 +9064,11 @@ mod tests {
         assert_eq!(size_of::<SparseChunkAttnPagedArgs>(), 136);
         assert_eq!(size_of::<IkvcHeadEdit>(), 16);
         assert_eq!(size_of::<IkvcAttnArgs>(), 120);
+        assert_eq!(size_of::<SurprisalBatchArgs>(), 40);
+        assert_eq!(size_of::<crate::ikvc2::Ikvc2PageDir>(), 16);
+        assert_eq!(size_of::<Ikvc2AttnArgs>(), 168);
+        assert_eq!(size_of::<Ikvc2SparseAttnArgs>(), 216);
+        assert_eq!(size_of::<Ikvc2LanesAttnArgs>(), 208);
         assert_eq!(size_of::<TrellisEmbedArgs>(), 72);
         assert_eq!(size_of::<TrellisRotInArgs>(), 80);
         assert_eq!(size_of::<TrellisMmArgs>(), 96);

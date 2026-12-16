@@ -1,0 +1,1 @@
+exp,model,dataset,mode,salience,edited,sparse,leaders,lanes,orig_toks,hi_pct,b_per_tok,kv_vram_mib,nvidia_smi_mib,tok_per_s,ttft_ms,mean_kl_nats,top1_agree_pct,pass,total,q_scale_hi,q_scale_bg
