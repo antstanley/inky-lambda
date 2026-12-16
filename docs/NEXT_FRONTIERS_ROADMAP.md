@@ -61,6 +61,8 @@ flowchart LR
 
 ## 2. Frontier 1 — Adaptive Salience-Split `.ikvc v2` ("1M Tokens + Verbatim Precision in `<6 GiB` Potato VRAM")
 
+> **Implementation & Empirical Outcome (Merged to `main`):** Frontier 1 has been implemented (`src/ikvc2.rs`, `src/sparse.cu`, `src/cuda.rs`, `src/engine.rs`, `src/lanes.rs`, `src/main.rs`) and evaluated across `217` live L40S + L4 benchmark rows under the `ADVERSARIAL_CHECK_3` Part B protocol. See the adversarially calibrated summary in **[`FRONTIER1_SUMMARY.md`](FRONTIER1_SUMMARY.md)** and full lab notebooks in **[`FRONTIER1_IKVC2_EXPERIMENTS.md`](FRONTIER1_IKVC2_EXPERIMENTS.md)** ([`data/frontier1_ikvc2_scaling.csv`](../data/frontier1_ikvc2_scaling.csv)) and **[`FRONTIER1_POTATO_MACRORAG_VALIDATION.md`](FRONTIER1_POTATO_MACRORAG_VALIDATION.md)** ([`data/frontier1_ikvc2_potato_macrorag.csv`](../data/frontier1_ikvc2_potato_macrorag.csv)). Key empirical calibration vs. the RFC targets below: `~10.2×` compression, `O(1)` sparse decode (`75.2 tok/s` L40S / `45.3 tok/s` L4 at `1M`), `5/5` telemetry NIAH, and significant held-out single-needle gains (`N=45`) held up; however, hard `--vram-cap-mib` ballast exposed `436.2 MiB` CUDA driver/fatbin overhead (passing at `6.25–6.38 GiB` on `8 GB` GPUs rather than strict `6.00 GiB`), and dense scientific Macro-RAG (`REG-20` + `Complex-30`) collapsed to `2/49` (`4.1%`) vs. `WHT-KV4` `37/49` (`75.5%`), establishing that dense multi-token factual Q&A requires unmerged `M = 1` KV.
+
 ### 2.1 Root Cause From Track 2 Phase B
 
 Track 2 Phase B (`src/compress.rs:1514-2230`, `src/sparse.cu:2278-2633`) proved both sides of the potato-VRAM compression frontier on `Majorana-1-1.5bpw.gguf` (`4.67 GiB`):

@@ -1,7 +1,7 @@
 # Frontier 1 (`IKVC2`) — Low-Power Potato Hardware (`L4 sm_89`) & Real `16.74M`-Corpus Macro-RAG Validation
 
 > **Status:** Complete (Experiment A: 51 live L4 rows; Experiment B.1: 32 real Macro-RAG chunks = `4,927,822` tokens converted to `.ikvc2`; Experiment B.2: 50 frozen real long-context queries `REG-20` + `Complex-30` across 6 matched arms = 15 summary CSV rows + GPU `combined`-surprisal & `Majorana-1` `1.716 bpw` controls).
-> **Branch:** `exp/frontier1-potato-macrorag` (merged with `origin/exp/frontier1-ikvc-v2@0479926` + `origin/main@31d73cb` adversarial review protocol).
+> **Branch:** `exp/frontier1-potato-macrorag` (merged with `origin/exp/frontier1-ikvc-v2@11c9b26` + `origin/main@31d73cb` adversarial review protocol).
 > **Raw Data:** [`data/frontier1_ikvc2_potato_macrorag.csv`](../data/frontier1_ikvc2_potato_macrorag.csv) (`66` live L4 benchmark rows)
 > **Harness:** [`tools/eval_ikvc2_macrorag.py`](../tools/eval_ikvc2_macrorag.py)
 
