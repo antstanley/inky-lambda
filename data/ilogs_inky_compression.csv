@@ -1,1 +1,17 @@
 model,dataset,compressor,ikv_dict,det_mode,segments,draft_k,orig_bytes,comp_bytes,ratio,bpb,shannon_bpb,n_tokens,comp_tok_s,comp_kb_s,decomp_tok_s,decomp_kb_s,ikv_mount_ms,accept_pct,tok_per_call,blake3_ok
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,gzip-9,none,classical,1,1,6000,2114,2.8382,2.8187,0,0,0,4262.97,0,0,0,0,0,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,zstd-19,none,classical,1,1,6000,2070,2.8986,2.7600,0,0,0,124.94,0,0,0,0,0,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,bzip2-9,none,classical,1,1,6000,2165,2.7714,2.8867,0,0,0,2959.54,0,0,0,0,0,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,xz-9e,none,classical,1,1,6000,2128,2.8195,2.8373,0,0,0,638.21,0,0,0,0,0,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_b1,none,b1,1,1,6000,315,19.0476,0.4200,0.2908,2483,98.56,0.233,98.57,0.233,0.00,0.00,1.000,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_lanes8,none,lanes,9,1,6000,652,9.2025,0.8693,0.6462,2483,173.02,0.408,173.11,0.409,0.00,0.00,8.996,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_chunk_seq,none,chunk,1,1,6000,315,19.0476,0.4200,0.2916,2483,325.48,0.768,23.02,0.054,0.00,0.00,1.000,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_chunk_spec_k4,none,chunk,1,4,6000,315,19.0476,0.4200,0.2916,2483,325.52,0.768,18.39,0.043,0.00,23.76,1.712,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_chunk_spec_k8,none,chunk,1,8,6000,315,19.0476,0.4200,0.2916,2483,325.52,0.768,17.25,0.041,0.00,12.27,1.859,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_chunk_spec_k16,none,chunk,1,16,6000,315,19.0476,0.4200,0.2916,2483,325.53,0.768,15.65,0.037,0.00,5.87,1.880,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_chunk_spec_k32,none,chunk,1,32,6000,315,19.0476,0.4200,0.2916,2483,325.56,0.768,14.08,0.033,0.00,2.85,1.881,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_ikv_b1,codebase_16k.txt(25234t),b1,1,1,6000,304,19.7368,0.4053,0.2768,2483,86.70,0.205,86.83,0.205,62.01,0.00,1.000,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_ikv_lanes8,codebase_16k.txt(25234t),lanes,9,1,6000,533,11.2570,0.7107,0.4899,2483,159.02,0.375,158.92,0.375,22.29,0.00,8.996,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_ikv_spec_k8,codebase_16k.txt(25234t),chunk,1,8,6000,299,20.0669,0.3987,0.2700,2483,274.81,0.648,11.82,0.028,25.55,15.03,2.052,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_ikv_spec_k16,codebase_16k.txt(25234t),chunk,1,16,6000,299,20.0669,0.3987,0.2700,2483,274.87,0.649,11.08,0.026,24.91,7.35,2.101,true
+Inkling-2-Mini-Q4_K_M.gguf,rust_code_src.rs,izp_ikv_spec_k32,codebase_16k.txt(25234t),chunk,1,32,6000,299,20.0669,0.3987,0.2700,2483,274.79,0.648,10.26,0.024,24.97,3.57,2.102,true
