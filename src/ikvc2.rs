@@ -395,6 +395,7 @@ pub struct PagePartition {
 /// mode so isolated verbatim spans (e.g. `CAL-7492-ALPHA` + preceding induction keys) are preserved
 /// intact while boring repeated filler pages donate their unused slots.
 /// Guarantees `sum(hi_cnt) + sum(bg_mult) == orig_toks` identically!
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn partition_pages(
     orig_toks: usize,
     toks: &[u32],
