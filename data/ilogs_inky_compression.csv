@@ -31,3 +31,14 @@ Inkling-2-Mini-Q4_K_M.gguf,git_diff_4k.diff,izp_ikv_lanes8,codebase_16k.txt(2523
 Inkling-2-Mini-Q4_K_M.gguf,git_diff_4k.diff,izp_ikv_spec_k8,codebase_16k.txt(25234t),chunk,1,8,2200,529,4.1588,1.9236,1.5736,727,194.15,0.574,7.30,0.022,25.56,3.48,1.243,true
 Inkling-2-Mini-Q4_K_M.gguf,git_diff_4k.diff,izp_ikv_spec_k16,codebase_16k.txt(25234t),chunk,1,16,2200,529,4.1588,1.9236,1.5736,727,194.16,0.574,6.92,0.020,24.93,1.63,1.243,true
 Inkling-2-Mini-Q4_K_M.gguf,git_diff_4k.diff,izp_ikv_spec_k32,codebase_16k.txt(25234t),chunk,1,32,2200,529,4.1588,1.9236,1.5736,727,194.07,0.574,6.48,0.019,24.96,0.80,1.243,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,gzip-9,none,classical,1,1,2525,501,5.0399,1.5873,0,0,0,1773.61,0,0,0,0,0,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,zstd-19,none,classical,1,1,2525,473,5.3383,1.4986,0,0,0,54.53,0,0,0,0,0,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,bzip2-9,none,classical,1,1,2525,582,4.3385,1.8440,0,0,0,1617.27,0,0,0,0,0,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,xz-9e,none,classical,1,1,2525,516,4.8934,1.6349,0,0,0,670.33,0,0,0,0,0,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,izp_b1,none,b1,1,1,2525,193,13.0829,0.6115,0.3040,1282,99.40,0.191,99.44,0.191,0.00,0.00,1.000,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,izp_lanes8,none,lanes,9,1,2525,728,3.4684,2.3065,1.7830,1282,145.43,0.280,145.57,0.280,0.00,0.00,8.965,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,izp_chunk_seq,none,chunk,1,1,2525,194,13.0155,0.6147,0.3075,1282,306.80,0.590,24.01,0.046,0.00,0.00,1.000,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,izp_chunk_spec_k4,none,chunk,1,4,2525,194,13.0155,0.6147,0.3075,1282,307.00,0.590,31.11,0.060,0.00,48.56,2.456,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,izp_chunk_spec_k8,none,chunk,1,8,2525,194,13.0155,0.6147,0.3075,1282,306.88,0.590,32.39,0.062,0.00,30.29,3.119,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,izp_chunk_spec_k16,none,chunk,1,16,2525,194,13.0155,0.6147,0.3075,1282,306.83,0.590,31.88,0.061,0.00,17.55,3.632,true
+Inkling-2-Mini-Q4_K_M.gguf,agent_jsonl_4k.jsonl,izp_chunk_spec_k32,none,chunk,1,32,2525,194,13.0155,0.6147,0.3075,1282,306.75,0.590,29.80,0.057,0.00,9.22,3.850,true
