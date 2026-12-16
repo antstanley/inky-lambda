@@ -247,7 +247,9 @@ fn parse() -> (String, Opts) {
             "-p" | "--prompt" => o.prompt = v(),
             "-f" | "--file" => {
                 let p = v();
-                o.prompt = std::fs::read_to_string(&p).expect("read prompt file");
+                if !matches!(cmd.as_str(), "ikv-stats" | "ikv-compress" | "ikv-decompress") {
+                    o.prompt = std::fs::read_to_string(&p).expect("read prompt file");
+                }
                 o.input_file = Some(p);
             }
             "-o" | "--out" => o.out_path = Some(v()),
