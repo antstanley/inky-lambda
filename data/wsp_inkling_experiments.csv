@@ -1,0 +1,1 @@
+experiment_id,regime,hardware,model,cartridge_source,suite,mode,patch_name,tensors_edited,params_edited,edited_pct_26b,pass_count,total_count,pass_pct,route_hit,avg_slab_hit_pct,avg_fault_kib_tok,avg_dec_tok_s,avg_ttft_ms,active_vram_mib,notes

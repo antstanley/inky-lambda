@@ -74,6 +74,16 @@ impl KvMode {
 
 pub static KV_MODE: AtomicU8 = AtomicU8::new(0);
 
+static WSP_PATCH_PATH: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+pub fn set_wsp_patch_path(path: Option<String>) {
+    *WSP_PATCH_PATH.lock().unwrap() = path;
+}
+
+pub fn get_wsp_patch_path() -> Option<String> {
+    WSP_PATCH_PATH.lock().unwrap().clone()
+}
+
 pub fn set_kv_mode(mode: KvMode) {
     KV_MODE.store(mode as u8, Ordering::Relaxed);
 }
@@ -1667,9 +1677,16 @@ pub struct LoopW {
 
 struct Pb {
     data: Vec<u8>,
+    spans: HashMap<String, crate::wsp::PbSpan>,
 }
 
 impl Pb {
+    fn new() -> Pb {
+        Pb {
+            data: Vec::new(),
+            spans: HashMap::new(),
+        }
+    }
     fn align(&mut self) {
         while self.data.len() % 256 != 0 {
             self.data.push(0);
@@ -1681,12 +1698,22 @@ impl Pb {
         let t = g.tensor(name);
         assert_eq!(t.ty, T_F32, "{name} expected F32, got {}", type_name(t.ty));
         self.data.extend_from_slice(g.bytes(t));
+        self.spans.insert(
+            name.to_string(),
+            crate::wsp::PbSpan {
+                off: off as usize,
+                nbytes: t.nbytes as usize,
+                is_bf16: false,
+                ne: t.ne.clone(),
+            },
+        );
         off
     }
     fn bf16(&mut self, g: &Gguf, name: &str) -> u32 {
         self.align();
         let off = self.data.len() as u32;
         let t = g.tensor(name);
+        let start = self.data.len();
         match t.ty {
             T_F32 => {
                 for c in g.bytes(t).chunks_exact(4) {
@@ -1700,6 +1727,15 @@ impl Pb {
             }
             _ => panic!("{name} expected F32/BF16, got {}", type_name(t.ty)),
         }
+        self.spans.insert(
+            name.to_string(),
+            crate::wsp::PbSpan {
+                off: off as usize,
+                nbytes: self.data.len() - start,
+                is_bf16: true,
+                ne: t.ne.clone(),
+            },
+        );
         off
     }
 }
@@ -2032,6 +2068,19 @@ impl Engine {
     }
 
     pub fn load_with(path: &str, max_ctx: usize, kv_mode: KvMode) -> Engine {
+        let patch = get_wsp_patch_path().map(|p| {
+            crate::wsp::WspPatch::load_file(&p)
+                .unwrap_or_else(|e| panic!("failed to load --wsp-patch '{p}': {e}"))
+        });
+        Engine::load_with_patch(path, max_ctx, kv_mode, patch.as_ref())
+    }
+
+    pub fn load_with_patch(
+        path: &str,
+        max_ctx: usize,
+        kv_mode: KvMode,
+        wsp_patch: Option<&crate::wsp::WspPatch>,
+    ) -> Engine {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path).expect("open gguf");
         let arch = match &g.kv["general.architecture"] {
@@ -2080,7 +2129,7 @@ impl Engine {
             HashMap::new()
         };
 
-        let mut pb = Pb { data: Vec::new() };
+        let mut pb = Pb::new();
         let mut layers = Vec::with_capacity(N_PHYS);
         let mut tr_layers = if is_trellis { Vec::with_capacity(N_PHYS) } else { Vec::new() };
         for i in 0..N_PHYS {
@@ -2332,6 +2381,18 @@ impl Engine {
             .is_some_and(|lim| lim < g.file_len.saturating_add(4usize << 30));
         let drop_cache = std::env::var("INKY_DROP_PAGE_CACHE").is_ok() || tight_cgroup;
         let w = gpu.buffer_streamed_fd(g.raw_fd(), g.file_len, drop_cache);
+        if let Some(patch) = wsp_patch {
+            let (w_overlays, rep) = patch
+                .apply_all(&g, &swa_pat, &mut pb.data, &pb.spans)
+                .unwrap_or_else(|e| panic!("failed to apply WSP patch: {e}"));
+            for (off, bytes) in &w_overlays {
+                gpu.upload_at(&w, *off, bytes);
+            }
+            if !w_overlays.is_empty() {
+                gpu.sync();
+            }
+            eprintln!("{}", rep.summary_line());
+        }
         if drop_cache {
             g.advise_dontneed();
         }
@@ -2441,14 +2502,38 @@ impl Engine {
             t0.elapsed()
         );
 
+        let mut eps = g.f(&a("attention.layer_norm_rms_epsilon")) as f32;
+        let mut log_alpha = g.f(&a("attention.log_scale_alpha")) as f32;
+        let mut log_floor = g.f(&a("attention.log_scale_floor")) as f32;
+        let mut situ_beta = g.f(&a("activation.situ_beta")) as f32;
+        let mut situ_lbeta = g.f(&a("activation.situ_linear_beta")) as f32;
+        let mut wscale = g.f(&a("expert_weights_scale")) as f32;
+        let mut softcap = g.f(&a("final_logit_softcapping")) as f32;
+        if let Some(patch) = wsp_patch {
+            let nsc = patch.apply_scalars(
+                &mut log_alpha,
+                &mut log_floor,
+                &mut softcap,
+                &mut wscale,
+                &mut situ_beta,
+                &mut situ_lbeta,
+                &mut eps,
+            );
+            if nsc > 0 {
+                eprintln!(
+                    "[wsp] scalar overrides active: log_alpha={log_alpha:.6} log_floor={log_floor:.2} softcap={softcap:.3} wscale={wscale:.5}"
+                );
+            }
+        }
+
         Engine {
-            eps: g.f(&a("attention.layer_norm_rms_epsilon")) as f32,
-            log_alpha: g.f(&a("attention.log_scale_alpha")) as f32,
-            log_floor: g.f(&a("attention.log_scale_floor")) as f32,
-            situ_beta: g.f(&a("activation.situ_beta")) as f32,
-            situ_lbeta: g.f(&a("activation.situ_linear_beta")) as f32,
-            wscale: g.f(&a("expert_weights_scale")) as f32,
-            softcap: g.f(&a("final_logit_softcapping")) as f32,
+            eps,
+            log_alpha,
+            log_floor,
+            situ_beta,
+            situ_lbeta,
+            wscale,
+            softcap,
             trellis,
             g,
             gpu,
