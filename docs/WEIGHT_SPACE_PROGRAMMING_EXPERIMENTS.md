@@ -213,8 +213,6 @@ We evaluated **7 targeted zero-SGD weight-space edits** (from **`1` single scala
    - Softening `log_alpha` (`0.070`) raises slab hit (`72.34%`, `-2.7%` fault DMA); sharpening `log_alpha` (`0.140`) lowers slab hit (`70.38%`, `+4.3%` fault DMA).
    - Dampening `blk.11` sink (`×0.75`) raises slab hit to the **highest value of all 9 arms (`72.80%`, `+1.20 pp`, `-4.2%` fault DMA)**; boosting `blk.11` sink (`×1.25`) lowers slab hit (`70.26%`, `+4.7%` fault DMA) because higher sink selectivity forces `L11p2` to fetch diverse needle pages across all 4 stitched chunks rather than reusing warm local pages.
 
-*(Final combo `b11_combo_tau070_sink125`, `Majorana-1` cross-quant `Cliff-12` transfer, and `256K` Sparse NIAH Top-K selectivity sweep currently running on `i-08127d9dcaf3f5b3a` — appended next!)*
-
 ### 5.3 Non-Additive Combo Test & Surprising Cross-Quant Transfer (`Majorana-1` vs. `Q4_K_M` on `725.4K` `Cliff-12`)
 
 Because `b11_tau_soften_070` (`6/12`: `C04, C08, C11, C18, C19, C23`) and `b11_sink_boost_125` (`6/12`: `C05, C06, C08, C18, C20, C23`) covered `9/12` distinct queries in union, we tested (1) their direct composition `b11_combo_tau070_sink125` (`433` params = `0.000002%`) on `Q4_K_M`, and (2) zero-repack cross-quant transfer onto **`Majorana-1` (`1.716 bpw`)** on the exact same `725.4K` blind-`k=4` `Cliff-12` suite:
