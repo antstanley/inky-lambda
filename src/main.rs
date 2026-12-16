@@ -132,12 +132,15 @@ options:
   --spec-unzip            enable speculative LZP/.ikv-copy draft unzipping in decompress
   --draft-k K             speculative draft window K=4..32 for --spec-unzip (default 16)
   --ikvc-preset P         direct-attention .ikvc preset: 2x|4x|4x-pca|5x|8x|8x-pca|16x|15x-pca
+  --ikvc PATH             mount Phase B .ikvc cartridge directly in run
   --ikvc2 PATH            mount Adaptive Salience-Split .ikvc2 cartridge (run/bench-lanes/serve)
+  --no-ikvc2-edit         mount --ikvc / --ikvc2 with identity (unedited) IkvcHeadEdit
+  --vram-cap-mib N        hard physical CUDA VRAM ceiling in MiB via cuMemAlloc ballast (e.g. 6144)
   --ikvc2-mode M          IKVC2 high-salience stream mode: pca64|kv2|kv4 (default kv2)
   --salience-mode M       IKVC2 salience partitioner: combined|lexical|surprisal|random (default combined)
   --hi-max-per-page N     IKVC2 high-salience tokens per 128-tok page (default 10 = 7.81%)
   --no-sparse-idx         omit embedded KvPageWht2 sparse cards during pack-ikvc2
-  --ikvc2-suite S         bench-ikvc2 suite: all|niah5|qa|scale1m|lanes (default all)
+  --ikvc2-suite S         bench-ikvc2 suite: all|niah5|qa|scale1m|lanes|kl200|check3b (default all)
   --csv-out PATH          append benchmark rows to CSV (bench-compress / bench-ikvc / bench-ikvc2 / tier3-eval)
   --niah-toks N           max scaled token context for potato VRAM ladder in bench-ikvc (default 1048576)
   --q-damp F              inverse-attenuation damping exponent for IKVC weight-space edit (default 0.65)
@@ -205,7 +208,9 @@ struct Opts {
     spec_unzip: bool,
     draft_k: usize,
     ikvc_preset: String,
+    ikvc_path: Option<String>,
     ikvc2_path: Option<String>,
+    no_ikvc2_edit: bool,
     ikvc2_mode: ikvc2::Ikvc2HiMode,
     salience_mode: ikvc2::SalienceMode,
     hi_max_per_page: usize,
@@ -280,7 +285,9 @@ fn parse() -> (String, Opts) {
         spec_unzip: false,
         draft_k: 16,
         ikvc_preset: "8x".into(),
+        ikvc_path: None,
         ikvc2_path: None,
+        no_ikvc2_edit: false,
         ikvc2_mode: ikvc2::Ikvc2HiMode::Wht128Kv2,
         salience_mode: ikvc2::SalienceMode::Combined,
         hi_max_per_page: 10,
@@ -464,9 +471,18 @@ fn parse() -> (String, Opts) {
             "--spec-unzip" => o.spec_unzip = true,
             "--draft-k" => o.draft_k = v().parse::<usize>().unwrap().clamp(2, 32),
             "--ikvc-preset" => o.ikvc_preset = v(),
+            "--ikvc" => {
+                o.ikvc_path = Some(v());
+                engine::set_kv_mode(KvMode::Kv4);
+            }
             "--ikvc2" => {
                 o.ikvc2_path = Some(v());
                 engine::set_kv_mode(KvMode::Kv4);
+            }
+            "--no-ikvc2-edit" => o.no_ikvc2_edit = true,
+            "--vram-cap-mib" => {
+                let mib: usize = v().parse().unwrap();
+                cuda::set_vram_cap_mib(mib);
             }
             "--ikvc2-mode" => {
                 o.ikvc2_mode = ikvc2::Ikvc2HiMode::parse(&v()).unwrap_or_else(|e| {
@@ -781,6 +797,44 @@ fn mount_ikvs_and_prefill_query(o: &Opts, sess: &mut Session<'_>, tk: &Tokenizer
 }
 
 fn run(o: &Opts) {
+    if let Some(ref ikvc_path) = o.ikvc_path {
+        let raw = std::fs::read(ikvc_path)
+            .unwrap_or_else(|e| panic!("read --ikvc {ikvc_path}: {e}"));
+        let c1 = compress::IkvcCartridge::decode_binary(&raw)
+            .unwrap_or_else(|e| panic!("decode --ikvc {ikvc_path}: {e}"));
+        let need_ctx = (c1.orig_toks + o.n + 512).max(o.ctx).div_ceil(64) * 64;
+        let eng = Engine::load_with(&o.model, need_ctx, KvMode::Kv4);
+        eng.set_active_passes(o.loop_passes);
+        let tk = Tokenizer::load(&eng.g);
+        let edited = !o.no_ikvc2_edit;
+        c1.mount(&eng, edited, (o.n + 512).max(512))
+            .unwrap_or_else(|e| panic!("mount --ikvc: {e}"));
+        let qtoks = if o.raw {
+            tk.encode(&o.prompt, true)
+        } else {
+            let mut v = tk.encode("<|message_system|><|content_text|>Thinking effort level: ", true);
+            v.extend(tk.encode(&format!("{}<|end_message|><|message_user|><|content_text|>", effort_str(&o.effort)), true));
+            v.extend(tk.encode(&o.prompt, false));
+            v.extend(tk.encode("<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>", true));
+            v
+        };
+        let (ans, tps, _lg) = compress::eval_prompt_over_mounted(&eng, &tk, c1.orig_toks, &qtoks, o.n);
+        if !o.quiet {
+            println!("{ans}");
+        }
+        let va = eng.gpu.vram_accounting();
+        eprintln!(
+            "[inky-lambda] ikvc={} ({} tok, edited={edited}) | kv={:.1} MiB | cu_used={:.1} MiB | peak_alloc={:.1} MiB | ctx={:.1} MiB | cap={} MiB | decode={tps:.2} tok/s",
+            ikvc_path,
+            c1.orig_toks,
+            eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0,
+            va.cu_used_excl_ballast_bytes as f64 / 1_048_576.0,
+            va.alloc_peak_bytes as f64 / 1_048_576.0,
+            va.context_overhead_bytes as f64 / 1_048_576.0,
+            va.cap_mib,
+        );
+        return;
+    }
     if let Some(ref ikvc2_path) = o.ikvc2_path {
         let c2 = ikvc2::Ikvc2Cartridge::load(ikvc2_path)
             .unwrap_or_else(|e| panic!("load --ikvc2 {ikvc2_path}: {e}"));
@@ -792,12 +846,14 @@ fn run(o: &Opts) {
         }
         let tk = Tokenizer::load(&eng.g);
         let use_sp = o.sparse.enabled && c2.sparse_sk.is_some();
-        c2.mount(&eng, true, use_sp, (o.n + 512).max(512))
+        let edited = !o.no_ikvc2_edit;
+        c2.mount(&eng, edited, use_sp, (o.n + 512).max(512))
             .unwrap_or_else(|e| panic!("mount --ikvc2: {e}"));
         let qtoks = if o.raw {
             tk.encode(&o.prompt, true)
         } else {
-            let mut v = tk.encode("<|message_user|><|content_text|>", true);
+            let mut v = tk.encode("<|message_system|><|content_text|>Thinking effort level: ", true);
+            v.extend(tk.encode(&format!("{}<|end_message|><|message_user|><|content_text|>", effort_str(&o.effort)), true));
             v.extend(tk.encode(&o.prompt, false));
             v.extend(tk.encode("<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>", true));
             v
@@ -806,12 +862,17 @@ fn run(o: &Opts) {
         if !o.quiet {
             println!("{ans}");
         }
+        let va = eng.gpu.vram_accounting();
         eprintln!(
-            "[inky-lambda] ikvc2={} ({}, {} tok, sparse={use_sp}) | kv={:.1} MiB | decode={tps:.2} tok/s",
+            "[inky-lambda] ikvc2={} ({}, {} tok, edited={edited}, sparse={use_sp}) | kv={:.1} MiB | cu_used={:.1} MiB | peak_alloc={:.1} MiB | ctx={:.1} MiB | cap={} MiB | decode={tps:.2} tok/s",
             ikvc2_path,
             c2.hi_mode.name(),
             c2.orig_toks,
-            eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0
+            eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0,
+            va.cu_used_excl_ballast_bytes as f64 / 1_048_576.0,
+            va.alloc_peak_bytes as f64 / 1_048_576.0,
+            va.context_overhead_bytes as f64 / 1_048_576.0,
+            va.cap_mib,
         );
         return;
     }
@@ -2823,8 +2884,9 @@ fn main() {
                 } else {
                     Some(o.model.clone())
                 },
-                ikv_path: o.ikvs.first().cloned(),
+                ikv_paths: o.ikvs.clone(),
                 out_path: o.out_path.clone(),
+                manifest_path: o.manifest.clone(),
                 ctx: o.ctx,
                 hi_mode: o.ikvc2_mode,
                 salience_mode: o.salience_mode,

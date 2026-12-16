@@ -5,6 +5,70 @@
 //! When compiled without `nvcc` (e.g. `cargo check` on macOS), a compile-time stub
 //! is provided so host logic and unit tests type-check cleanly everywhere.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static VRAM_CAP_MIB: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_CUR_BYTES: AtomicUsize = AtomicUsize::new(0);
+static ALLOC_PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(not(cuda_enabled), allow(dead_code))]
+static BALLAST_BYTES: AtomicUsize = AtomicUsize::new(0);
+#[cfg_attr(not(cuda_enabled), allow(dead_code))]
+static CTX_OVERHEAD_BYTES: AtomicUsize = AtomicUsize::new(0);
+
+/// Set a hard physical CUDA VRAM ceiling in MiB (enforced via `cuMemAlloc` ballast inside `Gpu::new`).
+pub fn set_vram_cap_mib(mib: usize) {
+    VRAM_CAP_MIB.store(mib, Ordering::Relaxed);
+}
+
+pub fn get_vram_cap_mib() -> usize {
+    let v = VRAM_CAP_MIB.load(Ordering::Relaxed);
+    if v > 0 {
+        v
+    } else {
+        std::env::var("INK_VRAM_CAP_MIB")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[allow(dead_code)]
+pub struct VramAccounting {
+    pub cap_mib: usize,
+    pub ballast_bytes: usize,
+    pub context_overhead_bytes: usize,
+    pub alloc_cur_bytes: usize,
+    pub alloc_peak_bytes: usize,
+    pub cu_used_excl_ballast_bytes: usize,
+    pub cu_free_bytes: usize,
+    pub cu_total_bytes: usize,
+}
+
+#[inline]
+#[allow(dead_code)]
+fn track_alloc(len: usize) {
+    let cur = ALLOC_CUR_BYTES.fetch_add(len, Ordering::Relaxed) + len;
+    let mut prev = ALLOC_PEAK_BYTES.load(Ordering::Relaxed);
+    while cur > prev {
+        match ALLOC_PEAK_BYTES.compare_exchange_weak(
+            prev,
+            cur,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break,
+            Err(x) => prev = x,
+        }
+    }
+}
+
+#[inline]
+#[allow(dead_code)]
+fn track_free(len: usize) {
+    ALLOC_CUR_BYTES.fetch_sub(len, Ordering::Relaxed);
+}
+
 /// Device pointers passed by value to every CUDA kernel (56 bytes in constant param bank).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -33,11 +97,15 @@ pub struct DeviceInfo {
 #[cfg(cuda_enabled)]
 #[allow(dead_code)]
 mod imp {
-    use super::{DevPtrs, DeviceInfo};
+    use super::{
+        get_vram_cap_mib, track_alloc, track_free, DevPtrs, DeviceInfo, VramAccounting,
+        ALLOC_CUR_BYTES, ALLOC_PEAK_BYTES, BALLAST_BYTES, CTX_OVERHEAD_BYTES,
+    };
     use std::cell::RefCell;
     use std::collections::HashMap;
     use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
     use std::ptr;
+    use std::sync::atomic::Ordering;
 
     type CUresult = c_int;
     type CUdevice = c_int;
@@ -176,6 +244,7 @@ mod imp {
     impl Drop for Buf {
         fn drop(&mut self) {
             if self.ptr != 0 {
+                track_free(self.len);
                 unsafe {
                     let _ = cuMemFree_v2(self.ptr);
                 }
@@ -307,6 +376,8 @@ mod imp {
         module: CUmodule,
         pub stream: CUstream,
         funcs: RefCell<HashMap<String, CUfunction>>,
+        ballast_ptr: CUdeviceptr,
+        ballast_len: usize,
     }
 
     impl Gpu {
@@ -395,12 +466,52 @@ mod imp {
                     cuStreamCreate(&mut stream, CU_STREAM_NON_BLOCKING),
                     "cuStreamCreate",
                 );
+                let (mut free0, mut total0) = (0usize, 0usize);
+                check(cuMemGetInfo_v2(&mut free0, &mut total0), "cuMemGetInfo(init)");
+                let ctx_overhead = total0.saturating_sub(free0);
+                CTX_OVERHEAD_BYTES.store(ctx_overhead, Ordering::Relaxed);
+                let cap_mib = get_vram_cap_mib();
+                let mut ballast_ptr: CUdeviceptr = 0;
+                let mut ballast_len: usize = 0;
+                if cap_mib > 0 {
+                    let cap_bytes = cap_mib * (1usize << 20);
+                    if ctx_overhead >= cap_bytes {
+                        panic!(
+                            "CUDA VRAM cap {cap_mib} MiB is smaller than CUDA context/module overhead ({:.1} MiB)",
+                            ctx_overhead as f64 / 1_048_576.0
+                        );
+                    }
+                    let allow_free = cap_bytes - ctx_overhead;
+                    if free0 > allow_free {
+                        let want = (free0 - allow_free) & !0xFFFusize;
+                        if want > 0 {
+                            check(
+                                cuMemAlloc_v2(&mut ballast_ptr, want),
+                                &format!("cuMemAlloc(vram_cap_ballast={want})"),
+                            );
+                            ballast_len = want;
+                        }
+                    }
+                    BALLAST_BYTES.store(ballast_len, Ordering::Relaxed);
+                    let (mut free1, mut total1) = (0usize, 0usize);
+                    check(cuMemGetInfo_v2(&mut free1, &mut total1), "cuMemGetInfo(post-ballast)");
+                    eprintln!(
+                        "[inky-lambda] HARD CUDA VRAM CAP = {cap_mib} MiB (ballast={:.1} MiB, ctx_overhead={:.1} MiB, hardware_free_remaining={:.1} MiB)",
+                        ballast_len as f64 / 1_048_576.0,
+                        ctx_overhead as f64 / 1_048_576.0,
+                        free1 as f64 / 1_048_576.0
+                    );
+                } else {
+                    BALLAST_BYTES.store(0, Ordering::Relaxed);
+                }
                 let g = Gpu {
                     info,
                     ctx,
                     module,
                     stream,
                     funcs: RefCell::new(HashMap::new()),
+                    ballast_ptr,
+                    ballast_len,
                 };
                 for &k in kernels {
                     g.func(k);
@@ -413,6 +524,22 @@ mod imp {
             let (mut free, mut total) = (0usize, 0usize);
             unsafe { check(cuMemGetInfo_v2(&mut free, &mut total), "cuMemGetInfo") };
             (free, total)
+        }
+
+        pub fn vram_accounting(&self) -> VramAccounting {
+            let (free, total) = self.free_vram();
+            let ballast = BALLAST_BYTES.load(Ordering::Relaxed);
+            let used_total = total.saturating_sub(free);
+            VramAccounting {
+                cap_mib: get_vram_cap_mib(),
+                ballast_bytes: ballast,
+                context_overhead_bytes: CTX_OVERHEAD_BYTES.load(Ordering::Relaxed),
+                alloc_cur_bytes: ALLOC_CUR_BYTES.load(Ordering::Relaxed),
+                alloc_peak_bytes: ALLOC_PEAK_BYTES.load(Ordering::Relaxed),
+                cu_used_excl_ballast_bytes: used_total.saturating_sub(ballast),
+                cu_free_bytes: free,
+                cu_total_bytes: total,
+            }
         }
 
         pub fn func(&self, name: &str) -> CUfunction {
@@ -437,6 +564,7 @@ mod imp {
             unsafe {
                 check(cuMemAlloc_v2(&mut ptr, len), &format!("cuMemAlloc({len})"));
             }
+            track_alloc(len);
             Buf { ptr, len }
         }
 
@@ -978,6 +1106,10 @@ mod imp {
         fn drop(&mut self) {
             unsafe {
                 let _ = cuStreamSynchronize(self.stream);
+                if self.ballast_ptr != 0 {
+                    let _ = cuMemFree_v2(self.ballast_ptr);
+                    BALLAST_BYTES.store(0, Ordering::Relaxed);
+                }
                 let _ = cuStreamDestroy_v2(self.stream);
                 let _ = cuModuleUnload(self.module);
                 let _ = cuCtxDestroy_v2(self.ctx);
@@ -992,7 +1124,7 @@ mod imp {
 #[cfg(not(cuda_enabled))]
 #[allow(dead_code)]
 mod imp {
-    use super::{DevPtrs, DeviceInfo};
+    use super::{get_vram_cap_mib, DevPtrs, DeviceInfo, VramAccounting};
 
     pub struct Buf {
         pub ptr: u64,
@@ -1065,6 +1197,12 @@ mod imp {
         }
         pub fn free_vram(&self) -> (usize, usize) {
             (0, 0)
+        }
+        pub fn vram_accounting(&self) -> VramAccounting {
+            VramAccounting {
+                cap_mib: get_vram_cap_mib(),
+                ..Default::default()
+            }
         }
         pub fn buffer(&self, len: usize) -> Buf {
             Buf { ptr: 0, len }
