@@ -61,6 +61,40 @@ impl Tokenizer {
 
     pub fn is_special(&self, id: u32) -> bool { self.tok_type.get(id as usize) == Some(&3) }
 
+    #[allow(dead_code)]
+    pub fn byte_token(&self, b: u8) -> u32 { self.byte_to_id[b as usize] }
+
+    #[allow(dead_code)]
+    pub fn vocab_size(&self) -> usize { self.id_to_tok.len() }
+
+    /// Losslessly encode ANY arbitrary byte slice (valid UTF-8 or raw binary) into non-special
+    /// token IDs such that `tokens.iter().flat_map(|&id| self.decode_bytes(id))` reproduces
+    /// `bytes` 100% bit-for-bit identically.
+    pub fn encode_exact_bytes(&self, mut bytes: &[u8]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(bytes.len() / 3 + 16);
+        while !bytes.is_empty() {
+            match std::str::from_utf8(bytes) {
+                Ok(valid) => {
+                    self.encode_plain(valid, &mut out);
+                    break;
+                }
+                Err(e) => {
+                    let n_valid = e.valid_up_to();
+                    if n_valid > 0 {
+                        let valid = std::str::from_utf8(&bytes[..n_valid]).unwrap();
+                        self.encode_plain(valid, &mut out);
+                    }
+                    let bad_len = e.error_len().unwrap_or(bytes.len() - n_valid);
+                    for &b in &bytes[n_valid..n_valid + bad_len] {
+                        out.push(self.byte_to_id[b as usize]);
+                    }
+                    bytes = &bytes[n_valid + bad_len..];
+                }
+            }
+        }
+        out
+    }
+
     /// Raw bytes of one token (special tokens rendered literally).
     pub fn decode_bytes(&self, id: u32) -> Vec<u8> {
         let t = &self.id_to_tok[id as usize];

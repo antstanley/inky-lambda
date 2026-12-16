@@ -180,6 +180,7 @@ pub const SPARSE_KERNELS: &[&str] = &[
     "k_slab_gather_wht4",
     "k_attn_sparse_wht2_paged",
     "k_attn_sparse_wht2_chunk_paged",
+    "k_attn_ikvc",
 ];
 
 pub const TRELLIS_KERNELS: &[&str] = &[
@@ -1912,6 +1913,83 @@ impl LoopCdConfig {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct IkvcHeadEdit {
+    pub q_scale: f32,
+    pub sink_bias: f32,
+    pub v_gain: f32,
+    pub log_merge: f32,
+}
+
+impl Default for IkvcHeadEdit {
+    fn default() -> Self {
+        Self {
+            q_scale: 1.0,
+            sink_bias: 0.0,
+            v_gain: 1.0,
+            log_merge: 0.0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct IkvcAttnArgs {
+    k_codes_ptr: u64,
+    v_codes_ptr: u64,
+    k_scales_ptr: u64,
+    v_scales_ptr: u64,
+    edit_ptr: u64,
+    proj_k_ptr: u64,
+    proj_v_ptr: u64,
+    pos: u32,
+    cap: u32,
+    slot_idx: u32,
+    n_super: u32,
+    orig_toks: u32,
+    merge_factor: u32,
+    rank: u32,
+    k_bits: u32,
+    v_bits: u32,
+    nsplit: u32,
+    q_off: u32,
+    r_off: u32,
+    sink_off: u32,
+    part_off: u32,
+    relbias_w: u32,
+    flags: u32,
+}
+
+struct IkvcGpuState {
+    k_codes: Buf,
+    v_codes: Buf,
+    k_scales: Buf,
+    v_scales: Buf,
+    edit: Option<Buf>,
+    proj_k: Option<Buf>,
+    proj_v: Option<Buf>,
+    orig_toks: usize,
+    n_super: usize,
+    merge_factor: usize,
+    rank: usize,
+    k_bits: usize,
+    v_bits: usize,
+    edit_gen: u64,
+}
+
+impl IkvcGpuState {
+    fn total_vram_bytes(&self) -> usize {
+        self.k_codes.len()
+            + self.v_codes.len()
+            + self.k_scales.len()
+            + self.v_scales.len()
+            + self.edit.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.proj_k.as_ref().map(|b| b.len()).unwrap_or(0)
+            + self.proj_v.as_ref().map(|b| b.len()).unwrap_or(0)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct GraphKey {
     kv_swa_ptr: u64,
@@ -1947,6 +2025,8 @@ struct GraphKey {
     argmax: bool,
     loopcd_bits: u32,
     loopcd_adaptive: bool,
+    ikvc_ptr: u64,
+    ikvc_edit_gen: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2015,6 +2095,8 @@ pub struct Engine {
     ivf_aux: RefCell<Option<IvfAux>>,
     sparse_ivf: RefCell<Option<LaneSparseIvf>>,
     host_paged: RefCell<Option<HostPagedState>>,
+    ikvc: RefCell<Option<IkvcGpuState>>,
+    det_simt_moe: Cell<bool>,
     shared_prefix: RefCell<Option<SharedPrefix>>,
     decode_graph: RefCell<Option<(GraphKey, CudaGraph)>>,
     batch_graphs: RefCell<HashMap<BatchGraphKey, CudaGraph>>,
@@ -2552,6 +2634,8 @@ impl Engine {
             ivf_aux: RefCell::new(None),
             sparse_ivf: RefCell::new(None),
             host_paged: RefCell::new(None),
+            ikvc: RefCell::new(None),
+            det_simt_moe: Cell::new(false),
             shared_prefix: RefCell::new(None),
             decode_graph: RefCell::new(None),
             batch_graphs: RefCell::new(HashMap::new()),
@@ -2663,6 +2747,8 @@ impl Engine {
         };
         if let Some(ref hp) = *self.host_paged.borrow() {
             hp.local_pos_base + local_cap
+        } else if let Some(ref ikvc) = *self.ikvc.borrow() {
+            ikvc.orig_toks + local_cap
         } else {
             local_cap
         }
@@ -2680,8 +2766,16 @@ impl Engine {
             .unwrap_or(0)
     }
 
+    pub fn ikvc_vram_bytes(&self) -> usize {
+        self.ikvc
+            .borrow()
+            .as_ref()
+            .map(|k| k.total_vram_bytes())
+            .unwrap_or(0)
+    }
+
     pub fn active_kv_and_index_vram_bytes(&self) -> usize {
-        self.kv_bytes() + self.sparse_bytes() + self.host_paged_vram_bytes()
+        self.kv_bytes() + self.sparse_bytes() + self.host_paged_vram_bytes() + self.ikvc_vram_bytes()
     }
 
     pub fn kv_bytes(&self) -> usize {
@@ -4218,6 +4312,221 @@ impl Engine {
         if self.host_paged.borrow().is_some() {
             self.clear_host_paged();
         }
+        if self.ikvc.borrow().is_some() {
+            self.clear_ikvc();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn is_trellis(&self) -> bool {
+        self.trellis.is_some()
+    }
+
+    pub fn set_det_simt_moe(&self, enabled: bool) {
+        self.det_simt_moe.set(enabled);
+    }
+
+    pub fn alloc_cs_snapshot(&self) -> Buf {
+        self.gpu.buffer(self.cs.borrow().len())
+    }
+
+    pub fn save_cs_gpu(&self, dst: &Buf) {
+        let cs = self.cs.borrow();
+        self.gpu.copy_d2d_async(&cs, 0, dst, 0, cs.len());
+    }
+
+    pub fn restore_cs_gpu(&self, src: &Buf) {
+        let cs = self.cs.borrow();
+        self.gpu.copy_d2d_async(src, 0, &cs, 0, cs.len());
+    }
+
+    pub fn alloc_swa_snapshot(&self) -> Buf {
+        self.gpu.buffer(self.kv_swa.borrow().len())
+    }
+
+    pub fn save_swa_gpu(&self, dst: &mut Buf) {
+        let swa = self.kv_swa.borrow();
+        if dst.len() < swa.len() {
+            *dst = self.gpu.buffer(swa.len());
+        }
+        self.gpu.copy_d2d_async(&swa, 0, dst, 0, swa.len());
+    }
+
+    pub fn restore_swa_gpu(&self, src: &Buf) {
+        let swa = self.kv_swa.borrow();
+        debug_assert!(src.len() >= swa.len());
+        self.gpu.copy_d2d_async(src, 0, &swa, 0, swa.len());
+    }
+
+    #[allow(dead_code)]
+    pub fn full_layer_phys_indices(&self) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        for (slot, &(is_swa, full_idx)) in self.slot_kind.iter().enumerate() {
+            if !is_swa {
+                let ip = if slot < N_PHYS {
+                    slot
+                } else {
+                    LOOP_START + (slot - N_PHYS) % (LOOP_END - LOOP_START)
+                };
+                out.push((full_idx, ip));
+            }
+        }
+        out.sort_by_key(|&(fi, _)| fi);
+        out
+    }
+
+    #[allow(dead_code)]
+    pub fn read_pb_f32(&self, byte_off: u32, count: usize) -> Vec<f32> {
+        let mut v = vec![0.0f32; count];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, count * 4) };
+        self.gpu.download_at(&self.pb, byte_off as usize, bytes);
+        v
+    }
+
+    #[allow(dead_code)]
+    pub fn write_pb_f32(&self, byte_off: u32, vals: &[f32]) {
+        let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
+        self.gpu.upload_at(&self.pb, byte_off as usize, bytes);
+        self.gpu.sync();
+    }
+
+    pub fn clear_ikvc(&self) {
+        if self.decode_graph.borrow().is_some() {
+            self.gpu.sync();
+            self.decode_graph.borrow_mut().take();
+        }
+        self.ikvc.borrow_mut().take();
+        let zero = [0u8; 8];
+        self.gpu.upload_at(&self.ctr, 8 * 4, &zero);
+    }
+
+    /// Mount an ultra-compressed direct-attention `.ikvc` prefix into VRAM WITHOUT expanding to
+    /// `WHT-KV4`. Allocates only a tiny local tail (`local_cap`, e.g. 2048 tok = 17 MiB) for
+    /// user prompt + generated tokens, and sets `D.ctr[8] = orig_toks`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mount_ikvc(
+        &self,
+        k_codes: &[u32],
+        v_codes: &[u32],
+        k_scales: &[u16],
+        v_scales: &[u16],
+        edits: Option<&[IkvcHeadEdit]>,
+        proj_k: Option<&[f32]>,
+        proj_v: Option<&[f32]>,
+        orig_toks: usize,
+        n_super: usize,
+        merge_factor: usize,
+        rank: usize,
+        k_bits: usize,
+        v_bits: usize,
+        local_cap: usize,
+        kv_swa: Option<&[u8]>,
+        swa_len: usize,
+        cs: Option<&[u8]>,
+    ) -> Result<(), String> {
+        if self.kv_mode != KvMode::Kv4 {
+            return Err("mount_ikvc requires --kv4 mode".into());
+        }
+        if orig_toks + local_cap > self.max_ctx {
+            return Err(format!(
+                "mount_ikvc: orig_toks ({orig_toks}) + local_cap ({local_cap}) > max_ctx ({})",
+                self.max_ctx
+            ));
+        }
+        self.clear_ikvc();
+        self.clear_host_paged();
+        self.sparse_sum.borrow_mut().take();
+        self.sparse_ivf.borrow_mut().take();
+
+        let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
+        let n_swa = N_SLOT - n_full;
+        let rb = self.kv_mode.row_bytes();
+        let lcap = local_cap.max(256).div_ceil(64) * 64;
+        if self.swa_cap.get() < EXT {
+            *self.kv_swa.borrow_mut() = self.gpu.buffer_zeroed(n_swa * 2 * NKV * EXT * rb);
+            self.swa_cap.set(EXT);
+        }
+        *self.kv_full.borrow_mut() = self.gpu.buffer_zeroed(n_full * 2 * NKV * lcap * rb);
+        self.full_cap.set(lcap);
+        self.gpu.zero_async(&self.cs.borrow());
+        self.gpu.sync();
+
+        let as_bytes_u32 = |s: &[u32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4)
+        };
+        let as_bytes_u16 = |s: &[u16]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 2)
+        };
+        let as_bytes_f32 = |s: &[f32]| unsafe {
+            std::slice::from_raw_parts(s.as_ptr() as *const u8, s.len() * 4)
+        };
+        let k_codes_buf = self.gpu.buffer_with(as_bytes_u32(k_codes));
+        let v_codes_buf = self.gpu.buffer_with(as_bytes_u32(v_codes));
+        let k_scales_buf = self.gpu.buffer_with(as_bytes_u16(k_scales));
+        let v_scales_buf = self.gpu.buffer_with(as_bytes_u16(v_scales));
+        let edit_buf = edits.map(|e| {
+            let b = unsafe {
+                std::slice::from_raw_parts(e.as_ptr() as *const u8, std::mem::size_of_val(e))
+            };
+            self.gpu.buffer_with(b)
+        });
+        let proj_k_buf = proj_k.map(|p| self.gpu.buffer_with(as_bytes_f32(p)));
+        let proj_v_buf = proj_v.map(|p| self.gpu.buffer_with(as_bytes_f32(p)));
+
+        let base_u32 = [orig_toks as u32, 0u32];
+        let base_bytes = unsafe { std::slice::from_raw_parts(base_u32.as_ptr() as *const u8, 8) };
+        self.gpu.upload_at(&self.ctr, 8 * 4, base_bytes);
+
+        if let (Some(swa_b), Some(cs_b)) = (kv_swa, cs) {
+            if swa_len > 0 {
+                self.restore_swa_tail_from_ikv(0, orig_toks, swa_len, swa_b, cs_b);
+            } else {
+                self.swa_valid_from.set(orig_toks);
+                self.gpu.upload_at(&self.cs.borrow(), 0, cs_b);
+            }
+        } else {
+            self.swa_valid_from.set(orig_toks);
+        }
+
+        *self.ikvc.borrow_mut() = Some(IkvcGpuState {
+            k_codes: k_codes_buf,
+            v_codes: v_codes_buf,
+            k_scales: k_scales_buf,
+            v_scales: v_scales_buf,
+            edit: edit_buf,
+            proj_k: proj_k_buf,
+            proj_v: proj_v_buf,
+            orig_toks,
+            n_super,
+            merge_factor,
+            rank,
+            k_bits,
+            v_bits,
+            edit_gen: 1,
+        });
+        self.gpu.sync();
+        Ok(())
+    }
+
+    /// Hot-swap Weight-Space Edits (`IkvcHeadEdit[8*24]`) on an already-mounted `.ikvc` prefix
+    /// with ZERO reloading of compressed KV bytes!
+    #[allow(dead_code)]
+    pub fn update_ikvc_edits(&self, edits: Option<&[IkvcHeadEdit]>) {
+        if self.decode_graph.borrow().is_some() {
+            self.gpu.sync();
+            self.decode_graph.borrow_mut().take();
+        }
+        let mut slot = self.ikvc.borrow_mut();
+        if let Some(ref mut st) = *slot {
+            st.edit = edits.map(|e| {
+                let b = unsafe {
+                    std::slice::from_raw_parts(e.as_ptr() as *const u8, std::mem::size_of_val(e))
+                };
+                self.gpu.buffer_with(b)
+            });
+            st.edit_gen = st.edit_gen.wrapping_add(1);
+            self.gpu.sync();
+        }
     }
 
     pub fn save_cs(&self) -> Vec<u8> {
@@ -4516,7 +4825,7 @@ impl Engine {
         };
         self.go(cls, "k_trellis_rot_in", kv_ptr, &ri, (t, 1, 1), 256);
 
-        if use_wmma && t >= 8 {
+        if use_wmma && t >= 8 && !self.det_simt_moe.get() {
             let wd = TrellisWdecArgs {
                 codes_off: tw.codes_off,
                 desc_off: tw.desc_off,
@@ -4562,12 +4871,12 @@ impl Engine {
                 n: tw.n,
                 n_part: 1,
                 rbs_g: tw.rbs_g,
-                mode: if t == 1 { 0 } else { 2 },
+                mode: if t == 1 && !self.det_simt_moe.get() { 0 } else { 2 },
                 n_tok: t as u32,
                 ..Default::default()
             };
             let mb = (tw.m / 16) as usize;
-            let gx = if t == 1 { mb.div_ceil(2) } else { mb };
+            let gx = if t == 1 && !self.det_simt_moe.get() { mb.div_ceil(2) } else { mb };
             self.go(cls, "k_trellis_mm_dec", kv_ptr, &mm, (gx, 1, 1), 256);
         }
 
@@ -4786,7 +5095,7 @@ impl Engine {
             n_part: 2,
             ..Default::default()
         };
-        if tile >= 16 {
+        if tile >= 16 && !self.det_simt_moe.get() {
             self.go(C_GU, "k_trellis_mm_moe_prefill", kv_ptr, &mm_gu, ((gu.m as usize).div_ceil(64), 2, max_tiles), 256);
         } else {
             self.go(C_GU, "k_trellis_mm_moe_simt", kv_ptr, &mm_gu, ((gu.m / 16) as usize, 2, max_tiles), 256);
@@ -4849,7 +5158,7 @@ impl Engine {
             n_part: 1,
             ..Default::default()
         };
-        if tile >= 16 {
+        if tile >= 16 && !self.det_simt_moe.get() {
             self.go(C_DOWN, "k_trellis_mm_moe_prefill", kv_ptr, &mm_dn, ((dn.m as usize).div_ceil(64), 1, max_tiles), 256);
         } else {
             self.go(C_DOWN, "k_trellis_mm_moe_simt", kv_ptr, &mm_dn, ((dn.m / 16) as usize, 1, max_tiles), 256);
@@ -4906,12 +5215,12 @@ impl Engine {
                 n: g.n,
                 n_part: 1,
                 rbs_g: g.rbs_g,
-                mode: if t == 1 { 4 } else { 2 },
+                mode: if t == 1 && !self.det_simt_moe.get() { 4 } else { 2 },
                 n_tok: t as u32,
                 ..Default::default()
             };
             let mb = (g.m / 16) as usize;
-            if t == 1 {
+            if t == 1 && !self.det_simt_moe.get() {
                 let sm = (self.gpu.info.sm_count as usize).max(1);
                 let gx = mb.div_ceil(2).min(sm * 3).max(1);
                 self.go(C_LMHEAD, "k_trellis_mm_head_b1", kv_ptr, &mm, (gx, 1, 1), 256);
@@ -4973,7 +5282,7 @@ impl Engine {
         }
         // For tiny t (decode t=1..3), 768-thread k_mix saturates SMs better across E=2304;
         // for batched prefill (t>=4), barrier-free single-warp analytic Gram k_mix_b shines!
-        if t < 4 {
+        if t < 4 && !self.det_simt_moe.get() {
             self.go(cls, "k_mix", self.kv_swa.borrow().ptr, &ma, (jobs.len(), t, 1), 768);
         } else {
             self.go(cls, "k_mix_b", self.kv_swa.borrow().ptr, &ma, (t.div_ceil(4), jobs.len(), 1), 128);
@@ -5085,7 +5394,8 @@ impl Engine {
     pub fn encode_step(&self, pos: usize, logits: bool, argmax: bool) {
         assert!(pos < self.kv_capacity(), "K/V capacity exceeded: call reserve() first");
         let hp_active = self.host_paged.borrow().is_some();
-        if self.sparse_cfg.get().enabled && !hp_active {
+        let ikvc_active = self.ikvc.borrow().is_some();
+        if self.sparse_cfg.get().enabled && !hp_active && !ikvc_active {
             self.summarize_up_to(pos);
             if self.ivf_cfg.get().enabled {
                 if let Some(nfar) = self.sparse_nfar(pos) {
@@ -5126,6 +5436,8 @@ impl Engine {
             let full_nsplit = Self::graph_nsplit(self.full_cap.get());
             let sp_nfar = if hp_active {
                 self.host_paged.borrow().as_ref().map(|h| h.nfar).unwrap_or(0)
+            } else if ikvc_active {
+                0
             } else {
                 self.sparse_nfar(pos).unwrap_or(0)
             };
@@ -5198,6 +5510,11 @@ impl Engine {
             } else {
                 (0, 0, 0)
             };
+            let (ikvc_ptr, ikvc_edit_gen) = if let Some(ref k) = *self.ikvc.borrow() {
+                (k.k_codes.ptr, k.edit_gen)
+            } else {
+                (0, 0)
+            };
             let key = GraphKey {
                 kv_swa_ptr: self.kv_swa.borrow().ptr,
                 kv_full_ptr: self.kv_full.borrow().ptr,
@@ -5232,6 +5549,8 @@ impl Engine {
                 argmax,
                 loopcd_bits: lcd.omega.to_bits(),
                 loopcd_adaptive: lcd.adaptive,
+                ikvc_ptr,
+                ikvc_edit_gen,
             };
             let mut slot = self.decode_graph.borrow_mut();
             let hit = slot.as_ref().is_some_and(|(k, _)| *k == key);
@@ -5490,7 +5809,66 @@ impl Engine {
         } else {
             self.kv_full.borrow().ptr
         };
-        if !l.swa && !ro_state {
+        if !l.swa && !ro_state && self.ikvc.borrow().is_some() {
+            let ikvc_ref = self.ikvc.borrow();
+            let ikvc = ikvc_ref.as_ref().unwrap();
+            let slot_idx = self.slot_kind[slot].1 as u32;
+            let kpa = KvPrepDecWht4Args {
+                pos: pos as u32,
+                cap: kcap,
+                slot_idx,
+                cs_off: cs_slot,
+                q_off: ar.q,
+                k_off: ar.k,
+                v_off: ar.v,
+                r_off: ar.rel,
+                kdyn_off: if l.kconvp.is_some() { ar.kdyn as i32 } else { -1 },
+                vdyn_off: if l.vconvp.is_some() { ar.vdyn as i32 } else { -1 },
+                kconv_w: l.k_conv,
+                vconv_w: l.v_conv,
+                qclip_w: l.q_clip,
+                relclip_w: l.rel_clip,
+                tau,
+                flags: (if graph_splits.is_some() { 2 } else { 0 }) | 4,
+            };
+            self.go(C_KVPREP, "k_kvprep_wht4_dec", kv_ptr, &kpa, (NKV, 1, 1), 128);
+
+            let nsplit = (ikvc.n_super / 256).clamp(1, 32).min(MAX_SPLIT);
+            let ia = IkvcAttnArgs {
+                k_codes_ptr: ikvc.k_codes.ptr,
+                v_codes_ptr: ikvc.v_codes.ptr,
+                k_scales_ptr: ikvc.k_scales.ptr,
+                v_scales_ptr: ikvc.v_scales.ptr,
+                edit_ptr: ikvc.edit.as_ref().map(|b| b.ptr).unwrap_or(0),
+                proj_k_ptr: ikvc.proj_k.as_ref().map(|b| b.ptr).unwrap_or(0),
+                proj_v_ptr: ikvc.proj_v.as_ref().map(|b| b.ptr).unwrap_or(0),
+                pos: pos as u32,
+                cap: kcap,
+                slot_idx,
+                n_super: ikvc.n_super as u32,
+                orig_toks: ikvc.orig_toks as u32,
+                merge_factor: ikvc.merge_factor as u32,
+                rank: ikvc.rank as u32,
+                k_bits: ikvc.k_bits as u32,
+                v_bits: ikvc.v_bits as u32,
+                nsplit: nsplit as u32,
+                q_off: ar.q,
+                r_off: ar.rel,
+                sink_off: ar.sink,
+                part_off: ar.part,
+                relbias_w: l.rel_bias,
+                flags: if graph_splits.is_some() { 1 } else { 0 },
+            };
+            self.go(C_ATTN, "k_attn_ikvc", kv_ptr, &ia, (nsplit, NKV, 1), 128);
+
+            let ca = CombineArgs {
+                part_off: ar.part,
+                nsplit: nsplit as u32,
+                gate_off: ar.gate,
+                out_off: ar.attn_g,
+            };
+            self.go(C_COMB, "k_attn_combine", kv_ptr, &ca, (NH, 1, 1), 128);
+        } else if !l.swa && !ro_state {
             let hp_ref = self.host_paged.borrow();
             if let Some(hp) = hp_ref.as_ref() {
                 let cfg = self.sparse_cfg.get();
@@ -6151,6 +6529,129 @@ impl Engine {
             };
         }
         self.go(C_CTRLN, "k_ctrl_apply_b", self.kv_swa.borrow().ptr, &a, (t, jobs.len(), 1), 256);
+    }
+
+    /// Run chunked prefill on `[p0 .. p0 + t)` and return full-vocabulary `[t, n_vocab]` FP32
+    /// logits for EVERY token in the chunk (used by `ilogs` compression & `--spec-unzip`!).
+    pub fn encode_prefill_all_logits(&self, p0: usize, t: usize, use_prefix: bool) -> Vec<f32> {
+        let pfx_len = if use_prefix {
+            let (pl, _) = self
+                .upload_prefix_desc()
+                .expect("encode_prefill_all_logits(use_prefix=true) requires mounted SharedPrefix");
+            assert!(p0 >= pl, "suffix p0 ({p0}) must be >= prefix_len ({pl})");
+            assert!(
+                t >= 1 && t <= self.chunk && (p0 + t - pl) <= self.kv_capacity(),
+                "suffix K/V capacity exceeded"
+            );
+            pl
+        } else {
+            assert!(
+                t >= 1 && t <= self.chunk && p0 + t <= self.kv_capacity(),
+                "K/V capacity exceeded"
+            );
+            if self.sparse_cfg.get().enabled && p0 > 0 {
+                self.summarize_up_to(p0);
+            }
+            0
+        };
+        let _ = pfx_len;
+        self.ensure_batch(t);
+        let b = self.ba.get();
+        if let Some(tr) = &self.trellis {
+            self.trellis_embed(tr, b.vec(0), b.vec(0), p0 as u32, 0, t);
+        } else {
+            let ea = EmbedArgs {
+                emb_lo: self.tok_embd.off as u32,
+                emb_hi: (self.tok_embd.off >> 32) as u32,
+                row_bytes: self.tok_embd.row_bytes,
+                norm_off: self.tok_norm,
+                out0: b.vec(0),
+                out1: b.vec(0),
+                tok_index: p0 as u32,
+                eps: self.eps,
+            };
+            self.go(C_EMBED, "k_embed", self.kv_swa.borrow().ptr, &ea, (t, 1, 1), 256);
+        }
+
+        let mut va = VecAlloc { next: 1, n: B_NVEC };
+        let mut blocks: Vec<usize> = Vec::new();
+        let mut cur = 0usize;
+
+        for ip in 0..LOOP_START {
+            cur = self.layer_b(p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], use_prefix);
+        }
+        let prelude = cur;
+        let prelude_blocks = blocks.clone();
+        let mut bank = (0usize, 0usize);
+        for pass in 0..N_PASS {
+            if pass > 0 {
+                cur = prelude;
+                blocks = prelude_blocks.clone();
+            }
+            let msg = if pass > 0 { Some(bank) } else { None };
+            let pinned: Vec<usize> = {
+                let mut p = vec![prelude];
+                if pass > 0 {
+                    p.push(bank.0);
+                    p.push(bank.1);
+                }
+                p
+            };
+            for ip in LOOP_START..LOOP_END {
+                cur = self.layer_b(p0, t, slot_of(pass, ip), ip, cur, &mut blocks, msg, &mut va, &pinned, use_prefix);
+            }
+            bank = (blocks[prelude_blocks.len() + 1], cur);
+        }
+        for ip in LOOP_END..N_PHYS {
+            cur = self.layer_b(p0, t, ip, ip, cur, &mut blocks, None, &mut va, &[], use_prefix);
+        }
+        if !use_prefix && self.sparse_cfg.get().enabled {
+            self.summarize_up_to(p0 + t);
+        }
+
+        let mut st: Vec<u32> = blocks.iter().map(|&v| b.vec(v)).collect();
+        st.push(b.vec(cur));
+        let j = self.mix_job_off(
+            &st,
+            self.output_res_query as i32,
+            1,
+            &[b.fin],
+            &[self.output_norm as i32],
+            E as u32,
+        );
+        self.mix_t(C_OMIX, &[j], t);
+
+        let blogits_ptr = {
+            let mut slot = self.batch_logits.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(self.gpu.buffer(MAX_BATCH_LANES * self.n_vocab_pad * 4));
+            }
+            slot.as_ref().unwrap().ptr
+        };
+
+        let mut all_logits = vec![0.0f32; t * self.n_vocab];
+        let mut t0 = 0usize;
+        while t0 < t {
+            let sub = (t - t0).min(MAX_BATCH_LANES);
+            let fin_off = b.fin + (t0 * E) as u32;
+            if let Some(tr) = &self.trellis {
+                self.trellis_head(tr, fin_off, 0, self.n_vocab_pad as u32, sub, Some(blogits_ptr));
+            } else {
+                self.mv_b(C_LMHEAD, &[Self::gseg(&self.output, fin_off, 0)], sub, Some(blogits_ptr));
+            }
+            self.gpu.sync();
+            let bl_ref = self.batch_logits.borrow();
+            let bl_buf = bl_ref.as_ref().unwrap();
+            for i in 0..sub {
+                let dst = &mut all_logits[(t0 + i) * self.n_vocab..(t0 + i + 1) * self.n_vocab];
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, self.n_vocab * 4)
+                };
+                self.gpu.download_at(bl_buf, i * self.n_vocab_pad * 4, bytes);
+            }
+            t0 += sub;
+        }
+        all_logits
     }
 
     pub fn encode_prefill(&self, p0: usize, t: usize, logits: bool, argmax: bool) {
@@ -6903,7 +7404,9 @@ impl Engine {
             a.seg[i].tile_start = tiles;
             tiles += sg.nrows.div_ceil(4);
         }
-        let kname = if b <= 4 {
+        let kname = if self.det_simt_moe.get() {
+            "k_mv_b16"
+        } else if b <= 4 {
             "k_mv_b4"
         } else if b <= 8 {
             "k_mv_b8"
@@ -6960,6 +7463,25 @@ impl Engine {
             };
         }
         self.go(C_CTRLN, "k_ctrl_apply_b", self.kv_swa.borrow().ptr, &a, (b, jobs.len(), 1), 256);
+    }
+
+    /// Execute one FP32 SIMT decode step simultaneously across `1..=16` independent parallel lanes
+    /// (optionally sharing a zero-copy `SharedPrefix` `.ikv` cartridge!) and return full-vocabulary
+    /// `[b, n_vocab]` FP32 logits for all `b` lanes. Bit-exact identical across compress & decompress!
+    pub fn step_lanes_batch_logits(&self, batch: &mut [BatchLane<'_>], use_prefix: bool) -> Vec<f32> {
+        let _ = self.step_lanes_batch_with_prefix(batch, use_prefix);
+        let b = batch.len();
+        let bl_ref = self.batch_logits.borrow();
+        let bl_buf = bl_ref.as_ref().expect("batch_logits allocated");
+        let mut out = vec![0.0f32; b * self.n_vocab];
+        for i in 0..b {
+            let dst = &mut out[i * self.n_vocab..(i + 1) * self.n_vocab];
+            let bytes = unsafe {
+                std::slice::from_raw_parts_mut(dst.as_mut_ptr() as *mut u8, self.n_vocab * 4)
+            };
+            self.gpu.download_at(bl_buf, i * self.n_vocab_pad * 4, bytes);
+        }
+        out
     }
 
     /// Execute one decode step simultaneously across `1..=16` independent active lanes.
@@ -7551,6 +8073,8 @@ mod tests {
         assert_eq!(size_of::<SlabGatherArgs>(), 48);
         assert_eq!(size_of::<SparseAttnPagedArgs>(), 128);
         assert_eq!(size_of::<SparseChunkAttnPagedArgs>(), 136);
+        assert_eq!(size_of::<IkvcHeadEdit>(), 16);
+        assert_eq!(size_of::<IkvcAttnArgs>(), 120);
         assert_eq!(size_of::<TrellisEmbedArgs>(), 72);
         assert_eq!(size_of::<TrellisRotInArgs>(), 80);
         assert_eq!(size_of::<TrellisMmArgs>(), 96);

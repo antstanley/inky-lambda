@@ -2274,6 +2274,364 @@ extern "C" __global__ void k_attn_sparse_wht2_chunk_paged(DevPtrs D, SparseChunk
     }
 }
 
+// -----------------------------------------------------------------------------
+// 8. Phase B: Direct Compressed-`.ikvc` Execution (`k_attn_ikvc` & `k_attn_ikvc_chunk`)
+//    Reads ultra-compressed 2-bit Lloyd-Max / 1-bit sign / PCA-subspace / M:1 temporal-merged
+//    `.ikvc` KV directly in global NoPE attention WITHOUT expanding to WHT-KV4 in VRAM!
+//    Supports optional Zero-SGD Weight-Space Edits (`IkvcHeadEdit` + `P_K` / `P_V` subspace folding).
+
+// 1-bit optimal N(0,1) Lloyd-Max reconstruction: +/- sqrt(2 / pi) = +/- 0.7978845608f
+__device__ __forceinline__ float lm1_deq(uint32_t bit) {
+    return (bit & 1u) ? 0.7978845608f : -0.7978845608f;
+}
+
+struct __align__(16) IkvcHeadEdit {
+    float q_scale;   // inverse key-attenuation temperature scale (1.0 unedited)
+    float sink_bias; // calibrated attention-sink offset (0.0 unedited)
+    float v_gain;    // MMSE output/value gain calibration (1.0 unedited)
+    float log_merge; // ln(merge_factor) multiplicity weight (0.0 unedited)
+};
+
+struct IkvcAttnArgs {
+    uint64_t k_codes_ptr;
+    uint64_t v_codes_ptr;
+    uint64_t k_scales_ptr;
+    uint64_t v_scales_ptr;
+    uint64_t edit_ptr;     // IkvcHeadEdit[n_full][NH] (0 = unedited defaults)
+    uint64_t proj_k_ptr;   // optional float[n_full][NKV][rank][128] (0 = identity / WHT coords)
+    uint64_t proj_v_ptr;   // optional float[n_full][NKV][rank][128] (0 = identity / WHT coords)
+    uint32_t pos, cap, slot_idx, n_super;
+    uint32_t orig_toks, merge_factor, rank, k_bits;
+    uint32_t v_bits, nsplit, q_off, r_off;
+    uint32_t sink_off, part_off, relbias_w, flags; // bit 0 = dyn_pos via D.ctr[0]
+};
+
+// Helper: unpack one coordinate `d` (0 <= d < rank) from packed 2-bit or 1-bit code row.
+__device__ __forceinline__ float ikvc_unpack_coord(const uint32_t* row, uint32_t d, uint32_t bits) {
+    if (bits == 2u) {
+        const uint32_t w = row[d >> 4];
+        const uint32_t q = (w >> ((d & 15u) * 2u)) & 3u;
+        return lm2_deq(q);
+    } else {
+        const uint32_t w = row[d >> 5];
+        const uint32_t q = (w >> (d & 31u)) & 1u;
+        return lm1_deq(q);
+    }
+}
+
+// Decode split-K direct compressed `.ikvc` attention + exact local WHT-KV4 tail.
+// Grid: (nsplit, NKV, 1), block: 128 threads (4 warps).
+// Followed by standard `k_attn_combine` (inverse WHT-128 + Rademacher D + sigmoid gate).
+extern "C" __global__ void k_attn_ikvc(DevPtrs D, IkvcAttnArgs a) {
+    __shared__ float4 qs4[3][HD / 4];
+    __shared__ float  qproj[3][HD];
+    __shared__ float  rs[3][NREL];
+    __shared__ float  ms_[4][3], ls_[4][3];
+    __shared__ float4 os_[4][3][32];
+    __shared__ float  opfx_sh[3][HD];
+
+    const uint8_t*  PB  = (const uint8_t*)D.pb;
+    float*          A   = (float*)D.act;
+    const uint32_t* KV  = (const uint32_t*)D.kv;
+
+    const uint32_t sp = blockIdx.x, g = blockIdx.y;
+    const int tid  = threadIdx.x;
+    const int sg   = tid >> 5;
+    const int lane = tid & 31;
+
+    const IkvcHeadEdit* ED = (const IkvcHeadEdit*)a.edit_ptr;
+    float q_scale[3], sink_bias[3], v_gain[3], log_merge[3];
+    float sink[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        const uint32_t Hq = g * 3u + h;
+        ((float*)qs4[h])[tid] = A[a.q_off + Hq * HD + tid];
+        sink[h] = A[a.sink_off + Hq];
+        if (ED != nullptr) {
+            const IkvcHeadEdit ed = ED[a.slot_idx * NH + Hq];
+            q_scale[h]   = ed.q_scale;
+            sink_bias[h] = ed.sink_bias;
+            v_gain[h]    = ed.v_gain;
+            log_merge[h] = ed.log_merge;
+        } else {
+            q_scale[h]   = 1.0f;
+            sink_bias[h] = 0.0f;
+            v_gain[h]    = 1.0f;
+            log_merge[h] = 0.0f;
+        }
+    }
+    if (tid < 48) {
+        const uint32_t h = tid / 16, i = tid % 16, Hq = g * 3u + h;
+        rs[h][i] = A[a.r_off + Hq * NREL + i];
+    }
+    __syncthreads();
+
+    // Prepare compressed-space query `qproj[h][0..rank)`:
+    // Either subspace-folded W_Q' = P_K^T W_Q (`proj_k_ptr != 0`) or direct scaled WHT coords.
+    const uint32_t rank = a.rank;
+    const float* pk_base = (a.proj_k_ptr != 0ull)
+        ? ((const float*)a.proj_k_ptr + ((uint64_t)(a.slot_idx * NKV + g) * rank) * HD)
+        : nullptr;
+    const float* pv_base = (a.proj_v_ptr != 0ull)
+        ? ((const float*)a.proj_v_ptr + ((uint64_t)(a.slot_idx * NKV + g) * rank) * HD)
+        : nullptr;
+
+    if (pk_base != nullptr) {
+        // Each thread computes dot(P_K[d, :], q[h]) for d = tid (when tid < rank)
+        if ((uint32_t)tid < rank) {
+            const float* pk_row = pk_base + (uint64_t)tid * HD;
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                const float* qsrc = (const float*)qs4[h];
+                float s = 0.0f;
+                for (int d = 0; d < HD; ++d) s += pk_row[d] * qsrc[d];
+                qproj[h][tid] = s * q_scale[h];
+            }
+        } else {
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) qproj[h][tid] = 0.0f;
+        }
+    } else {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            qproj[h][tid] = ((uint32_t)tid < rank) ? (((const float*)qs4[h])[tid] * q_scale[h]) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    const uint32_t k_words = (rank * a.k_bits) >> 5;
+    const uint32_t v_words = (rank * a.v_bits) >> 5;
+    const uint64_t stream_id = (uint64_t)a.slot_idx * NKV + g;
+    const uint32_t* KCODE = (const uint32_t*)a.k_codes_ptr + stream_id * a.n_super * k_words;
+    const uint32_t* VCODE = (const uint32_t*)a.v_codes_ptr + stream_id * a.n_super * v_words;
+    const uint16_t* KSC   = (const uint16_t*)a.k_scales_ptr + stream_id * a.n_super;
+    const uint16_t* VSC   = (const uint16_t*)a.v_scales_ptr + stream_id * a.n_super;
+
+    const int kk = lane >> 2; // 0..7 super-tokens per warp iteration
+    const int pp = lane & 3;  // 0..3 quarter of `rank`
+
+    // ---- Pass 1: Direct Compressed `.ikvc` Prefix `[0 .. n_super)` ----
+    float mp[3] = {SPARSE_NEG_INF, SPARSE_NEG_INF, SPARSE_NEG_INF};
+    float lp[3] = {0.0f, 0.0f, 0.0f};
+    float4 op[3] = { make_float4(0,0,0,0), make_float4(0,0,0,0), make_float4(0,0,0,0) };
+
+    const uint32_t d_per_pp = rank >> 2; // 32 (r=128), 16 (r=64), 8 (r=32)
+    const uint32_t v_lane_limit = rank >> 2; // lanes 0..rank/4-1 hold 4 coords each
+    const uint32_t last_cnt = (a.orig_toks > 0u && a.merge_factor > 1u)
+        ? (((a.orig_toks - 1u) % a.merge_factor) + 1u)
+        : a.merge_factor;
+    const float last_log_m = (log_merge[0] != 0.0f || log_merge[1] != 0.0f || log_merge[2] != 0.0f)
+        ? logf((float)max(last_cnt, 1u))
+        : 0.0f;
+
+    for (uint32_t sb = sp * 32u + sg * 8u; sb < a.n_super; sb += a.nsplit * 32u) {
+        const uint32_t si = sb + kk;
+        const bool valid = si < a.n_super;
+        float acc[3] = {0.0f, 0.0f, 0.0f};
+        float vsc_self = 0.0f;
+        if (valid) {
+            const uint32_t* krow = KCODE + (uint64_t)si * k_words;
+            const float ksc = half_bits_to_f32(KSC[si]);
+            const uint32_t d0 = (uint32_t)pp * d_per_pp;
+            for (uint32_t off = 0u; off < d_per_pp; ++off) {
+                const uint32_t d = d0 + off;
+                const float kv = ikvc_unpack_coord(krow, d, a.k_bits);
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) acc[h] += qproj[h][d] * kv;
+            }
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) acc[h] *= ksc;
+            vsc_self = half_bits_to_f32(VSC[si]);
+        }
+        float pr[3];
+        const bool is_last_super = (si + 1u == a.n_super);
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            float t = acc[h];
+            t += __shfl_xor_sync(FULL_MASK, t, 1);
+            t += __shfl_xor_sync(FULL_MASK, t, 2);
+            const float lm = (is_last_super && log_merge[h] != 0.0f) ? last_log_m : log_merge[h];
+            t = valid ? (t + lm - (sink[h] + sink_bias[h])) : SPARSE_NEG_INF;
+            const float blk_mx = warp_max(t);
+            if (blk_mx > SPARSE_NEG_THR) {
+                const float mx = fmaxf(mp[h], blk_mx);
+                const float sc = (mp[h] > SPARSE_NEG_THR) ? __expf(mp[h] - mx) : 0.0f;
+                const float p_un = valid ? __expf(t - mx) : 0.0f;
+                pr[h] = p_un * vsc_self;
+                lp[h] = lp[h] * sc + warp_sum(p_un) * 0.25f;
+                mp[h] = mx;
+                op[h].x *= sc; op[h].y *= sc; op[h].z *= sc; op[h].w *= sc;
+            } else {
+                pr[h] = 0.0f;
+            }
+        }
+        for (int q2 = 0; q2 < 8; ++q2) {
+            const uint32_t sq = sb + q2;
+            if (sq >= a.n_super) break;
+            float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            if ((uint32_t)lane < v_lane_limit) {
+                const uint32_t* vrow = VCODE + (uint64_t)sq * v_words;
+                const uint32_t d0 = (uint32_t)lane * 4u;
+                v = make_float4(
+                    ikvc_unpack_coord(vrow, d0 + 0u, a.v_bits),
+                    ikvc_unpack_coord(vrow, d0 + 1u, a.v_bits),
+                    ikvc_unpack_coord(vrow, d0 + 2u, a.v_bits),
+                    ikvc_unpack_coord(vrow, d0 + 3u, a.v_bits)
+                );
+            }
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                const float pw = __shfl_sync(FULL_MASK, pr[h], q2 * 4);
+                op[h].x += pw * v.x; op[h].y += pw * v.y; op[h].z += pw * v.z; op[h].w += pw * v.w;
+            }
+        }
+    }
+
+    // Merge 4 warps of Pass 1 into block-wide prefix partial `(M_pfx, L_pfx, opfx_sh[h][0..rank))`
+    if (lane == 0) {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) { ms_[sg][h] = mp[h]; ls_[sg][h] = lp[h]; }
+    }
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) os_[sg][h][lane] = op[h];
+    __syncthreads();
+
+    float M_pfx[3], L_pfx[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        float M = NEG_SENTINEL;
+        #pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2) if (ms_[s2][h] > SPARSE_NEG_THR) M = fmaxf(M, ms_[s2][h]);
+        float L = 0.0f, O = 0.0f;
+        #pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2) {
+            if (ms_[s2][h] > SPARSE_NEG_THR) {
+                const float w = __expf(ms_[s2][h] - M);
+                L += w * ls_[s2][h];
+                O += w * ((const float*)os_[s2][h])[tid];
+            }
+        }
+        M_pfx[h] = M;
+        L_pfx[h] = L;
+        opfx_sh[h][tid] = O;
+    }
+    __syncthreads();
+
+    // Lift prefix output back from rank-dim subspace via P_V (if folded) + apply v_gain
+    float O_pfx[3];
+    if (pv_base != nullptr) {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            float acc = 0.0f;
+            for (uint32_t d = 0u; d < rank; ++d) {
+                acc += pv_base[(uint64_t)d * HD + tid] * opfx_sh[h][d];
+            }
+            O_pfx[h] = acc * v_gain[h];
+        }
+    } else {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) {
+            O_pfx[h] = ((uint32_t)tid < rank) ? (opfx_sh[h][tid] * v_gain[h]) : 0.0f;
+        }
+    }
+    __syncthreads();
+
+    // ---- Pass 2: Exact Local WHT-KV4 Tail `[orig_toks .. pos]` stored at kv_full[0 .. n_local) ----
+    const float* relb = (const float*)(PB + a.relbias_w);
+    const uint32_t pos = (a.flags & 1u) ? ((const uint32_t*)D.ctr)[0] : a.pos;
+    const uint32_t n_local = (pos >= a.orig_toks) ? (pos + 1u - a.orig_toks) : 0u;
+
+    float ml[3] = {SPARSE_NEG_INF, SPARSE_NEG_INF, SPARSE_NEG_INF};
+    float ll[3] = {0.0f, 0.0f, 0.0f};
+    float4 ol[3] = { make_float4(0,0,0,0), make_float4(0,0,0,0), make_float4(0,0,0,0) };
+    float4 rl[3];
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) rl[h] = *(const float4*)(&rs[h][pp * 4]);
+
+    if (n_local > 0u) {
+        const uint64_t k_base = kv4_full_off(a.slot_idx, 0u, g, a.cap, 0u);
+        const uint64_t v_base = kv4_full_off(a.slot_idx, 1u, g, a.cap, 0u);
+        for (uint32_t jb = sp * 32u + sg * 8u; jb < n_local; jb += a.nsplit * 32u) {
+            const uint32_t j = jb + kk;
+            const bool valid = j < n_local;
+            const uint32_t loc_idx = min(j, n_local - 1u);
+            const uint32_t p = a.orig_toks + loc_idx;
+            float acc[3] = {0.0f, 0.0f, 0.0f};
+            if (valid) {
+                kv4_dot_k32(KV + k_base + (uint64_t)loc_idx * KV_ROW_ELEMS, pp, qs4, acc);
+                const uint32_t d = pos - p;
+                if (d < EXT) {
+                    const float4 bb = *(const float4*)(relb + d * NREL + pp * 4);
+                    #pragma unroll
+                    for (int h = 0; h < 3; ++h) acc[h] += dot4(rl[h], bb);
+                }
+            }
+            float pr[3];
+            #pragma unroll
+            for (int h = 0; h < 3; ++h) {
+                float t = acc[h];
+                t += __shfl_xor_sync(FULL_MASK, t, 1);
+                t += __shfl_xor_sync(FULL_MASK, t, 2);
+                t = valid ? (t - sink[h]) : SPARSE_NEG_INF;
+                const float blk_mx = warp_max(t);
+                if (blk_mx > SPARSE_NEG_THR) {
+                    const float mx = fmaxf(ml[h], blk_mx);
+                    const float sc = (ml[h] > SPARSE_NEG_THR) ? __expf(ml[h] - mx) : 0.0f;
+                    pr[h] = valid ? __expf(t - mx) : 0.0f;
+                    ll[h] = ll[h] * sc + warp_sum(pr[h]) * 0.25f;
+                    ml[h] = mx;
+                    ol[h].x *= sc; ol[h].y *= sc; ol[h].z *= sc; ol[h].w *= sc;
+                } else {
+                    pr[h] = 0.0f;
+                }
+            }
+            for (int q2 = 0; q2 < 8; ++q2) {
+                const uint32_t jq = jb + q2;
+                if (jq >= n_local) break;
+                const float4 v = kv4_load_v4(KV + v_base + (uint64_t)jq * KV_ROW_ELEMS, lane);
+                #pragma unroll
+                for (int h = 0; h < 3; ++h) {
+                    const float pw = __shfl_sync(FULL_MASK, pr[h], q2 * 4);
+                    ol[h].x += pw * v.x; ol[h].y += pw * v.y; ol[h].z += pw * v.z; ol[h].w += pw * v.w;
+                }
+            }
+        }
+    }
+
+    if (lane == 0) {
+        #pragma unroll
+        for (int h = 0; h < 3; ++h) { ms_[sg][h] = ml[h]; ls_[sg][h] = ll[h]; }
+    }
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) os_[sg][h][lane] = ol[h];
+    __syncthreads();
+
+    // Combine Pass 1 (compressed .ikvc prefix) + Pass 2 (exact local tail) -> ar.part for k_attn_combine
+    #pragma unroll
+    for (int h = 0; h < 3; ++h) {
+        float M = (M_pfx[h] > SPARSE_NEG_THR) ? M_pfx[h] : NEG_SENTINEL;
+        #pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2) if (ms_[s2][h] > SPARSE_NEG_THR) M = fmaxf(M, ms_[s2][h]);
+        float L = 0.0f, O = 0.0f;
+        if (M_pfx[h] > SPARSE_NEG_THR) {
+            const float wp = __expf(M_pfx[h] - M);
+            L += wp * L_pfx[h];
+            O += wp * O_pfx[h];
+        }
+        #pragma unroll
+        for (int s2 = 0; s2 < 4; ++s2) {
+            if (ms_[s2][h] > SPARSE_NEG_THR) {
+                const float wl = __expf(ms_[s2][h] - M);
+                L += wl * ls_[s2][h];
+                O += wl * ((const float*)os_[s2][h])[tid];
+            }
+        }
+        float* P = A + a.part_off + ((g * 3u + h) * a.nsplit + sp) * (HD + 2);
+        if (tid == 0) { P[0] = M; P[1] = L; }
+        P[2 + tid] = O;
+    }
+}
+
 static_assert(sizeof(PageSkWht2)               == 272, "PageSkWht2 ABI");
 static_assert(sizeof(PageMeanWht4)             == 144, "PageMeanWht4 ABI");
 static_assert(sizeof(PageSumWht2Args)          == 48,  "PageSumWht2Args ABI");
@@ -2288,5 +2646,7 @@ static_assert(sizeof(SlabPlanArgs)             == 48,  "SlabPlanArgs ABI");
 static_assert(sizeof(SlabGatherArgs)           == 48,  "SlabGatherArgs ABI");
 static_assert(sizeof(SparseAttnPagedArgs)      == 128, "SparseAttnPagedArgs ABI");
 static_assert(sizeof(SparseChunkAttnPagedArgs) == 136, "SparseChunkAttnPagedArgs ABI");
+static_assert(sizeof(IkvcHeadEdit)             == 16,  "IkvcHeadEdit ABI");
+static_assert(sizeof(IkvcAttnArgs)             == 120, "IkvcAttnArgs ABI");
 
 #endif // KV4
