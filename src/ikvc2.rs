@@ -3694,6 +3694,7 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
                 trial_ndls.push((ndl_ikv, ndl_tb, ndl_surp, qv, dst_page));
             }
             eng.reset();
+            eng.shrink_to_decode_arena();
 
             let n_trials = trials.len();
             let mut results_map: Vec<(&str, Vec<bool>, f64, f64, f64, f64, f64)> = Vec::new();

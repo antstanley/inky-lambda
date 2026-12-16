@@ -91,6 +91,166 @@ pub struct DeviceInfo {
     pub sm_count: i32,
 }
 
+/// Fill a contiguous device-space window `[win_start, win_start + dst.len())` from `fd`
+/// using sorted non-overlapping `(file_off, dev_off, nbytes)` tensor spans.
+/// Zeros all inter-span alignment padding gaps and uses up to 4 parallel `pread` threads
+/// for windows >= 4 MiB. Returns `Some((min_file_off, max_file_end))` read from `fd`.
+#[cfg_attr(not(cuda_enabled), allow(dead_code))]
+pub fn fill_span_window_from_fd(
+    fd: std::os::unix::io::RawFd,
+    dst: &mut [u8],
+    win_start: u64,
+    spans: &[(u64, u64, u64)],
+    span_cursor: &mut usize,
+) -> Option<(u64, u64)> {
+    let win_len = dst.len();
+    if win_len == 0 {
+        return None;
+    }
+    let win_end = win_start + win_len as u64;
+    while *span_cursor < spans.len() {
+        let (_, dev_off, nbytes) = spans[*span_cursor];
+        if dev_off + nbytes <= win_start {
+            *span_cursor += 1;
+        } else {
+            break;
+        }
+    }
+
+    const STRIPE: usize = 16 << 20; // 16 MiB stripe for parallel QD=4 NVMe pread
+    let mut pieces: Vec<(u64, usize, usize)> = Vec::new();
+    let mut f_min = u64::MAX;
+    let mut f_max = 0u64;
+    let mut idx = *span_cursor;
+    while idx < spans.len() {
+        let (file_off, dev_off, nbytes) = spans[idx];
+        if dev_off >= win_end {
+            break;
+        }
+        if nbytes > 0 {
+            let s0 = dev_off.max(win_start);
+            let s1 = (dev_off + nbytes).min(win_end);
+            if s1 > s0 {
+                let mut cur_f = file_off + (s0 - dev_off);
+                let mut cur_b = (s0 - win_start) as usize;
+                let mut rem = (s1 - s0) as usize;
+                f_min = f_min.min(cur_f);
+                f_max = f_max.max(cur_f + rem as u64);
+                while rem > 0 {
+                    let take = rem.min(STRIPE);
+                    pieces.push((cur_f, cur_b, take));
+                    cur_f += take as u64;
+                    cur_b += take;
+                    rem -= take;
+                }
+            }
+        }
+        idx += 1;
+    }
+
+    // Zero only inter-span alignment gaps and any trailing padding.
+    let mut prev_end = 0usize;
+    for &(_, buf_off, len) in &pieces {
+        if buf_off > prev_end {
+            dst[prev_end..buf_off].fill(0);
+        }
+        prev_end = buf_off + len;
+    }
+    if prev_end < win_len {
+        dst[prev_end..win_len].fill(0);
+    }
+
+    if pieces.is_empty() {
+        return None;
+    }
+
+    let pread_all = |file_off: u64, buf: &mut [u8]| {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let rc = unsafe {
+                libc::pread(
+                    fd,
+                    buf.as_mut_ptr().add(done) as *mut libc::c_void,
+                    buf.len() - done,
+                    (file_off + done as u64) as libc::off_t,
+                )
+            };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                panic!(
+                    "pread(model_span, off={}) failed: {err}",
+                    file_off + done as u64
+                );
+            }
+            if rc == 0 {
+                panic!(
+                    "unexpected EOF reading model span at offset {}",
+                    file_off + done as u64
+                );
+            }
+            done += rc as usize;
+        }
+    };
+
+    if win_len < (4 << 20) || pieces.len() <= 1 {
+        for &(file_off, buf_off, len) in &pieces {
+            pread_all(file_off, &mut dst[buf_off..buf_off + len]);
+        }
+    } else {
+        let total_piece_bytes: usize = pieces.iter().map(|p| p.2).sum();
+        let target_per_thread = total_piece_bytes.div_ceil(4).max(1);
+        let mut groups: Vec<(usize, usize)> = Vec::with_capacity(4);
+        let mut g_start = 0usize;
+        let mut acc = 0usize;
+        for (i, &(_, _, len)) in pieces.iter().enumerate() {
+            acc += len;
+            let remaining_slots = 4usize.saturating_sub(groups.len() + 1);
+            let remaining_pieces = pieces.len() - (i + 1);
+            if remaining_slots > 0 && remaining_pieces >= remaining_slots && acc >= target_per_thread
+            {
+                groups.push((g_start, i + 1));
+                g_start = i + 1;
+                acc = 0;
+            }
+        }
+        if g_start < pieces.len() {
+            groups.push((g_start, pieces.len()));
+        }
+
+        let pieces_ref = &pieces;
+        std::thread::scope(|s| {
+            let mut rem_dst = dst;
+            let mut cur_dst_off = 0usize;
+            for (g0, g1) in groups {
+                let grp = &pieces_ref[g0..g1];
+                let grp_start = grp[0].1;
+                let grp_end = grp[grp.len() - 1].1 + grp[grp.len() - 1].2;
+                let skip = grp_start - cur_dst_off;
+                let (_, after_skip) = rem_dst.split_at_mut(skip);
+                let take = grp_end - grp_start;
+                let (part, rest) = after_skip.split_at_mut(take);
+                rem_dst = rest;
+                cur_dst_off = grp_end;
+                s.spawn(move || {
+                    for &(file_off, buf_off, len) in grp {
+                        let lo = buf_off - grp_start;
+                        pread_all(file_off, &mut part[lo..lo + len]);
+                    }
+                });
+            }
+        });
+    }
+
+    if f_min < f_max {
+        Some((f_min, f_max))
+    } else {
+        None
+    }
+}
+
 // =============================================================================
 // Real CUDA Driver API backend (Linux + nvcc)
 // =============================================================================
@@ -122,6 +282,8 @@ mod imp {
     const CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT: c_int = 16;
     const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
     const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+    const CU_LIMIT_PRINTF_FIFO_SIZE: c_int = 0x01;
+    const CU_LIMIT_MALLOC_HEAP_SIZE: c_int = 0x02;
     const CU_STREAM_NON_BLOCKING: c_uint = 1;
     const CU_EVENT_DEFAULT: c_uint = 0;
     const CU_STREAM_CAPTURE_MODE_RELAXED: c_int = 2;
@@ -138,6 +300,7 @@ mod imp {
         fn cuDeviceGetAttribute(pi: *mut c_int, attrib: c_int, dev: CUdevice) -> CUresult;
         fn cuCtxCreate_v2(pctx: *mut CUcontext, flags: c_uint, dev: CUdevice) -> CUresult;
         fn cuCtxDestroy_v2(ctx: CUcontext) -> CUresult;
+        fn cuCtxSetLimit(limit: c_int, value: usize) -> CUresult;
         fn cuMemGetInfo_v2(free: *mut usize, total: *mut usize) -> CUresult;
         fn cuModuleLoadData(module: *mut CUmodule, image: *const c_void) -> CUresult;
         fn cuModuleUnload(module: CUmodule) -> CUresult;
@@ -380,8 +543,21 @@ mod imp {
         ballast_len: usize,
     }
 
+    fn ensure_lazy_module_loading() {
+        if std::env::var_os("CUDA_MODULE_LOADING").is_none() {
+            // Set before the first cuInit(0) call so CUDA activates lazy kernel
+            // loading and avoids faulting unused multi-arch fatbin kernels into VRAM.
+            let key = CString::new("CUDA_MODULE_LOADING").unwrap();
+            let val = CString::new("LAZY").unwrap();
+            unsafe {
+                libc::setenv(key.as_ptr(), val.as_ptr(), 0);
+            }
+        }
+    }
+
     impl Gpu {
         pub fn probe_device(ordinal: i32) -> DeviceInfo {
+            ensure_lazy_module_loading();
             unsafe {
                 check(cuInit(0), "cuInit");
                 let mut count = 0;
@@ -438,6 +614,7 @@ mod imp {
 
         pub fn new(fatbin: &[u8], kernels: &[&str]) -> Gpu {
             assert!(!fatbin.is_empty(), "empty CUDA fatbin");
+            ensure_lazy_module_loading();
             let ordinal: i32 = std::env::var("INK_GPU")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -448,6 +625,13 @@ mod imp {
                 check(cuDeviceGet(&mut dev, ordinal), "cuDeviceGet");
                 let mut ctx: CUcontext = ptr::null_mut();
                 check(cuCtxCreate_v2(&mut ctx, 0, dev), "cuCtxCreate");
+                // Trim unused driver-reserved context heaps (no kernel uses device printf or malloc).
+                // Check return codes gracefully: some drivers reject 0 and accept 1 (rounded to minimum).
+                for lim in [CU_LIMIT_PRINTF_FIFO_SIZE, CU_LIMIT_MALLOC_HEAP_SIZE] {
+                    if cuCtxSetLimit(lim, 0) != CUDA_SUCCESS {
+                        let _ = cuCtxSetLimit(lim, 1);
+                    }
+                }
                 let mut module: CUmodule = ptr::null_mut();
                 // Copy fatbin into an 8-byte aligned buffer so cuModuleLoadData never
                 // sees an unaligned pointer from include_bytes!().
@@ -466,6 +650,23 @@ mod imp {
                     cuStreamCreate(&mut stream, CU_STREAM_NON_BLOCKING),
                     "cuStreamCreate",
                 );
+                // Resolve ONLY the active model's required kernel list BEFORE measuring
+                // ctx_overhead and pinning ballast_ptr so required kernels are already
+                // accounted inside ctx_overhead while unused Q4_K / EMEANS / multi-lane
+                // kernels stay unloaded at 0 B under CUDA_MODULE_LOADING=LAZY.
+                let mut funcs: HashMap<String, CUfunction> = HashMap::with_capacity(kernels.len());
+                for &name in kernels {
+                    if funcs.contains_key(name) {
+                        continue;
+                    }
+                    let cname = CString::new(name).unwrap();
+                    let mut f: CUfunction = ptr::null_mut();
+                    check(
+                        cuModuleGetFunction(&mut f, module, cname.as_ptr()),
+                        &format!("cuModuleGetFunction({name})"),
+                    );
+                    funcs.insert(name.to_string(), f);
+                }
                 let (mut free0, mut total0) = (0usize, 0usize);
                 check(cuMemGetInfo_v2(&mut free0, &mut total0), "cuMemGetInfo(init)");
                 let ctx_overhead = total0.saturating_sub(free0);
@@ -504,19 +705,21 @@ mod imp {
                 } else {
                     BALLAST_BYTES.store(0, Ordering::Relaxed);
                 }
-                let g = Gpu {
+                Gpu {
                     info,
                     ctx,
                     module,
                     stream,
-                    funcs: RefCell::new(HashMap::new()),
+                    funcs: RefCell::new(funcs),
                     ballast_ptr,
                     ballast_len,
-                };
-                for &k in kernels {
-                    g.func(k);
                 }
-                g
+            }
+        }
+
+        pub fn preload(&self, kernels: &[&str]) {
+            for &k in kernels {
+                let _ = self.func(k);
             }
         }
 
@@ -676,6 +879,78 @@ mod imp {
                 in_flight[slot] = true;
                 slot ^= 1;
                 off += n;
+            }
+            self.sync();
+            b
+        }
+
+        /// Stream compacted non-overlapping `(file_off, dev_off, nbytes)` tensor spans from `fd`
+        /// into a single contiguous VRAM buffer of `total_bytes`, using double-buffered 64 MiB
+        /// pinned host staging + 4-thread parallel `pread` + async H2D DMA.
+        /// `spans` MUST be sorted by `dev_off` ascending with non-overlapping `[dev_off, dev_off+nbytes)`.
+        pub fn buffer_streamed_spans_fd(
+            &self,
+            fd: std::os::unix::io::RawFd,
+            spans: &[(u64, u64, u64)],
+            total_bytes: usize,
+            drop_page_cache: bool,
+        ) -> Buf {
+            let b = self.buffer(total_bytes);
+            if total_bytes == 0 {
+                return b;
+            }
+            let chunk = (64usize << 20).min(total_bytes);
+            let mut stg = [self.pinned(chunk), self.pinned(chunk)];
+            let ev = [Event::new(), Event::new()];
+            let mut in_flight = [false, false];
+            let mut slot = 0usize;
+            let mut win_start = 0usize;
+            let mut span_cursor = 0usize;
+
+            while win_start < total_bytes {
+                let win_len = chunk.min(total_bytes - win_start);
+                if in_flight[slot] {
+                    ev[slot].sync();
+                    in_flight[slot] = false;
+                }
+                let dst_slice = &mut stg[slot].as_mut_slice()[..win_len];
+                let file_range = super::fill_span_window_from_fd(
+                    fd,
+                    dst_slice,
+                    win_start as u64,
+                    spans,
+                    &mut span_cursor,
+                );
+                if drop_page_cache {
+                    if let Some((f_min, f_max)) = file_range {
+                        if f_max > f_min {
+                            #[cfg(target_os = "linux")]
+                            unsafe {
+                                libc::posix_fadvise(
+                                    fd,
+                                    f_min as libc::off_t,
+                                    (f_max - f_min) as libc::off_t,
+                                    libc::POSIX_FADV_DONTNEED,
+                                );
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    check(
+                        cuMemcpyHtoDAsync_v2(
+                            b.ptr + win_start as u64,
+                            stg[slot].ptr as *const c_void,
+                            win_len,
+                            self.stream,
+                        ),
+                        "cuMemcpyHtoDAsync(streamed_spans_fd)",
+                    );
+                }
+                ev[slot].record(self);
+                in_flight[slot] = true;
+                slot ^= 1;
+                win_start += win_len;
             }
             self.sync();
             b
@@ -1195,6 +1470,7 @@ mod imp {
         pub fn new(_fatbin: &[u8], _kernels: &[&str]) -> Gpu {
             panic!("CUDA backend not compiled: run `cargo build --release` on an NVIDIA GPU EC2 instance with nvcc installed");
         }
+        pub fn preload(&self, _kernels: &[&str]) {}
         pub fn free_vram(&self) -> (usize, usize) {
             (0, 0)
         }
@@ -1223,6 +1499,18 @@ mod imp {
             _drop_page_cache: bool,
         ) -> Buf {
             Buf { ptr: 0, len }
+        }
+        pub fn buffer_streamed_spans_fd(
+            &self,
+            _fd: std::os::unix::io::RawFd,
+            _spans: &[(u64, u64, u64)],
+            total_bytes: usize,
+            _drop_page_cache: bool,
+        ) -> Buf {
+            Buf {
+                ptr: 0,
+                len: total_bytes,
+            }
         }
         pub fn buffer_streamed(&self, data: &[u8]) -> Buf {
             Buf {
