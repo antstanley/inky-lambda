@@ -1281,6 +1281,7 @@ pub fn decompress_bytes(
                 0
             };
             let cs_snap = eng.alloc_cs_snapshot();
+            let mut swa_snap = eng.alloc_swa_snapshot();
             let dict_toks: &[u32] = ikv.map(|c| c.toks.as_slice()).unwrap_or(&[]);
             let mut predictor = DraftPredictor::new(dict_toks);
 
@@ -1323,9 +1324,14 @@ pub fn decompress_bytes(
                         feed_buf.push(prev);
                         feed_buf.extend_from_slice(&drafts);
 
-                        // Snapshot short-conv state `cs` before speculative window (0.005 ms D2D)
+                        // Snapshot short-conv state `cs` (and SWA ring when past EXT=1024!) before
+                        // speculative window so rejected draft tokens can NEVER clobber SWA ring slots!
                         eng.save_cs_gpu(&cs_snap);
                         let pos0 = pfx_len + decoded;
+                        let need_swa_snap = pos0 + w > crate::engine::EXT;
+                        if need_swa_snap {
+                            eng.save_swa_gpu(&mut swa_snap);
+                        }
                         eng.set_tokens(pos0, &feed_buf);
                         let flat = eng.encode_prefill_all_logits(pos0, w, use_prefix);
                         verify_calls += 1;
@@ -1361,6 +1367,9 @@ pub fn decompress_bytes(
                         // exact tokens (no LM head!) so `cs` and `kv` are 100% bit-exact at `decoded`.
                         if accepted < n_draft && decoded < n_tok {
                             eng.restore_cs_gpu(&cs_snap);
+                            if need_swa_snap {
+                                eng.restore_swa_gpu(&swa_snap);
+                            }
                             // `feed_buf[0..step_adv]` already holds `[old_prev, d_0, ..., d_{accepted-1}]`
                             // which matched the exact committed tokens!
                             eng.set_tokens(pos0, &feed_buf[..step_adv]);
@@ -2545,7 +2554,7 @@ pub fn cmd_bench_compress(o: &CompressCliOpts) {
                    spec: bool,
                    dk: usize,
                    rows: &mut Vec<String>| {
-        let (cont, cst) = compress_bytes(&eng, &tk, &input, use_ikv, mode, seg_toks, dk.max(16))
+        let (cont, cst) = compress_bytes(&eng, &tk, &input, use_ikv, mode, seg_toks, 64)
             .expect("compress_bytes");
         let (_out, dst) = decompress_bytes(&eng, &tk, &cont, use_ikv, spec, dk)
             .expect("decompress_bytes");

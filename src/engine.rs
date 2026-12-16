@@ -4255,6 +4255,24 @@ impl Engine {
         self.gpu.copy_d2d_async(src, 0, &cs, 0, cs.len());
     }
 
+    pub fn alloc_swa_snapshot(&self) -> Buf {
+        self.gpu.buffer(self.kv_swa.borrow().len())
+    }
+
+    pub fn save_swa_gpu(&self, dst: &mut Buf) {
+        let swa = self.kv_swa.borrow();
+        if dst.len() < swa.len() {
+            *dst = self.gpu.buffer(swa.len());
+        }
+        self.gpu.copy_d2d_async(&swa, 0, dst, 0, swa.len());
+    }
+
+    pub fn restore_swa_gpu(&self, src: &Buf) {
+        let swa = self.kv_swa.borrow();
+        debug_assert!(src.len() >= swa.len());
+        self.gpu.copy_d2d_async(src, 0, &swa, 0, swa.len());
+    }
+
     #[allow(dead_code)]
     pub fn full_layer_phys_indices(&self) -> Vec<(usize, usize)> {
         let mut out = Vec::new();
