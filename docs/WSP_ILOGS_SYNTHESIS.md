@@ -7,6 +7,8 @@
 
 ---
 
+> **Review status:** the claims in this document have had a read-only adversarial review. Several headline results are disputed and none of the proposed re-checks has been run yet. Read [ADVERSARIAL_REVIEW_2026_12_16.md](ADVERSARIAL_REVIEW_2026_12_16.md) alongside this synthesis.
+
 ## Navigation Directory: Reports, Code, Patches & Canonical Datasets
 
 | Track & Focus | Individual Experiment Report | Core Code Modules | Canonical CSV Datasets (`1,000` Rows) & Artifacts |
@@ -15,6 +17,7 @@
 | **Track 2** · `ilogs` Lossless Compression (`IZP1`) & Potato Direct-KV (`.ikvc`) | [ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md](ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md) | [`src/compress.rs`](../src/compress.rs), [`src/sparse.cu`](../src/sparse.cu) (`k_attn_ikvc`), [`src/prefill.cu`](../src/prefill.cu), [`src/tokenizer.rs`](../src/tokenizer.rs) | [`ilogs_inky_compression.csv`](../data/ilogs_inky_compression.csv) (`102` rows, Phase A) · [`direct_compressed_ikv_potato.csv`](../data/direct_compressed_ikv_potato.csv) (`190` rows, Phase B) |
 | **Track 3** · Loop Pruning/Healing, `.ikvz` Shannon Ceiling & 3-Tier Law | [WSP_ILOGS_THREE_TIER_EXPERIMENTS.md](WSP_ILOGS_THREE_TIER_EXPERIMENTS.md) | [`src/tier3.rs`](../src/tier3.rs), [`src/engine.rs`](../src/engine.rs), [`src/main.rs`](../src/main.rs) | [`wsp_ilogs_3tier_experiments.csv`](../data/wsp_ilogs_3tier_experiments.csv) (`155` rows, Pillars 1 & 2) |
 | **Next Frontiers** · 4-Milestone Engineering & Research Roadmap (RFC) | [NEXT_FRONTIERS_ROADMAP.md](NEXT_FRONTIERS_ROADMAP.md) | `.ikvc v2`, `wsp-tune`, `--self-spec K`, `IZP2` (`k_sparse_cdf_u24`) | Prioritization matrix, byte budgets, speedup proofs, risk register & acceptance gates |
+| **Adversarial Review** · Claim-by-Claim Assessment & Proposed Checks | [ADVERSARIAL_REVIEW_2026_12_16.md](ADVERSARIAL_REVIEW_2026_12_16.md) | Read-only; no code changes | [Check 1: noise floor](ADVERSARIAL_CHECK_1_NOISE_FLOOR.md) · [Check 2: held-out queries](ADVERSARIAL_CHECK_2_HELD_OUT_QUERIES.md) · [Check 3: real inputs at real scale](ADVERSARIAL_CHECK_3_REAL_LONG_CONTEXT.md) |
 | **Repo Index** · Master Catalog & Prior Context | [../EXECUTIVE_SUMMARY.md](../EXECUTIVE_SUMMARY.md) · [MAJORANA_1_EXPERIMENTS.md](MAJORANA_1_EXPERIMENTS.md) | Zero external crates beyond `libc = "0.2"` | [`data/README.md`](../data/README.md) (all canonical CSVs) |
 
 ---
