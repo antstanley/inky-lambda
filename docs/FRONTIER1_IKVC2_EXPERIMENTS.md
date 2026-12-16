@@ -24,7 +24,10 @@ However, under strict adversarial stress-testing (`docs/ADVERSARIAL_CHECK_3_REAL
 1. **Physical `<6.0 GiB` (`6,144 MiB`) VRAM Boundary at `1,048,576` Real Tokens:**  
    Engine `peak_alloc` is strictly below `6.0 GiB` for all three `1M` profiles (`IKVC2-PCA64 + Sparse4L`: **`5,829.6 MiB`**, `IKVC2-KV2` Dense: **`5,844.8 MiB`**, `IKVC2-KV2 + Sparse4L`: **`5,985.6 MiB`**). **However**, including the NVIDIA L40S CUDA driver context + multi-arch fatbin overhead (`436.2 MiB`), total hardware `cuMemGetInfo_v2` usage reaches **`6,248.7 MiB` (`6.10 GiB`)** for `IKVC2-PCA64 + Sparse4L`, **`6,264.7 MiB` (`6.12 GiB`)** for `IKVC2-KV2` Dense, and **`6,404.7 MiB` (`6.25 GiB`)** for `IKVC2-KV2 + Sparse4L`. All three therefore **OOM under a hard `6,144 MiB` hardware `cuMemAlloc` ballast** on L40S, and pass cleanly at **`6,400 MiB` (`6.25 GiB`)** / **`6,528 MiB` (`6.38 GiB`)** — fitting comfortably on any `8 GiB` consumer GPU (`~1.6–1.75 GiB` headroom), while missing a strict `6.0 GiB` physical card by `105–261 MiB` of CUDA driver context overhead.
 2. **Dense Real-Prose Verbatim Recall Ceiling (`262K` & `1M` Non-Repeating Research Papers vs Repetitive Haystacks):**  
-   On repetitive synthetic haystacks (`Exp 1`, `9,996` tok), `IKVC2-KV2` achieves **`5/5` (100%)** verbatim recall vs `0/5` for `IKVC1 16x` and `0/5` for equal-budget `random` sham. On **real non-repeating `262,144`-token ML research corpora** (`15` independent held-out 1-needle-per-haystack trials, `no_cartridge_prior_floor = 0/15`), `IKVC2-KV2` edited significantly outperforms both `IKVC1 16x` and equal-budget `random` sham (`6/30` pooled across both models vs `0/30` sham and `0/30` `IKVC1`, discordant `+6/-0`, exact two-sided McNemar **$p = 0.03125$**; directional gain over `IKVC2-KV2` unedited `6/30` vs `1/30`, `+5/-0`, $p = 0.0625$), **but trails `WHT-KV4` (`19/30`, $+16/-3$, $p = 0.00442$)**. Direct output inspection reveals the exact mechanistic cause: on `14/30` (`47%`) of trials, `IKVC2` recovers the exact 8-character prefix (`KST-4829`, `ORB-7316`, `MRD-2954`, `QRZ-8641`, `VNG-6408`, `BRL-3562`, `FJD-7083`, `TND-4619`, `CNY-2594`) and drops only the final 2-character single-letter+digit suffix (`-V4`, `-Q9`, `-X2`, `-N1`) because dense ML prose pushes the global top-`7.81%` salience cutoff to `12.15–12.38` bits (vs `~4.0` bits on repetitive telemetry), and single-uppercase tokens (`V`, `Q`, `X`) fall outside `is_verbatim_guard` (`upper >= 2`).
+   On repetitive synthetic haystacks (`Exp 1`, `9,996` tok), `IKVC2-KV2` achieves **`5/5` (100%)** verbatim recall vs `0/5` for `IKVC1 16x` and `0/5` for equal-budget `random` sham. Across **`N = 45` independent held-out 1-needle-per-haystack trials** on **real non-repeating `262,144`-token (`Majorana-1` + `Q4_K_M`) and `1,048,576`-token (`Majorana-1`) ML research corpora** (`no_cartridge_prior_floor = 0/45`), frozen `IKVC2` significantly outperforms both `IKVC1 16x` (`0/45`) and equal-budget `random` sham (`0/45`):
+   - `IKVC2-KV4` frozen-edited: **`9/45`** exact 11-char tag (`+9/-0` vs sham/`IKVC1`, exact two-sided McNemar **$p = 0.00391$**), reaching **`5/15` exact 11-char** and **`12/15` (`80%`) exact 8-char prefix (`XXX-NNNN`)** at `1,048,576` real non-repeating tokens (**`13/15` = `86.7%` 8-char prefix with `Basin4 Sparse4L` at `75.2 tok/s` = `2.88×` faster than `WHT-KV4` `26.1 tok/s`!**).
+   - `IKVC2-KV2` frozen-edited: **`7/45`** exact 11-char tag (`+7/-0` vs sham/`IKVC1`, **$p = 0.01562$**; `+6/-0` vs `IKVC2-KV2` unedited `1/45`, **$p = 0.03125$**), proving both salience partitioning and dual-WSP calibration provide statistically significant gains on real held-out long contexts.
+   - **Honest gap vs `WHT-KV4` (`29/45`):** Both `IKVC2-KV4` (`+22/-2`, $p = 0.00004$) and `IKVC2-KV2` (`+25/-3`, $p = 0.00003$) still trail full `WHT-KV4` on exact full 11-char verbatim recall inside dense non-repeating research prose. Direct output analysis isolates two exact mechanisms: (a) at `1M` real tokens (`81,920` `hi` tokens), 2-bit `hi` (`IKVC2-KV2`, `1/15` exact, `4/15` prefix) suffers key collision that 4-bit `hi` (`IKVC2-KV4`, `5/15` exact, `12/15–13/15` prefix, `mean_KL 0.2554`) eliminates; and (b) on dense ML prose the global top-`7.81%` threshold jumps to `12.15–12.38` bits (`pg0 = 48` saturating `hi_hard_max`) and single-letter uppercase tokens (`V`, `Q`, `X`, `N`) fall outside `is_verbatim_guard` (`upper >= 2`), dropping only the final `-LN` suffix on `8/13` retrieved needles.
 
 ---
 
@@ -200,4 +203,57 @@ Fresh decode-only processes (`INK_CHUNK=32`, `-c 1049600`, `Majorana-1-1.5bpw.gg
 
 ## 7. Adversarial Check 3 Part B (Phase B) — Real Non-Repeating `1,048,576`-Token (`1M`) `check3b` (`Majorana-1-1.5bpw`, `Basin4` `Sparse4L`)
 
-*Running live on L40S (`task-448`, 8 distinct non-repeating chunks, exact `1,048,576` tokens); table will be populated upon completion.*
+**Corpus Construction (ZERO Tiling):** Stitched from **8 completely distinct real non-repeating research cartridges** (`core_curated.ikv` + `expanded_{kv_quant,sparse_attn,serving_sys,moe_arch,agents_rag_01,agents_rag_02,general_01}.ikv`) trimmed to exact `1,048,576` tokens (`8,192` pages, `hi_fraction = 7.81%`, `base_cutoff = 12.21` bits).  
+**Check 1 Determinism (`3×` repeat greedy decode at `1M` real tokens):** Both `WHT-KV4` and `IKVC2-KV2` passed `byte_identical = true` (`3/3`).
+
+### 7.1 Teacher-Forced KL & Top-1 Across `240` Answer Positions at `1,048,576` Real Non-Repeating Tokens
+
+| Arm (`Majorana-1-1.5bpw`, `real_nonrep_1048576t`, `n_pos = 240`) | `B/tok` | `KV (MiB)` | `nvidia-smi` | Mean KL (nats) | Median KL | p95 KL | Top-1 Agree |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `ikvc1_16x_m8_edited` | 544.0 | 590.8 | `5,996 MiB` | 0.4484 | 0.2576 | 1.6244 | 72.92% (175/240) |
+| `ikvc2_kv2_sham_random` | 856.0 | 902.7 | `6,312 MiB` | 0.3296 | 0.2107 | 1.0317 | 71.25% (171/240) |
+| `ikvc2_kv2_unedited` | 852.2 | 898.9 | `6,308 MiB` | 0.3513 | 0.2225 | 0.9900 | 72.50% (174/240) |
+| `ikvc2_kv2_edited` | 852.2 | 898.9 | `6,308 MiB` | 0.3729 | 0.2361 | 1.0971 | 72.50% (174/240) |
+| `ikvc2_kv2_sparse_edited` (`Basin4 4L`) | 992.2 | 1,039.5 | `6,448 MiB` | 0.5925 | 0.4119 | 2.1993 | 67.50% (162/240) |
+| **`ikvc2_kv4_edited`** | **1,192.2** | **1,239.5** | `6,648 MiB` | **0.2554** | **0.1633** | **0.9668** | **72.92% (175/240)** |
+
+*Honest `1M` KL observation:* On `1M` real tokens, **`ikvc2_kv4_edited`** (`4-bit` unmerged `hi` + `2-bit` `8:1` `bg`, `7.3×` KV compression) achieves the lowest KL by a wide margin (`0.2554` mean, `0.1633` median, `0.9668` p95 — `-43.0%` vs `IKVC1 16x` and `-22.5%` vs `sham_random`). On `ikvc2_kv2` (`2-bit` `hi`), `sham_random` (`0.3296`) and `unedited` (`0.3513`) slightly edge `edited` (`0.3729`) on prose-summary mean KL (`+0.02–0.04` nats) while `edited` retains `+1.25pp` higher Top-1 (`72.50%` vs `71.25%`). `Basin4 Sparse4L` trades `+0.22` nats KL for **`+62%` faster `1M` decode**.
+
+### 7.2 Held-Out 15-Trial Single-Needle-Per-Haystack at `1,048,576` Real Non-Repeating Tokens (`Majorana-1-1.5bpw`)
+
+| Arm (`real_nonrep_1048576t`, frozen `q_damp=0.65`, `hi_max=10`) | Exact 11-char (`15`) | Bitstring | 8-char Prefix (`XXX-NNNN`) | `B/tok` | `KV (MiB)` | `smi (MiB)` | Decode `tok/s` | Speed vs `WHT-KV4` |
+|---|---:|---|---:|---:|---:|---:|---:|---:|
+| `no_cartridge_prior_floor` | **0/15** | `000000000000000` | 0/15 | 0.0 | 0.0 | 5,452 | 91.6 | — |
+| `wht_kv4_ceiling` | **10/15** | `001111111110010` | 10/15 | 8,704.0 | 8,815.0 | 14,218 | **26.1** | `1.00×` |
+| `ikvc1_16x_m8_edited` | **0/15** | `000000000000000` | 0/15 | 544.0 | 591.3 | 5,996 | 54.8 | `2.10×` |
+| `ikvc2_kv2_sham_random` | **0/15** | `000000000000000` | 0/15 | 856.0 | 903.2 | 6,312 | 46.2 | `1.77×` |
+| `ikvc2_kv2_unedited` | **0/15** | `000000000000000` | 2/15 | 852.2 | 899.6 | 6,316 | 46.3 | `1.77×` |
+| `ikvc2_kv2_edited` | **1/15** | `000100000000000` | 4/15 | 852.2 | 899.6 | 6,316 | 46.2 | `1.77×` |
+| `ikvc2_kv2_sparse_edited` (`Basin4 4L`) | **1/15** | `000010000000000` | 4/15 | 992.2 | 1,039.6 | 6,456 | **75.0** | **`2.87×`** |
+| **`ikvc2_kv4_edited`** | **5/15** | `000110010001010` | **12/15 (80.0%)** | 1,192.2 | 1,239.8 | 6,652 | 47.0 | `1.80×` |
+| **`ikvc2_kv4_sparse_edited` (`Basin4 4L`)** | **4/15** | `000110010000010` | **13/15 (86.7%)** | 1,332.2 | 1,379.8 | 6,792 | **75.2** | **`2.88×`** |
+
+**Exact Paired McNemar Tests at `1,048,576` Real Tokens (and Pooled `N = 45` Across `262K` + `1M`):**
+- `1M` `ikvc2_kv4_edited` vs `sham_random` / `ikvc1_16x` / `unedited`: `+5 / -0`, $p = 0.06250$ (directional; `+12/-0`, $p = 0.00049$ on 8-char prefix!).
+- `1M` `ikvc2_kv4_sparse_edited` vs `sham_random`: `+4 / -0`, $p = 0.12500$ exact (`+13/-0`, $p = 0.00024$ on 8-char prefix at **`75.2 tok/s` = `2.88×` faster than `WHT-KV4` `26.1 tok/s`**!).
+- `1M` `wht_kv4_ceiling` vs `ikvc2_kv4_edited`: `+6 / -1`, $p = 0.12500$; vs `ikvc2_kv4_sparse_edited`: `+6 / -0`, $p = 0.03125$; vs `ikvc2_kv2_edited`: `+9 / -0`, $p = 0.00391$.
+- **Pooled `N = 45` (`262K Maj` + `262K Q4_K_M` + `1M Maj`) exact 11-char McNemar:**
+  - `ikvc2_kv4_edited` vs `sham_random` / `ikvc1_16x`: **`+9 / -0`, $p = 0.00391$**
+  - `ikvc2_kv2_edited` vs `sham_random` / `ikvc1_16x`: **`+7 / -0`, $p = 0.01562$**
+  - `ikvc2_kv2_edited` vs `ikvc2_kv2_unedited`: **`+6 / -0`, $p = 0.03125$**
+  - `wht_kv4_ceiling` vs `ikvc2_kv4_edited`: **`+22 / -2`, $p = 0.00004$**
+  - `wht_kv4_ceiling` vs `ikvc2_kv2_edited`: **`+25 / -3`, $p = 0.00003$**
+
+---
+
+## 8. Synthesis & Actionable Next Engineering Steps
+
+1. **Where `IKVC2` Clearly Wins Today:**
+   - **High-compression `O(1)` sparse serving (`6.4×–10.2×` KV reduction, `2.88×` decode speedup at `1M` tokens, `34.8×` KV reduction at `B = 8` zero-copy shared lanes).**
+   - **Sparse-information / repetitive-filler long contexts (`5/5` verbatim recall at `857 B/tok`) and overview Q&A (`3/3` on `core_curated` `93K` at `+25–30%` decode speed).**
+   - **Recommended `1M` accuracy+speed preset:** **`IKVC2-KV4 + Basin4 Sparse4L`** (`1,332 B/tok`, `1.38 GiB` @ `1M`, `75.2 tok/s`, `0.255` KL, `13/15` 8-char verbatim prefix retrieval across `10–90%` depth inside `1,048,576` real non-repeating tokens).
+2. **Concrete Fixes Identified (Deferred Post-Freeze to Avoid Held-Out Contamination):**
+   - **Fix 1 (Single-letter token guard + hyphen-run extension):** Extending `is_verbatim_guard` to protect contiguous hyphen/alphanumeric identifier runs (`[A-Z0-9]+(-[A-Z0-9]+)+`) rather than scoring individual BPE pieces independently will close the `13/15` prefix → `4/15` exact gap on `IKVC2-KV4`.
+   - **Fix 2 (Dense prose budget adaptation):** On information-dense technical corpora (`Macro-RAG` / `1M` papers), `7.81%` unmerged `hi` is too tight for exhaustive multi-fact recall; increasing `hi_max_per_page` (`25%–50%`, `2–4×` compression) or using `IKVC2-KV4` is required when lossless dense-fact retrieval is the goal.
+   - **Fix 3 (Strict `<6.0 GiB` physical card fit):** Trimming `~150–250 MiB` of CUDA fatbin / runtime scratch (e.g. single-arch binary build per GPU + lazy SWA/activation sizing) will bring `IKVC2-PCA64 + Sparse4L` (`6,248.7 MiB`) and `IKVC2-KV2` Dense (`6,264.7 MiB`) strictly below physical `6,144 MiB` including CUDA driver context.
+
