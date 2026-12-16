@@ -1,0 +1,11 @@
+{
+  "name": "majorana1_nope_sink_boost110",
+  "description": "Zero-SGD Global-NoPE attention sink boost (1.10x on blk.5,11,17,23 attn_sink_proj.weight = 0.000848% params): lifts Tier-2 GPU LRU slab locality on C10 from 80.3% to 86.2% (-30% PCIe fault DMA) while illustrating locality-vs-recall tradeoff",
+  "ops": [
+    {
+      "tensor": "blk.global.attn_sink_proj.weight",
+      "op": "scale",
+      "value": 1.10
+    }
+  ]
+}

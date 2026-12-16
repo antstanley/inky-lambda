@@ -1,0 +1,8 @@
+{
+  "name": "majorana1_log_alpha_085",
+  "description": "Zero-SGD 1-scalar weight-space calibration for Majorana-1 + Q4_K_M .ikv: soften Global-NoPE log-scale slope log_alpha 0.10 -> 0.085 to damp cross-quant query-key dot-product noise",
+  "scalars": {
+    "log_alpha": 0.085
+  },
+  "ops": []
+}

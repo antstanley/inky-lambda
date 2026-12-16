@@ -109,7 +109,30 @@ Before applying any weight-space patch, we reproduced all three unedited cross-q
 
 **Observation on `3A-0a` vs `3A-0b`:** Notice that Bulk-DMA `8L k=2` fails **4 routed queries** (`C10_cc_longlora_65k`, `C19_multi_lserve_vs_longlora`, `C20_multi_kvcomm_vs_pagedattn`, `C24_multi_cacheblend_vs_scalesim`), while HERO Stacked `p256 8L k=2` recovers `C19`, `C20`, `C24` yet still fails `C10_cc_longlora_65k` (exact same query that native `Majorana-1` `.ikv` packing flipped `FAIL → PASS` in `MAJORANA_1_EXPERIMENTS.md`). All 4 Bulk-DMA failing queries live on just 4 dynamic chunks (`expanded_sparse_attn_01`, `expanded_sparse_attn_02`, `expanded_kv_quant_01`, `expanded_serving_sys_01`, `expanded_agents_rag_05`), enabling rapid 10-arm zero-SGD diagnostic sweeps (`Probe-6`: `C06, C09, C10, C19, C20, C24`) followed by full `Complex-30` + `REG-20` validation.
 
-### 4.2 Stage 1 Diagnostic Probe (`Probe-6`, 10 Zero-SGD Weight-Space Patch Families)
+### 4.2 Stage 1 Diagnostic Probe (`Probe-6`, 10 Zero-SGD Weight-Space Patch Families — 20 Live L4 Runs)
 
-*(10-arm diagnostic probe `p01..p10` executing on L4 — both Bulk-DMA and HERO Stacked results appended immediately upon completion.)*
+We tested 10 distinct zero-SGD weight-space interventions (spanning `1` scalar to `1.82M` params = `0.000000004%`–`0.006985%` of `26.07B`, all `>7×` to `>10⁷×` below the `<0.05%` WSP budget) on `Probe-6` (`C06, C09, C10, C19, C20, C24`) under **both** Bulk-DMA (`2/6` baseline) and HERO Stacked `p256 8L` (`5/6` baseline, `C10` failing at `80.3%` slab hit / `13,681 KiB/tok`):
+
+| Patch ID | Intervention (Zero-SGD) | Edited Params (`%` of 26.07B) | Bulk-DMA `Probe-6` | HERO `Probe-6` | `C10` HERO Result & Slab Hit % (`fltKB`) | `Probe-6` Warm Hit % (`fltKB`) | Key Mechanistic Takeaway |
+| :--- | :--- | ---: | :---: | :---: | :---: | :---: | :--- |
+| **Baseline** | Unedited `Majorana-1` | `0` (`0.000000%`) | `2/6` | `5/6` | `FAIL` · `80.3%` (`13,681`) | `~79.8%` | Cross-quant `C10` fails; Bulk fails `C10,C19,C20,C24` |
+| **`p01`** | Transplant `Q4_K_M` NoPE `q_clip` + `q_inp_norm` | `21,504` (`0.000082%`) | **`4/6`** (`+C19,C24`) | `5/6` | `FAIL` · `80.3%` (`13,706`) | `79.53%` (`14,205`) | Fixes `C19,C24` on Bulk; leaves `C10` slab hit untouched (`80.3%`) |
+| **`p02`** | `p01` + transplant `Q4_K_M` NoPE `attn_sink_proj` | `242,688` (`0.000931%`) | `3/6` (`+C10`) | `5/6` (`+C10,-C20`) | **`PASS` · `85.1%` (`10,367`)** | **`81.03%`** (`13,163`) | **Causal proof:** `attn_sink_proj` drives `C10` slab hit `80.3% → 85.1%` (`-24.2%` fault DMA, matching native repack `85.0%`!) |
+| **`p03`** | `p01` + `attn_res_query` + `blk.11,17` `loop_q_*` | `1,247,232` (`0.004784%`) | **`4/6`** (`+C10,C19`) | `4/6` (`-C19`) | `FAIL` · `80.3%` (`13,679`) | `79.02%` (`14,559`) | Over-transplanting `loop_q` hurts HERO (`C19` drops to `78.5%`) |
+| **`p04`** | **1 scalar: `log_alpha` `0.10 → 0.115`** | **`1` (`0.000000%`)** | `2/6` | **`6/6 (100%)`** | **`PASS` · `83.8%` (`11,228`)** | `79.61%` (`14,140`) | **100% HERO `Probe-6`** with 1 scalar; neutral on Bulk |
+| **`p05`** | **1 scalar: `log_alpha` `0.10 → 0.085`** | **`1` (`0.000000%`)** | **`4/6`** (`+C10,C19`) | **`6/6 (100%)`** | **`PASS` · `84.1%` (`10,949`)** | `79.79%` (`14,018`) | **Overall Stage-1 Winner:** `6/6` HERO + `4/6` Bulk (`+2`) with **1 scalar** (`-20.0%` `C10` fault DMA)! |
+| **`p06`** | Analytic NoPE `attn_q_clip × 1.05` | `12,288` (`0.000047%`) | `3/6` (`+C10`) | `4/6` (`-C20`) | `FAIL` · `83.7%` (`11,325`) | `79.98%` (`13,895`) | Negative on HERO: boosting `q_clip` hits `QK_CLIP` ceiling asymmetrically |
+| **`p07`** | Analytic NoPE `attn_sink_proj × 0.90` | `221,184` (`0.000848%`) | `3/6` (`+C10`) | `5/6` | `FAIL` · `84.3%` (`10,932`) | `80.54%` (`13,505`) | Lowering sink helps Bulk `C10` and lifts HERO `C10` hit `+4.0 pp` |
+| **`p08`** | Analytic NoPE `attn_sink_proj × 1.10` | `221,184` (`0.000848%`) | `2/6` | `5/6` | `FAIL` · **`86.2%` (`9,577`)** | `80.62%` (`13,449`) | **Locality-vs-Recall Discovery:** `+5.9 pp` `C10` hit (`-30.0%` fault DMA — beats native repack!) yet `C10` still fails Q&A |
+| **`p09`** | Analytic NoPE coda compensation (`pb` + `w` trellis) | `18,434` (`0.000071%`) | **`4/6`** (`+C10,C19`) | `4/6` (`-C19`) | `FAIL` · `81.4%` (`12,877`) | `79.09%` (`14,507`) | Works on Bulk (`+2`), regresses `C19` on HERO |
+| **`p10`** | Transplant `Q4_K_M` NoPE norms + `blk.11,17` `loop_{q,k,v}` | `1,820,928` (`0.006985%`) | `3/6` (`+C10`) | `5/6` (`+C10,-C20`) | **`PASS` · `84.3%` (`10,899`)** | **`81.06%`** (`13,138`) | Best overall `Probe-6` slab hit (`81.06%`), flips `C10` PASS but trades off `C20` |
+
+**Three crisp mechanistic insights from Stage 1:**
+1. **Causal isolation of `C10`'s `79.5%–80.3%` slab-hit cliff:** Comparing `p01` (transplanting `q_clip + q_inp_norm` alone → `C10` stays at `80.3%` `FAIL`) vs. `p02` (adding `attn_sink_proj` → `C10` jumps to **`85.1%` `PASS`**, `-24.2%` PCIe fault DMA, matching native `Majorana-1` `.ikv` repacking's `85.0%`!) proves that `attn_sink_proj.weight`'s `7.0%` cross-quant divergence is the primary driver of `C10`'s slab thrashing.
+2. **Locality vs. Recall dissociation (`p08`):** Uniformly boosting `attn_sink_proj × 1.10` drove `C10`'s Tier-2 slab hit all the way to **`86.2%`** (`9,577 KiB/tok`, **`-30.0%` PCIe fault traffic**), yet `C10` still failed Q&A because uniformly raising sink thresholds pushes marginal needle tokens into the zero-value sink along with distractors.
+3. **Why 1-scalar `log_alpha = 0.085` (`p05`) dominated Stage 1 (`6/6` HERO + `4/6` Bulk):** In `inkling2_loop`, $\tau(\text{pos}) = 1 + \alpha \ln(\max(1, (\text{pos}+1)/8192))$ scales all Global-NoPE queries *uniformly after* `QK_CLIP`. At `259K–456K` context, lowering $\alpha$ from `0.10 → 0.085` reduces $\tau$ by `~4%` (`1.35 → 1.29`), gently tempering cross-quant dot-product variance without distorting per-head GQA ratios or starving the needle against the sink.
+
+### 4.3 Stage 2 Full-Suite Validation (`Complex-30` & `REG-20`)
+
+*(Full 30-query `Complex-30` and 20-query `REG-20` runs for `p05`, `p04` executing on L4 — appended upon completion.)*
 
