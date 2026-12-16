@@ -1,0 +1,11 @@
+{
+  "name": "niah_global_sink_damp_080",
+  "description": "Lower all 4 Global-NoPE attn_sink_proj weights by 0.80x to pull faint needles into ultra-tight Top-K sparse retrieval",
+  "ops": [
+    {
+      "tensor": "blk.global.attn_sink_proj.weight",
+      "op": "scale",
+      "value": 0.80
+    }
+  ]
+}

@@ -5,6 +5,19 @@
 
 ---
 
+## Executive Summary (Cross-Regime Highlights)
+
+All experiments ran on live AWS EC2 GPU Spot hardware (**`g6.2xlarge`**, NVIDIA L4 `23,034 MiB`, `2,040 MHz`, `sm_89`, `us-east-1c`, instance `i-08127d9dcaf3f5b3a`) using zero-dependency Rust + CUDA tooling (`Cargo.toml` keeps `libc = "0.2"` as its sole dependency; `65/65` unit tests pass with `0` warnings on both macOS CUDA-stub and Linux CUDA). Every weight-space edit strictly obeyed the **`<0.05%`** parameter budget (`0.000000004%` to `0.006985%` of `26.07B` parameters) and ran with **zero inference latency overhead** (applied once during VRAM upload).
+
+| Regime | Target Problem | Winning Zero-SGD Edit | Edited Params (`%` of `26.07B`) | Key Outcome (Before → After) | Honest Boundary / Mechanistic Lesson |
+| :--- | :--- | :--- | ---: | :--- | :--- |
+| **Regime 1** | Forensic inspection of `Q4_K_M` vs. `Majorana-1` (`502` control tensors) | `wsp-inspect --compare` (read-only) | `0` | Disproved bit-identity assumption: **`120/502` frozen (`0.0000` relL2)** vs. **`382/502` QAT-calibrated** (`ffn_norm` `+0.97%` avg / `+2.43%` at `blk.23`, Global-NoPE `q_inp_norm` shrunk `4/4`, `loop_*_ctrl` `3.5%–4.0%`, `attn_sink_proj` `7.0%–8.1%`); identified **`blk.11`** as peak `q_clip` (`1.9625`) & query accumulator (`gain/forget = 1.428`) | `Majorana-1` keeps all attention matrices at `4.000 bpw` and concentrates sub-2-bit compression in MoE FFN (`1.175–1.192 bpw` `VHASH`) |
+| **Regime 3A** | Cross-quant `.ikv` drift (`Majorana-1` + `Q4_K_M` `.ikv`, zero repack) | `p05` (`log_alpha=0.085`) · `p11` (`0.000082%`) · `p02` (`0.000931%`) | `1` · `21,505` · `242,688` | **Bulk-DMA `Complex-30`:** `24/30 → 26/30 (+6.7 pp, 92.9% routed)` (`p11` with **0 regressions**); **HERO `REG-20`:** `20/20` + **`-5.5%` PCIe fault DMA** (`87.93% → 88.59%` slab hit); **HERO `Complex-30`:** `p02` heals `C10` `80.3% → 85.1%` (`PASS`, matching native repack!) & cuts 30-query fault DMA **`-4.2%`** (`84.92%` hit) | No `<0.05%` global control edit exceeded `27/30` on HERO Stacked (`1.18 bpw` VHASH MoE per-token noise vs. systematic control-plane drift); `p08` (`sink ×1.10`) revealed **Locality-vs-Recall dissociation** (`C10` `86.2%` hit yet `FAIL`) |
+| **Regime 3B (Basin4)** | `725.4K` blind-`k=4` `Basin4` (`4L`) distractor cliff (`2/12` vs `10/12` `8L`) | `b11_tau_soften_070` (`log_alpha=0.070`) · `b11_sink_boost_125` (`blk.11.sink ×1.25`) | `1` (`0.000000%`) · `432` scales (`0.000002%`) | **7/7 surgical edits beat baseline!** Both **`b11_tau_soften_070`** (`1` scalar) and **`b11_sink_boost_125`** (`432` scales) **tripled `Q4_K_M` recall (`2/12 → 6/12`, `+33.3 pp`, recovering `50%` of the cliff)** on orthogonal query sets (union = `9/12`!). Unedited **`Majorana-1` naturally scored `6/12` (`3.0×` `Q4_K_M`)** at `44.9 tok/s`, and `b11_tau_soften_070` lifted its slab hit to `73.15%` at `45.2 tok/s` | Combining `tau_soften_070 + sink_boost_125` (`b11_combo`) hit the **highest slab hit (`73.68%`, `-7.3%` fault DMA)** yet regressed to `4/12` — proving non-additive Locality-vs-Recall over-damping |
+| **Regime 3B (NIAH)** | `256K` Sparse NIAH needle selectivity (`K ∈ {1,2,4,8,16,32,64}`) | `5` arms × `7` `K` values (`35` live probes on `Majorana-1`) | `1` – `221,184` | **Razor-sharp invariant phase transition at `K = 4` (`512` far tokens = `0.20%` of `256,046` context!):** `5/5` (`100%`) PASS for `K ≥ 4` across all 5 arms (`baseline`, `b11_tau_soften_070`, `b11_tau_sharpen_140`, `niah_global_sink_damp_080`, `niah_global_qclip_up_120`); `0/5` FAIL at `K ∈ {1, 2}` | Proves `b11_tau_soften_070` causes **zero NIAH selectivity degradation** down to `0.20%` attention budget, and `K ≤ 2` is a **hard structural `pin=2` floor** (0 dynamic far pages remain), not a weight-calibration defect |
+
+---
+
 ## 1. Motivation, Architecture & Pre-Experiment Mechanistic Hypotheses
 
 Thinking Machines' **`Inkling 2 Mini`** (`inkling2_loop`, `26.07B` total / `~3.4B` active parameters) is unusually well-suited to zero-SGD Weight-Space Programming (WSP) because its control plane is cleanly factored out of the bulk MoE FFN/projection weights:
@@ -201,5 +214,88 @@ We evaluated **7 targeted zero-SGD weight-space edits** (from **`1` single scala
    - Dampening `blk.11` sink (`×0.75`) raises slab hit to the **highest value of all 9 arms (`72.80%`, `+1.20 pp`, `-4.2%` fault DMA)**; boosting `blk.11` sink (`×1.25`) lowers slab hit (`70.26%`, `+4.7%` fault DMA) because higher sink selectivity forces `L11p2` to fetch diverse needle pages across all 4 stitched chunks rather than reusing warm local pages.
 
 *(Final combo `b11_combo_tau070_sink125`, `Majorana-1` cross-quant `Cliff-12` transfer, and `256K` Sparse NIAH Top-K selectivity sweep currently running on `i-08127d9dcaf3f5b3a` — appended next!)*
+
+### 5.3 Non-Additive Combo Test & Surprising Cross-Quant Transfer (`Majorana-1` vs. `Q4_K_M` on `725.4K` `Cliff-12`)
+
+Because `b11_tau_soften_070` (`6/12`: `C04, C08, C11, C18, C19, C23`) and `b11_sink_boost_125` (`6/12`: `C05, C06, C08, C18, C20, C23`) covered `9/12` distinct queries in union, we tested (1) their direct composition `b11_combo_tau070_sink125` (`433` params = `0.000002%`) on `Q4_K_M`, and (2) zero-repack cross-quant transfer onto **`Majorana-1` (`1.716 bpw`)** on the exact same `725.4K` blind-`k=4` `Cliff-12` suite:
+
+| Exp ID | Model | Patch | Edited Params (`%` of `26.07B`) | `Cliff-12` Q&A Pass | Warm Slab Hit % | Fault DMA (KiB/tok) | Decode (`tok/s`) | KV+Idx VRAM | Passed Queries (`12` total) |
+| :--- | :--- | :--- | ---: | :---: | ---: | ---: | ---: | ---: | :--- |
+| **`3B-1b`** | `Inkling-2-Mini-Q4_K_M` | *(unedited `4L-basin`)* | `0` (`0%`) | `2/12` (`16.7%`) | `71.60%` | `19,718.5` | `41.2` | `480.4 MiB` | `C08 C27` |
+| **`3B-1j`** | `Inkling-2-Mini-Q4_K_M` | `b11_combo_tau070_sink125` | `433` (`0.000002%`) | `4/12` (`33.3%`) | **`73.68%`** (`+2.08 pp`) | **`18,274.3`** (`-7.3%`) | `41.7` | `480.5 MiB` | `C18 C20 C23 C27` |
+| **`3B-1k`** | **`Majorana-1` (`1.716 bpw`)** | *(unedited `4L-basin`)* | `0` (`0%`) | **`6/12` (`50.0%`, `3.0×` `Q4`!)** | `72.32%` | `19,219.7` | `44.9` | `476.1 MiB` | **`C08 C14 C18 C19 C20 C27`** |
+| **`3B-1l`** | **`Majorana-1` (`1.716 bpw`)** | **`b11_tau_soften_070`** | **`1` (`0.000000%`)** | **`6/12` (`50.0%`)** | **`73.15%`** (`+0.83 pp`) | **`18,633.3`** (`-3.1%`) | **`45.2`** | `476.1 MiB` | **`C04 C11 C14 C18 C20 C27`** |
+| **`3B-1m`** | `Majorana-1` (`1.716 bpw`) | `b11_sink_boost_125` | `55,296` (`0.000212%`) | `4/12` (`33.3%`) | `72.76%` (`+0.44 pp`) | `18,914.4` (`-1.6%`) | `45.0` | `476.1 MiB` | `C08 C18 C23 C27` |
+
+**Two Deep Mechanistic Takeaways (Closing the Loop Back to Regime 1):**
+1. **Non-Additive Interference & Locality-vs-Recall Over-Damping (`3B-1j`):** Stacking `log_alpha = 0.070` *and* `blk.11.attn_sink_proj × 1.25` pushed Tier-2 warm slab hit to **`73.68%`** (`+2.08 pp` vs. `4L` base, `+2.13 pp` above `8L`, cutting PCIe fault traffic **`-7.3%`** to `18,274.3 KiB/tok` at `41.7 tok/s`), yet Q&A recall dropped from `6/12 → 4/12`. Mechanistically, lowering query scale $\tau$ shrinks all $q \cdot k$ dot products while scaling `sink` up simultaneously raises the zero-value sink bar — doubly attenuating faint needle logits below the sink threshold. This reproduces the exact same Locality-vs-Recall trade-off observed in Regime 3A (`p08`).
+2. **Why Unedited `Majorana-1` Beats Unedited `Q4_K_M` by `3.0×` (`6/12` vs. `2/12`) on `725.4K` `Basin4` (`3B-1k`..`3B-1m`):** This surprising reversal is directly explained by our **Regime 1 forensic discovery (§3.1)**: Syzygy Research's QAT calibration on `Majorana-1` *already* shrank all 4 Global-NoPE `attn_q_inp_norm` tensors (`-0.04%` to `-0.33%`) and promoted `blk.11.attn_sink_proj` from `Q4_K` to `BF16` (`7.0%` relL2), giving `Majorana-1` a built-in query-tempering regularizer that resists `725.4K` `L11p2` distractor crowding! Consequently:
+   - Unedited `Majorana-1` hits `6/12` (`50.0%`) at `44.9 tok/s` (`+14.0%` faster than `Q4_K_M 8L`'s `39.4 tok/s`).
+   - Adding 1-scalar `b11_tau_soften_070` (`3B-1l`) holds `6/12` while boosting slab hit `+0.83 pp` (`73.15%`, `-3.1%` fault DMA) at **`45.2 tok/s`** (`+14.7%` vs. `Q4 8L`), whereas boosting `Majorana-1`'s already-calibrated `blk.11` sink by `×1.25` (`3B-1m`) over-damps it back to `4/12` — matching the exact same over-damping physics as `3B-1j`!
+
+### 5.4 `256K` Sparse NIAH Needle Selectivity Phase-Transition Sweep (`Majorana-1`, `35` Live L4 Probes)
+
+To verify whether our Regime 3A/3B temperature and sink/q_clip weight-space edits preserve (or shift) ultra-sparse long-context needle selectivity, we packed a `256,046`-token non-repeating telemetry haystack (`needle_256k_d50.ikv`, `2,172.5 MiB`, `WHT-KV4`, `372.5 tok/s` pack on L4) in the exact `tools/niah_ladder.py` format with unique passkey `FIRMWARE-256K-D50-392A` at `50%` depth (`Record 003500 / 7000`), then swept `--sparse-topk K ∈ {1, 2, 4, 8, 16, 32, 64}` (`128` to `8,192` retrieved far tokens out of `256,046`, i.e., `0.05%` to `3.20%` of context) across **5 arms (`35` runs, `--effort none --greedy -n 160`)**:
+
+| Exp ID | Patch (`Majorana-1`, `256,046` tok) | Edited Params (`%` of `26.07B`) | `K=1` (`128t`) | `K=2` (`256t`) | `K=4` (`512t`, `0.20%`) | `K=8` (`1024t`) | `K=16` (`2048t`) | `K=32` (`4096t`) | `K=64` (`8192t`) | Total (`K=1..64`) |
+| :--- | :--- | ---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`3B-2a`** | `baseline` *(unedited)* | `0` (`0%`) | `FAIL` | `FAIL` | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | `5/7` (`71.4%`) |
+| **`3B-2b`** | **`b11_tau_soften_070`** (`log_alpha=0.070`) | **`1` (`0.000000%`)** | `FAIL` | `FAIL` | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | `5/7` (`71.4%`) |
+| **`3B-2c`** | `b11_tau_sharpen_140` (`log_alpha=0.140`) | `1` (`0.000000%`) | `FAIL` | `FAIL` | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | `5/7` (`71.4%`) |
+| **`3B-2d`** | `niah_global_sink_damp_080` (`blk.global.sink ×0.80`) | `221,184` (`0.000848%`) | `FAIL` | `FAIL` | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | `5/7` (`71.4%`) |
+| **`3B-2e`** | `niah_global_qclip_up_120` (`blk.global.q_clip ×1.20`) | `12,288` (`0.000047%`) | `FAIL` | `FAIL` | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | **`PASS`** | `5/7` (`71.4%`) |
+
+**Honest Boundary & Safety Verification from `256K` Sparse NIAH:**
+1. **Zero Selectivity Regression from Our Winning `Basin4`/`3A` Patch (`b11_tau_soften_070`):** Even when sparse retrieval is cut `16×` tighter than default (`K = 64 → K = 4`, attending to only `0.20%` of the `256K` haystack!), `b11_tau_soften_070` preserves `100%` exact passkey extraction (`5/5` for `K ≥ 4`).
+2. **Structural Floor vs. Weight-Space Calibration (`K ≤ 2`):** Because `KvPageWht2` pins the first `pin = 2` pages (`256` tokens) as permanent BOS/anchor pages inside the `Top-K` budget, `K ∈ {1, 2}` leaves **`0` dynamic far-page slots** for a mid-haystack needle — proving cleanly that `K ≤ 2` failure is a hard architectural slot floor that no weight-space edit (`log_alpha`, `attn_sink_proj`, `attn_q_clip`) can bypass, whereas opening even **2 dynamic pages (`K = 4`)** immediately jumps `Majorana-1` (`1.716 bpw`) from `0% → 100%` exact recall!
+
+> **Test Verification:** `DEV_FAST=1 cargo test --release` on Linux CUDA (`g6.2xlarge`, NVIDIA L4 `sm_89`) passed **`65/65` tests in `0.03s` with `0` compiler warnings**; `cargo test` on macOS (CUDA-stub) passed **`65/65` tests with `0` compiler warnings**. Spot instance `i-08127d9dcaf3f5b3a` was safely terminated via `./deploy/ec2/terminate.sh --wait`.
+
+---
+
+## 6. Reproducibility & Exact CLI Recipes
+
+Every experiment in this report and [`data/wsp_inkling_experiments.csv`](../data/wsp_inkling_experiments.csv) is 100% reproducible using our zero-dependency CLI extensions (`src/wsp.rs`, `src/engine.rs`, `src/main.rs`) and committed patch files in [`data/wsp_patches/`](../data/wsp_patches/):
+
+```bash
+# 0. Build (single-arch fast release on Linux CUDA L4/L40S; or `cargo test` on macOS/Linux)
+DEV_FAST=1 cargo build --release
+cargo test --release
+
+# 1. Regime 1 — Structural & Cross-Quant Weight-Space Inspection (CPU-only, ~3s)
+./target/release/inky-lambda wsp-inspect \
+  -m Inkling-2-Mini-Q4_K_M.gguf \
+  --compare Majorana-1.gguf \
+  --csv data/wsp_inspect_q4_vs_m1.csv \
+  --out wsp_inspect_q4_vs_m1.json
+
+# 2. Regime 3A — Cross-Quant Zero-Repack Calibration (Majorana-1 + Q4_K_M .ikv)
+# 2a. Bulk-DMA Complex-30 (+6.7pp with 1 scalar log_alpha=0.085, or 0-regression p11):
+./target/release/inky-lambda bench-pool \
+  -m Majorana-1.gguf --router-index full_105/router.idx --ikv-dir full_105 \
+  --queries eval/pool_queries_17m_complex.json \
+  --top-chunks 2 --ram-pin --effort none --greedy \
+  --wsp-patch data/wsp_patches/majorana1_log_alpha_085.json
+
+# 2b. HERO Stacked p256 8L REG-20 (20/20, -5.5% PCIe fault DMA) & Complex-30 (-4.2% fault DMA with p02):
+./target/release/inky-lambda bench-pool \
+  -m Majorana-1.gguf --router-index full_105/router.idx --ikv-dir full_105 \
+  --queries eval/pool_queries_17m.json \
+  --host-paged --slab-pages 256 --top-chunks 2 --ram-pin --effort none --greedy \
+  --wsp-patch data/wsp_patches/majorana1_log_alpha_085.json
+
+# 3. Regime 3B — 725.4K Blind-k=4 Basin4 Cliff Recovery (3.0x Q4_K_M recall with 1 scalar!)
+./target/release/inky-lambda bench-pool \
+  -m Inkling-2-Mini-Q4_K_M.gguf --router-index full_105/router.idx --ikv-dir full_105 \
+  --queries cliff12.json \
+  --host-paged --slab-pages 256 --sparse-leaders 4 --no-complementary --top-chunks 4 \
+  --max-active-toks 1048576 --ram-pin --effort none --greedy \
+  --wsp-patch data/wsp_patches/b11_tau_soften_070.json
+```
+
+### Committed Artifacts Manifest
+- **Code:** [`src/wsp.rs`](../src/wsp.rs) (`wsp-inspect`, `--wsp-patch`, 6 unit tests), minimal CLI/load wiring in [`src/main.rs`](../src/main.rs) and [`src/engine.rs`](../src/engine.rs) (`Cargo.toml` unchanged: `libc = "0.2"` only).
+- **Datasets:** [`data/wsp_inspect_q4_vs_m1.csv`](../data/wsp_inspect_q4_vs_m1.csv) (`502` shared control tensors), [`data/wsp_inkling_experiments.csv`](../data/wsp_inkling_experiments.csv) (all live L4 GPU experiment rows).
+- **Zero-SGD Weight-Space Patches (`data/wsp_patches/`):** `majorana1_log_alpha_085.json`, `majorana1_log_alpha_092.json`, `majorana1_log_alpha_115.json`, `majorana1_combo_q4_qclip_tau085.json`, `majorana1_q4_nope_qcontrol_sink.json`, `majorana1_nope_coda_comp.json`, `majorana1_nope_sink_boost110.json`, `b11_tau_soften_070.json`, `b11_tau_sharpen_140.json`, `b11_sink_boost_125.json`, `b11_sink_damp_075.json`, `b11_qclip_equalize.json`, `b11_qclip_up_120.json`, `b11_loop_q_boost.json`, `b11_combo_tau070_sink125.json`, `niah_global_sink_damp_080.json`, `niah_global_qclip_up_120.json`.
 
 

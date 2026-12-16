@@ -1,0 +1,11 @@
+{
+  "name": "niah_global_qclip_up_120",
+  "description": "Boost all 4 Global-NoPE attn_q_clip weights by 1.20x to sharpen query-key needle selectivity",
+  "ops": [
+    {
+      "tensor": "blk.global.attn_q_clip.weight",
+      "op": "scale",
+      "value": 1.20
+    }
+  ]
+}
