@@ -132,7 +132,17 @@ We tested 10 distinct zero-SGD weight-space interventions (spanning `1` scalar t
 2. **Locality vs. Recall dissociation (`p08`):** Uniformly boosting `attn_sink_proj × 1.10` drove `C10`'s Tier-2 slab hit all the way to **`86.2%`** (`9,577 KiB/tok`, **`-30.0%` PCIe fault traffic**), yet `C10` still failed Q&A because uniformly raising sink thresholds pushes marginal needle tokens into the zero-value sink along with distractors.
 3. **Why 1-scalar `log_alpha = 0.085` (`p05`) dominated Stage 1 (`6/6` HERO + `4/6` Bulk):** In `inkling2_loop`, $\tau(\text{pos}) = 1 + \alpha \ln(\max(1, (\text{pos}+1)/8192))$ scales all Global-NoPE queries *uniformly after* `QK_CLIP`. At `259K–456K` context, lowering $\alpha$ from `0.10 → 0.085` reduces $\tau$ by `~4%` (`1.35 → 1.29`), gently tempering cross-quant dot-product variance without distorting per-head GQA ratios or starving the needle against the sink.
 
-### 4.3 Stage 2 Full-Suite Validation (`Complex-30` & `REG-20`)
+### 4.3 Stage 2 Full-Suite Validation (`Complex-30` & `REG-20` on L4)
 
-*(Full 30-query `Complex-30` and 20-query `REG-20` runs for `p05`, `p04` executing on L4 — appended upon completion.)*
+| Exp ID | Suite & Mode | Patch | Edited Params (`%` of 26.07B) | Q&A Pass | Routed Pass | Warm Slab Hit % | Fault DMA (KiB/tok) | Decode (`tok/s`) | Notes & Query Flips vs. Baseline |
+| :--- | :--- | :--- | ---: | :---: | :---: | ---: | ---: | ---: | :--- |
+| **`3A-0a`** | `Complex-30` Bulk-DMA `8L k=2` | *(unedited)* | `0` (`0%`) | `24/30` (`80.0%`) | `24/28` (`85.7%`) | — | — | `49.0` | Baseline fails: `C10, C19, C20, C24` |
+| **`3A-1b`** | `Complex-30` Bulk-DMA `8L k=2` | **`p05_tau_soften_085`** (`log_alpha=0.085`) | **`1` (`0.000000%`)** | **`26/30` (`86.7%`)** | **`26/28` (`92.9%`)** | — | — | `48.2` | **`+6.7 pp` (`+2` net):** flips `C10, C19, C24` `FAIL→PASS` (`C23` `PASS→FAIL`) |
+| **`3A-0b`** | `Complex-30` HERO `p256 8L k=2` | *(unedited)* | `0` (`0%`) | `27/30` (`90.0%`) | `27/28` (`96.4%`) | `84.26%` | `10,914.2` | `46.8` | Baseline sole routed fail: `C10` (`80.3%` hit) |
+| **`3A-1a`** | `Complex-30` HERO `p256 8L k=2` | **`p05_tau_soften_085`** (`log_alpha=0.085`) | **`1` (`0.000000%`)** | `27/30` (`90.0%`) | `27/28` (`96.4%`) | **`84.62%`** (`+0.36 pp`) | **`10,660.5`** (`-2.3%`) | `46.7` | Flips `C10` `FAIL→PASS` (`80.3%→84.1%` hit); `C24` flips `FAIL` (`73.0%` hit) |
+| **`3A-2a`** | `Complex-30` HERO `p256 8L k=2` | `p04_tau_sharpen_115` (`log_alpha=0.115`) | `1` (`0.000000%`) | `26/30` (`86.7%`) | `26/28` (`92.9%`) | `84.40%` (`+0.14 pp`) | `10,818.2` (`-0.9%`) | `46.7` | Negative vs. `p05`: flips `C10` `PASS` but regresses `C01` + `C24` |
+| **`3A-0c`** | `REG-20` HERO `p256 8L k=2` | *(unedited)* | `0` (`0%`) | `20/20` (`100.0%`) | `20/20` (`100.0%`) | `87.93%` | `8,365.5` | `47.6` | Baseline |
+| **`3A-1c`** | `REG-20` HERO `p256 8L k=2` | **`p05_tau_soften_085`** (`log_alpha=0.085`) | **`1` (`0.000000%`)** | **`20/20` (`100.0%`)** | **`20/20` (`100.0%`)** | **`88.59%`** (`+0.66 pp`) | **`7,906.7`** (`-5.5%`) | `47.4` | **Zero regressions + `-5.5%` PCIe fault traffic across all 20 queries!** |
+
+*(Batch 2B running on L4: `p12_log_alpha_092`, `p11_combo_q4_qclip_tau085`, and `p02_q4_nope_qcontrol_sink` on full `Complex-30` — appended upon completion.)*
 
