@@ -2027,6 +2027,7 @@ struct GraphKey {
     loopcd_adaptive: bool,
     ikvc_ptr: u64,
     ikvc_edit_gen: u64,
+    active_passes: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2037,6 +2038,7 @@ struct BatchGraphKey {
     blogits_ptr: u64,
     any_sampled: bool,
     prefix_ptr: u64,
+    active_passes: usize,
 }
 
 /// Isolated per-lane GPU sequence state (KV caches, sparse page cards, short-conv history, token tape, CUDA Graph).
@@ -2131,6 +2133,7 @@ pub struct Engine {
     pub n_vocab: usize,
     n_vocab_pad: usize,
     pub loopcd: Cell<LoopCdConfig>,
+    active_passes: Cell<usize>,
     eps: f32,
     log_alpha: f32,
     log_floor: f32,
@@ -2670,6 +2673,7 @@ impl Engine {
             n_vocab,
             n_vocab_pad,
             loopcd: Cell::new(LoopCdConfig::default()),
+            active_passes: Cell::new(N_PASS),
         }
     }
 
@@ -4375,21 +4379,6 @@ impl Engine {
         out
     }
 
-    #[allow(dead_code)]
-    pub fn read_pb_f32(&self, byte_off: u32, count: usize) -> Vec<f32> {
-        let mut v = vec![0.0f32; count];
-        let bytes = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, count * 4) };
-        self.gpu.download_at(&self.pb, byte_off as usize, bytes);
-        v
-    }
-
-    #[allow(dead_code)]
-    pub fn write_pb_f32(&self, byte_off: u32, vals: &[f32]) {
-        let bytes = unsafe { std::slice::from_raw_parts(vals.as_ptr() as *const u8, vals.len() * 4) };
-        self.gpu.upload_at(&self.pb, byte_off as usize, bytes);
-        self.gpu.sync();
-    }
-
     pub fn clear_ikvc(&self) {
         if self.decode_graph.borrow().is_some() {
             self.gpu.sync();
@@ -4588,6 +4577,77 @@ impl Engine {
         self.gpu
             .download_at(&self.act.borrow(), off as usize * 4, bytes);
         v
+    }
+
+    /// Set active middle-loop pass count (`1..=N_PASS`, default `N_PASS = 3`).
+    /// `2` runs 36 slots (-25% depth); `1` runs 24 slots (-50% depth).
+    pub fn set_active_passes(&self, passes: usize) {
+        assert!((1..=N_PASS).contains(&passes), "active_passes must be in 1..={N_PASS}, got {passes}");
+        self.active_passes.set(passes);
+    }
+
+    #[allow(dead_code)]
+    pub fn active_passes(&self) -> usize {
+        self.active_passes.get()
+    }
+
+    pub fn output_norm_off(&self) -> u32 {
+        self.output_norm
+    }
+
+    pub fn output_res_query_off(&self) -> u32 {
+        self.output_res_query
+    }
+
+    pub fn loop_weights(&self) -> &[LoopW] {
+        &self.loops
+    }
+
+    /// Download the post-`output_norm` hidden vector `fout` (`E = 2304` floats) fed into `lm_head`.
+    pub fn fetch_fout(&self) -> Vec<f32> {
+        self.arena(self.ar.fout, E)
+    }
+
+    /// Read `len` F32 parameter weights from `self.pb` at `byte_off`.
+    pub fn read_pb_f32(&self, byte_off: u32, len: usize) -> Vec<f32> {
+        let mut raw = vec![0u8; len * 4];
+        self.gpu.download_at(&self.pb, byte_off as usize, &mut raw);
+        raw.chunks_exact(4)
+            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .collect()
+    }
+
+    /// Write `vals` as F32 parameter weights into `self.pb` at `byte_off`.
+    pub fn write_pb_f32(&self, byte_off: u32, vals: &[f32]) {
+        let mut raw = Vec::with_capacity(vals.len() * 4);
+        for &v in vals {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        self.gpu.upload_at(&self.pb, byte_off as usize, &raw);
+        self.gpu.sync();
+    }
+
+    /// Read `len` BF16 parameter weights from `self.pb` at `byte_off` as F32.
+    pub fn read_pb_bf16(&self, byte_off: u32, len: usize) -> Vec<f32> {
+        let mut raw = vec![0u8; len * 2];
+        self.gpu.download_at(&self.pb, byte_off as usize, &mut raw);
+        raw.chunks_exact(2)
+            .map(|c| {
+                let u = u16::from_le_bytes([c[0], c[1]]) as u32;
+                f32::from_bits(u << 16)
+            })
+            .collect()
+    }
+
+    /// Write `vals` as round-to-nearest-even BF16 weights into `self.pb` at `byte_off`.
+    pub fn write_pb_bf16(&self, byte_off: u32, vals: &[f32]) {
+        let mut raw = Vec::with_capacity(vals.len() * 2);
+        for &v in vals {
+            let u = v.to_bits();
+            let r = u.wrapping_add(0x7FFF + ((u >> 16) & 1)) >> 16;
+            raw.extend_from_slice(&(r as u16).to_le_bytes());
+        }
+        self.gpu.upload_at(&self.pb, byte_off as usize, &raw);
     }
 
     // -------------------------------------------------------------------------
@@ -5551,6 +5611,7 @@ impl Engine {
                 loopcd_adaptive: lcd.adaptive,
                 ikvc_ptr,
                 ikvc_edit_gen,
+                active_passes: self.active_passes.get(),
             };
             let mut slot = self.decode_graph.borrow_mut();
             let hit = slot.as_ref().is_some_and(|(k, _)| *k == key);
@@ -5601,9 +5662,10 @@ impl Engine {
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
         let lcd = self.loopcd.get();
-        let do_loopcd = logits && lcd.enabled();
+        let n_pass = self.active_passes.get();
+        let do_loopcd = logits && lcd.enabled() && n_pass > 1;
 
-        for pass in 0..N_PASS {
+        for pass in 0..n_pass {
             if pass > 0 {
                 cur = prelude;
                 blocks = prelude_blocks.clone();
@@ -6583,7 +6645,8 @@ impl Engine {
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let n_pass = self.active_passes.get();
+        for pass in 0..n_pass {
             if pass > 0 {
                 cur = prelude;
                 blocks = prelude_blocks.clone();
@@ -6706,7 +6769,8 @@ impl Engine {
         let prelude = cur;
         let prelude_blocks = blocks.clone();
         let mut bank = (0usize, 0usize);
-        for pass in 0..N_PASS {
+        let n_pass = self.active_passes.get();
+        for pass in 0..n_pass {
             if pass > 0 {
                 cur = prelude;
                 blocks = prelude_blocks.clone();
@@ -7602,7 +7666,8 @@ impl Engine {
             let prelude = cur;
             let prelude_blocks = blocks.clone();
             let mut bank = (0usize, 0usize);
-            for pass in 0..N_PASS {
+            let n_pass = self.active_passes.get();
+            for pass in 0..n_pass {
                 if pass > 0 {
                     cur = prelude;
                     blocks = prelude_blocks.clone();
@@ -7673,6 +7738,7 @@ impl Engine {
                 blogits_ptr,
                 any_sampled,
                 prefix_ptr,
+                active_passes: self.active_passes.get(),
             };
             let mut map = self.batch_graphs.borrow_mut();
             let g = map
