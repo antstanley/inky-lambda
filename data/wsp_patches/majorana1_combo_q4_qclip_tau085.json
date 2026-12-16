@@ -1,0 +1,21 @@
+{
+  "name": "majorana1_combo_q4_qclip_tau085",
+  "description": "Zero-SGD hybrid calibration (0.000082% params): Q4_K_M Global-NoPE attn_q_clip + attn_q_inp_norm transplant combined with log_alpha=0.085; lifts Bulk-DMA Complex-30 24/30->26/30 (+6.7pp, zero regressions)",
+  "scalars": {
+    "log_alpha": 0.085
+  },
+  "ops": [
+    {
+      "tensor": "blk.global.attn_q_clip.weight",
+      "op": "blend_gguf",
+      "source_gguf": "./Inkling-2-Mini-Q4_K_M.gguf",
+      "alpha": 1.0
+    },
+    {
+      "tensor": "blk.global.attn_q_inp_norm.weight",
+      "op": "blend_gguf",
+      "source_gguf": "./Inkling-2-Mini-Q4_K_M.gguf",
+      "alpha": 1.0
+    }
+  ]
+}
