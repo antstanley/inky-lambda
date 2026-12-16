@@ -1,0 +1,11 @@
+{
+  "name": "b11_sink_damp_075",
+  "description": "Lower Basin4 leader blk.11 attn_sink_proj by 0.75x (opposite polarity control)",
+  "ops": [
+    {
+      "tensor": "blk.11.attn_sink_proj.weight",
+      "op": "scale",
+      "value": 0.75
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "name": "b11_tau_soften_070",
+  "description": "Soften Global-NoPE log_alpha 0.10 -> 0.070 (1 scalar) on 725.3K blind-k=4 Basin4 cliff",
+  "scalars": {
+    "log_alpha": 0.07
+  },
+  "ops": []
+}

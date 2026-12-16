@@ -1,0 +1,12 @@
+{
+  "name": "b11_qclip_equalize",
+  "description": "Dampen the 8 loudest outlier query heads (q_clip_rms > 2.2) in Basin4 leader blk.11 by 0.75x (1024 params = 0.000004% of 26.07B) to test whether GQA max-hijacking drives the k=4 Basin4 distractor cliff",
+  "ops": [
+    {
+      "tensor": "blk.11.attn_q_clip.weight",
+      "op": "scale_rows",
+      "rows": [0, 3, 7, 8, 9, 10, 18, 20],
+      "value": 0.75
+    }
+  ]
+}

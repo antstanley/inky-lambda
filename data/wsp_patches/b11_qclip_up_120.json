@@ -1,0 +1,11 @@
+{
+  "name": "b11_qclip_up_120",
+  "description": "Uniformly boost blk.11 attn_q_clip by 1.20x (3072 params = 0.000012%)",
+  "ops": [
+    {
+      "tensor": "blk.11.attn_q_clip.weight",
+      "op": "scale",
+      "value": 1.2
+    }
+  ]
+}
