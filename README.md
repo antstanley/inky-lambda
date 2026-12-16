@@ -151,13 +151,17 @@ Across **22 controlled live L40S (`g6e.8xlarge`) experiments** (`4` `3.19M prof`
 | **[INSTALLATION.md](INSTALLATION.md)** | Full build, Spot EC2, AWS Lambda GPU, `.ikv` packing, Router v2 `build-index`/`serve-pool`, and chart-generation guide. |
 | **[SIZING_GUIDE.md](SIZING_GUIDE.md)** | AWS hardware & instance sizing across `g6e` (L40S), `gr6`/`g6` (L4), and `g5` (A10G) for `1M–100M+` RAM/NVMe pools, serverless packing, and `3.25M` single contexts. |
 | **[EXECUTIVE_SUMMARY.md](EXECUTIVE_SUMMARY.md)** | Cohesive cross-benchmark narrative, 9 systemic findings (`xref_01..08`), limitations & production deployment playbook. |
+| **[docs/WSP_ILOGS_SYNTHESIS.md](docs/WSP_ILOGS_SYNTHESIS.md)** | **Master 3-Track Synthesis (`1,000` live L4/L40S rows):** Zero-SGD Weight-Space Programming, `ilogs` lossless compression (`IZP1`), direct-compressed `.ikvc` Potato-KV (`1M` tok in `5.84 GiB`), loop pruning/healing & closed four-tier memory hierarchy. |
+| **[docs/WEIGHT_SPACE_PROGRAMMING_EXPERIMENTS.md](docs/WEIGHT_SPACE_PROGRAMMING_EXPERIMENTS.md)** | **Track 1 — Zero-SGD Weight-Space Programming:** `502`-tensor `Q4_K_M` vs. `Majorana-1` forensics, cross-quant `.ikv` repair (`+6.7 pp` / `-5.5%` DMA), `3.0×` `725.4K` `Basin4` cliff recovery & `256K` Sparse NIAH `K=1..64` sweep (`17` patches in `data/wsp_patches/`). |
+| **[docs/ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md](docs/ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md)** | **Track 2 — `ilogs` Lossless Compression (`IZP1`) & Direct `.ikvc` Potato-KV:** `0.000000e0` `det_simt_moe`, `21.36×` `.ikv`-conditioned compression (`102/102` BLAKE3 exact), `3.31×` `--spec-unzip`, `1M` tok in `5.84 GiB` @ `55 tok/s` & zero-SGD NoPE weight editing (`190` rows). |
+| **[docs/WSP_ILOGS_THREE_TIER_EXPERIMENTS.md](docs/WSP_ILOGS_THREE_TIER_EXPERIMENTS.md)** | **Track 3 — Loop Pruning/Healing & 3-Tier Law:** Non-monotonic LoopCD `1-pass` > `2-pass` (`2.02–2.13×` speedup, `18/18` AC BLAKE3 exact), `2.51 GiB` `WHT-KV4` Shannon ceiling (`1.19×–1.25×`, zero-dep `.ikvz` rANS) & `0.87×/mo` (`~35`-day) S3 break-even (`155` rows). |
 | **[MACRO_RAG_KV_CARTRIDGES.md](MACRO_RAG_KV_CARTRIDGES.md)** | Master writeup of Lossless #3 (`4.79×`), `e-means` IVF tradeoffs, `16.74M`-token CPU-RAM hot-loading & exact chunk scaling laws (`25`–`30`). |
 | **[docs/STACKED_MACRO_RAG_MFLASHKV.md](docs/STACKED_MACRO_RAG_MFLASHKV.md)** | **Stacked Macro-RAG + MFlashKV v2 report & attribution:** 4-leader cross-pass sharing, in-graph GPU LRU slab, planar 3-bit far-V & 22 live L40S runs (`33`, `34`). |
 | **[docs/ROUTER_V2_EXPERIMENTS.md](docs/ROUTER_V2_EXPERIMENTS.md)** | Router v2 + `IRX1` binary index design, `Complex-30` zero-filename + 2-hop eval suite, 9-arm CPU ablations & 6-arm live L40S results (`31`, `32`). |
 | **[BENCHMARKS.md](BENCHMARKS.md)** & **[PHASE6_OUTCOME.md](PHASE6_OUTCOME.md)** | Phases 2b → 5 → 6 CUDA kernel, `WHT-KV4`, `512K` sparse, `.ikv`, `SharedPrefix` & Lambda cold-start benchmarks. |
 | **[LAMBDA_MAX_CONTEXT.md](LAMBDA_MAX_CONTEXT.md)** & **[SPOT_MAX_CONTEXT.md](SPOT_MAX_CONTEXT.md)** | Full `64K → 3.25M` (`99.4%` VRAM) NIAH ladders, local NVMe load timings & physical `3.33M` OOM cliff. |
 | **[COST_ANALYSIS.md](COST_ANALYSIS.md)** & **[NIAH_METHODOLOGY.md](NIAH_METHODOLOGY.md)** | Verified AWS unit pricing, Lambda vs. Spot TCO break-even (`77.4%`), payload density transport walls & sparse selectivity math. |
-| **[docs/](docs/)** | Detailed lab logs ([STACKED_MACRO_RAG_MFLASHKV](docs/STACKED_MACRO_RAG_MFLASHKV.md), [ROUTER_V2](docs/ROUTER_V2_EXPERIMENTS.md), [LAMBDA_PACK_PIPELINE](docs/LAMBDA_PACK_PIPELINE.md), [SPARSE_EMEANS](docs/SPARSE_EMEANS_EXPERIMENTS.md), [CHUNKED_RAM_HOTLOAD](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), [LMI_GPU_CARTRIDGE_SHARING](docs/LMI_GPU_CARTRIDGE_SHARING.md)) + historical [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md). |
+| **[docs/](docs/)** | Detailed lab logs ([WSP_ILOGS_SYNTHESIS](docs/WSP_ILOGS_SYNTHESIS.md), [WEIGHT_SPACE_PROGRAMMING](docs/WEIGHT_SPACE_PROGRAMMING_EXPERIMENTS.md), [ILOGS_LOSSLESS_COMPRESSION](docs/ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md), [WSP_ILOGS_THREE_TIER](docs/WSP_ILOGS_THREE_TIER_EXPERIMENTS.md), [MAJORANA_1](docs/MAJORANA_1_EXPERIMENTS.md), [STACKED_MACRO_RAG_MFLASHKV](docs/STACKED_MACRO_RAG_MFLASHKV.md), [ROUTER_V2](docs/ROUTER_V2_EXPERIMENTS.md), [LAMBDA_PACK_PIPELINE](docs/LAMBDA_PACK_PIPELINE.md), [SPARSE_EMEANS](docs/SPARSE_EMEANS_EXPERIMENTS.md), [CHUNKED_RAM_HOTLOAD](docs/CHUNKED_RAM_HOTLOAD_EXPERIMENTS.md), [LMI_GPU_CARTRIDGE_SHARING](docs/LMI_GPU_CARTRIDGE_SHARING.md)) + historical [REVIEW_FINDINGS.md](REVIEW_FINDINGS.md). |
 | **[eval/](eval/)**, **[data/](data/README.md)**, **[charts/](charts/)** | Frozen `REG-20` & `Complex-30` eval suites, **37 canonical CSVs**, and **43 reproducible 200-DPI PNG charts** (`tools/generate_charts.py`). |
 
 <details>
@@ -169,7 +173,11 @@ src/cuda.rs              Zero-dependency CUDA Driver API (libcuda.so) + Events +
 src/kernels.cu           Fused B=1 decode CUDA kernels (Q4_K/Q6_K/Q8_0/Q5_0/BF16, WHT-KV4, LoopCD, dynamic-pos Graph)
 src/prefill.cu           Batched WMMA Tensor-Core prefill (GM_BN=64 GEMM, k_attn_wmma + SharedPrefix cascade, k_mix_b)
 src/batch.cu             Continuous-batched B=2..16 decode (k_mv_b, k_attn_lanes cascade, zero-spill MoE, k_kv_slice_copy)
-src/sparse.cu            Lossless #3 Split-SoA Sparse KvPageWht2 attention (4.79x @ 3.2M, branchless lm2_deq, 32-split Top-K)
+src/sparse.cu            Lossless #3 Split-SoA Sparse KvPageWht2 attention (4.79x @ 3.2M), MFlashKV slab & direct-compressed k_attn_ikvc
+src/trellis.cu           Variable-rate bitshift-trellis CUDA kernels for Majorana-1 (1.5-1.7 bpw)
+src/wsp.rs               Zero-SGD Weight-Space Programming inspector (wsp-inspect) & load-time tensor/scalar patcher (--wsp-patch)
+src/compress.rs          ilogs-style IZP1 lossless LLM codec (B1/Lanes/Chunk + --spec-unzip) & direct-compressed .ikvc Potato-KV
+src/tier3.rs             Loop pruning/healing evaluator (tier3-eval), WHT-KV4 Shannon audit (ikv-stats) & 4-way rANS .ikvz codec
 src/emeans.cu            GPU e-means (arXiv:2611.09501) + e-means-balanced + Lloyd@25 & 2-level IVF kernels
 src/emeans.rs            Rust driver for 64-stream IVF clustering, cluster-folded Pass 3 & bench-emeans
 src/cartridge_pool.rs    Legacy Okapi BM25 router, 8-thread RAM preload, LRU pool, 64 MiB staged DMA & VRAM prefix reuse
@@ -183,7 +191,7 @@ src/gguf.rs              Zero-copy mmapped GGUF parser with cgroup-aware backing
 src/tokenizer.rs         Byte-level BPE + GPT-4o pre-tokenizer (matches llama-tokenize token-for-token)
 src/sampler.rs           Softcap + top-k + temp + top-p + LoopCD (static & entropy-adaptive) + GPU candidate sampling
 src/session.rs           Session context management, .ikv mounting/hybrid slicing, chunked prefill & decode loop
-src/main.rs              CLI: info, run, chat, pack, bench, bench-lanes, bench-emeans, build-index, bench-router, bench-pool, serve, serve-pool, lambda, check, prof
+src/main.rs              CLI: info, run, chat, pack, bench, bench-lanes, bench-emeans, build-index, bench-router, bench-pool, serve, serve-pool, lambda, check, prof, wsp-inspect, compress, decompress, bench-compress, pack-ikvc, bench-ikvc, ikv-stats, ikv-compress, ikv-decompress, tier3-eval
 deploy/                  Multi-stage 40.6 MB Dockerfile.lambda + dedicated-VPC EC2 Spot & Lambda LMI-GPU deploy/destroy scripts
 tools/                   generate_charts.py (40 PNGs), chunk_corpus.py, niah_ladder.py, ec2_setup.sh, ref_logits.cpp
 ```
