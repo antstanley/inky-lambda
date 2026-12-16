@@ -1866,6 +1866,84 @@ fn decoded_byte_len(tk: &Tokenizer, toks: &[u32]) -> usize {
     toks.iter().map(|&t| tk.decode_bytes(t).len()).sum()
 }
 
+/// Parallel coarse-to-fine evaluation of scaled calibration NLL (`bits/byte`) over cached logits.
+fn eval_cached_cal_bpb(
+    cal_logits: &[Vec<f32>],
+    cal_toks: &[u32],
+    cal_bytes: usize,
+    s: f32,
+    cap: f32,
+) -> f64 {
+    let eff_cap = if cap > 0.0 { cap / s.max(1e-6) } else { 0.0 };
+    let eff_temp = 1.0 / s.max(1e-6);
+    let n = cal_logits.len();
+    let n_threads = std::thread::available_parallelism()
+        .map(|x| x.get())
+        .unwrap_or(4)
+        .clamp(1, 8)
+        .min(n.max(1));
+    let chunk = n.div_ceil(n_threads);
+    let mut partial = vec![0.0f64; n_threads];
+    std::thread::scope(|sc| {
+        for (ti, slot) in partial.iter_mut().enumerate() {
+            let lo = ti * chunk;
+            let hi = (lo + chunk).min(n);
+            if lo >= hi {
+                continue;
+            }
+            sc.spawn(move || {
+                let mut sum = 0.0f64;
+                for pos in lo..hi {
+                    sum += token_nll_bits(
+                        &cal_logits[pos],
+                        cal_toks[pos + 1] as usize,
+                        eff_cap,
+                        eff_temp,
+                    );
+                }
+                *slot = sum;
+            });
+        }
+    });
+    partial.iter().sum::<f64>() / cal_bytes.max(1) as f64
+}
+
+/// Fast coarse-to-fine 1D search for optimal pre-softcap scale `s` in `[lo, hi]`.
+fn find_best_scale_1d(
+    cal_logits: &[Vec<f32>],
+    cal_toks: &[u32],
+    cal_bytes: usize,
+    cap: f32,
+    lo: f32,
+    hi: f32,
+) -> (f32, f64) {
+    let mut best_s = 1.0f32;
+    let mut best_bpb = f64::INFINITY;
+    // Coarse pass: 13 points across [lo, hi]
+    let n_coarse = 12usize;
+    for i in 0..=n_coarse {
+        let s = lo + (hi - lo) * (i as f32 / n_coarse as f32);
+        let bpb = eval_cached_cal_bpb(cal_logits, cal_toks, cal_bytes, s, cap);
+        if bpb < best_bpb {
+            best_bpb = bpb;
+            best_s = s;
+        }
+    }
+    // Fine pass: ±step around best_s (step 0.02 -> ~9 points)
+    let step = (hi - lo) / (n_coarse as f32);
+    let f_lo = (best_s - step).max(lo);
+    let f_hi = (best_s + step).min(hi);
+    for i in 0..=8 {
+        let s = f_lo + (f_hi - f_lo) * (i as f32 / 8.0);
+        let bpb = eval_cached_cal_bpb(cal_logits, cal_toks, cal_bytes, s, cap);
+        if bpb < best_bpb {
+            best_bpb = bpb;
+            best_s = s;
+        }
+    }
+    (best_s, best_bpb)
+}
+
 /// Run the full Pillar 1 Zero-Backprop WSP Loop Pruning & Healing evaluation suite on live GPU!
 pub fn run_tier3_eval(cfg: &Tier3EvalConfig) -> Result<(), String> {
     let eng = Engine::load(&cfg.model_path, cfg.ctx);
@@ -2013,27 +2091,8 @@ pub fn run_tier3_eval(cfg: &Tier3EvalConfig) -> Result<(), String> {
 
         // (b) WSP Healing A: Global scalar scale baked into output_norm.weight (0 runtime FLOPs!)
         // Remember: scaling output_norm.weight by s scales pre-softcap logits linearly by s!
-        let eval_scaled_cal = |s: f32, cap: f32| -> f64 {
-            let mut bits = 0.0f64;
-            for (pos, z) in cal_logits_unhealed.iter().enumerate() {
-                // Pre-softcap scale s: z_new = apply_softcap(s * z, cap) = s * apply_softcap(z, cap/s)
-                let eff_cap = if cap > 0.0 { cap / s.max(1e-6) } else { 0.0 };
-                let eff_temp = 1.0 / s.max(1e-6);
-                bits += token_nll_bits(z, cal_toks[pos + 1] as usize, eff_cap, eff_temp);
-            }
-            bits / cal_bytes.max(1) as f64
-        };
-
-        let mut best_s = 1.0f32;
-        let mut best_cal_bpb = f64::INFINITY;
-        for step in 40..=160 {
-            let s = step as f32 * 0.01;
-            let bpb = eval_scaled_cal(s, base_softcap);
-            if bpb < best_cal_bpb {
-                best_cal_bpb = bpb;
-                best_s = s;
-            }
-        }
+        let (best_s, best_cal_bpb) =
+            find_best_scale_1d(&cal_logits_unhealed, &cal_toks, cal_bytes, base_softcap, 0.40, 1.60);
         // Bake best_s directly into output_norm.weight in VRAM!
         let w_scaled: Vec<f32> = snap.output_norm.iter().map(|&w| w * best_s).collect();
         eng.write_pb_f32(eng.output_norm_off(), &w_scaled);
@@ -2077,15 +2136,13 @@ pub fn run_tier3_eval(cfg: &Tier3EvalConfig) -> Result<(), String> {
         let mut best_cap = base_softcap;
         let mut best_sc_s = best_s;
         let mut best_sc_bpb = best_cal_bpb;
-        for &cap in &[10.0f32, 15.0, 20.0, 30.0, 50.0, 100.0, 0.0] {
-            for step in 45..=155 {
-                let s = step as f32 * 0.01;
-                let bpb = eval_scaled_cal(s, cap);
-                if bpb < best_sc_bpb {
-                    best_sc_bpb = bpb;
-                    best_sc_s = s;
-                    best_cap = cap;
-                }
+        for &cap in &[10.0f32, 15.0, 20.0, 50.0, 0.0] {
+            let (s_c, bpb_c) =
+                find_best_scale_1d(&cal_logits_unhealed, &cal_toks, cal_bytes, cap, 0.45, 1.55);
+            if bpb_c < best_sc_bpb {
+                best_sc_bpb = bpb_c;
+                best_sc_s = s_c;
+                best_cap = cap;
             }
         }
         let w_sc: Vec<f32> = snap.output_norm.iter().map(|&w| w * best_sc_s).collect();
@@ -2130,7 +2187,7 @@ pub fn run_tier3_eval(cfg: &Tier3EvalConfig) -> Result<(), String> {
         let mut best_diag_cal = f64::INFINITY;
         let mut best_diag_ridge = 1.0f64;
         let mut best_diag_s = 1.0f32;
-        for &ridge in &[0.5f64, 5.0, 25.0, 100.0, 400.0] {
+        for &ridge in &[1.0f64, 10.0, 50.0, 250.0] {
             let alpha = fit_diagonal_channel_scales(&h_p_cal, &h_ref_cal, ridge, 0.25, 2.5);
             let w_try: Vec<f32> = snap
                 .output_norm
@@ -2149,25 +2206,13 @@ pub fn run_tier3_eval(cfg: &Tier3EvalConfig) -> Result<(), String> {
                 eng.gpu.sync();
                 cal_z.push(eng.fetch_logits());
             }
-            for step in 60..=140 {
-                let s = step as f32 * 0.01;
-                let eff_cap = if base_softcap > 0.0 {
-                    base_softcap / s
-                } else {
-                    0.0
-                };
-                let eff_temp = 1.0 / s;
-                let mut bits = 0.0f64;
-                for (pos, z) in cal_z.iter().enumerate() {
-                    bits += token_nll_bits(z, cal_toks[pos + 1] as usize, eff_cap, eff_temp);
-                }
-                let bpb = bits / cal_bytes.max(1) as f64;
-                if bpb < best_diag_cal {
-                    best_diag_cal = bpb;
-                    best_diag_ridge = ridge;
-                    best_diag_s = s;
-                    best_diag_w = w_try.iter().map(|&w| w * s).collect();
-                }
+            let (s_d, bpb_d) =
+                find_best_scale_1d(&cal_z, &cal_toks, cal_bytes, base_softcap, 0.60, 1.40);
+            if bpb_d < best_diag_cal {
+                best_diag_cal = bpb_d;
+                best_diag_ridge = ridge;
+                best_diag_s = s_d;
+                best_diag_w = w_try.iter().map(|&w| w * s_d).collect();
             }
         }
         eng.write_pb_f32(eng.output_norm_off(), &best_diag_w);
