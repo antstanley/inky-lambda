@@ -799,7 +799,9 @@ extern "C" __global__ void k_attn_b(DevPtrs D, AttnBArgs a) {
     const uint32_t plast  = a.p0 + t0 + nq - 1;
     const uint32_t pfirst = a.p0 + t0;
     const uint32_t kmin   = (a.window > 0u) ? a.pad2 : 0u;
-    const uint32_t kstart = max((a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0u, kmin);
+    const uint32_t kstart_raw = max((a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0u, kmin);
+    // Align SWA tile start to 32 when kmin==0 so chunked attention is p0-boundary invariant.
+    const uint32_t kstart = (a.window > 0u && kmin == 0u) ? (kstart_raw & ~31u) : kstart_raw;
 
     const bool        has_pfx  = (a.window == 0u && a.pad2 != 0u);
     const PrefixDesc* pfx_desc = (const PrefixDesc*)((const uint32_t*)D.ctr + 192);
@@ -1005,7 +1007,10 @@ extern "C" __global__ void k_attn_wmma(DevPtrs D, AttnBArgs a) {
     const uint32_t pfirst = a.p0 + t0;
     const uint32_t plast  = a.p0 + t0 + nq - 1;
     const uint32_t kmin   = (a.window > 0u) ? a.pad2 : 0u;
-    const uint32_t kstart = max((a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0u, kmin);
+    const uint32_t kstart_raw = max((a.window > 0 && pfirst + 1 > a.window) ? (pfirst + 1 - a.window) : 0u, kmin);
+    // Align SWA tile start to FA_K=64 when kmin==0 so chunked attention produces bit-exact
+    // identical logits for any query position regardless of chunk boundary p0 (required for ilogs).
+    const uint32_t kstart = (a.window > 0u && kmin == 0u) ? (kstart_raw & ~((uint32_t)FA_K - 1u)) : kstart_raw;
     const bool        has_pfx  = (a.window == 0u && a.pad2 != 0u);
     const PrefixDesc* pfx_desc = (const PrefixDesc*)((const uint32_t*)D.ctr + 192);
     const uint32_t pfx_len     = has_pfx ? pfx_desc->prefix_len : 0u;

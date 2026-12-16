@@ -1,0 +1,1 @@
+model,cartridge,mode,edited,orig_toks,merge_factor,rank,k_bits,v_bits,global_b_per_tok,comp_vs_kv4,comp_vs_fp16,kv_vram_mib,nvidia_smi_mib,tok_per_s,mean_kl_nats,top1_agree_pct,qa_pass,qa_total,k_retention,v_retention,mean_q_scale,mean_v_gain

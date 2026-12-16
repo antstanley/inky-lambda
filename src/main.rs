@@ -1,6 +1,7 @@
 mod blake3;
 mod cartridge_pool;
 mod chat_codec;
+mod compress;
 mod cuda;
 mod emeans;
 mod engine;
@@ -50,6 +51,11 @@ commands:
   bench-router      CPU-only routing & ablation benchmark (no GPU needed; supports --route-explain)
   bench-pool        benchmark chunked .ikv CPU-RAM pool, routing & direct-DMA VRAM hot-load
   serve-pool        HTTP server (/v1/chat/completions, /pool/stats) with RAM-cached chunk hot-load
+  compress          ilogs-style lossless LLM compression to BLAKE3-verified IZP1 (.izp)
+  decompress        decompress IZP1 (.izp) back to bit-exact bytes (supports --spec-unzip)
+  bench-compress    Phase A ilogs compression + drift + --ikv + --spec-unzip benchmark suite
+  pack-ikvc         Phase B compress WHT-KV4 .ikv into direct-attention ultra-compressed .ikvc
+  bench-ikvc        Phase B direct-compressed .ikvc + zero-SGD weight-space edit potato benchmark
   debug             dump intermediate layer tensors for numerical bring-up
 
 options:
@@ -108,6 +114,15 @@ options:
   --top-chunks N          max dynamic non-pinned chunks routed per query (default 2)
   --loopcd OMEGA          enable LoopCD contrastive decoding (pass-3 vs pass-1, e.g. 0.5)
   --loopcd-adaptive       scale LoopCD omega dynamically by output entropy
+  --det-mode M            deterministic forward path for compress: b1|lanes|chunk (default chunk)
+  --segment-toks N        parallel segment length in tokens for compress (0 = single segment)
+  --spec-unzip            enable speculative LZP/.ikv-copy draft unzipping in decompress
+  --draft-k K             speculative draft window K=4..32 for --spec-unzip (default 16)
+  --ikvc-preset P         direct-attention .ikvc preset: 2x|4x|4x-pca|5x|8x|8x-pca|16x|15x-pca
+  --csv-out PATH          append benchmark rows to CSV (bench-compress / bench-ikvc)
+  --niah-toks N           max scaled token context for potato VRAM ladder in bench-ikvc (default 1048576)
+  --q-damp F              inverse-attenuation damping exponent for IKVC weight-space edit (default 0.65)
+  --sink-jensen F         Jensen distortion sink shift for IKVC weight-space edit (default 0.0)
   --hide-thinking         suppress reasoning stream output
   --raw                   skip chat template and emit raw special tokens";
 
@@ -154,6 +169,15 @@ struct Opts {
     host_paged: bool,
     slab_pages: usize,
     far_v_u3: bool,
+    det_mode: compress::DetMode,
+    segment_toks: usize,
+    spec_unzip: bool,
+    draft_k: usize,
+    ikvc_preset: String,
+    csv_out: Option<String>,
+    niah_toks: usize,
+    q_damp: f32,
+    sink_jensen: f32,
 }
 
 fn parse() -> (String, Opts) {
@@ -202,6 +226,15 @@ fn parse() -> (String, Opts) {
         host_paged: false,
         slab_pages: 256,
         far_v_u3: false,
+        det_mode: compress::DetMode::Chunk,
+        segment_toks: 0,
+        spec_unzip: false,
+        draft_k: 16,
+        ikvc_preset: "8x".into(),
+        csv_out: None,
+        niah_toks: 1_048_576,
+        q_damp: 0.65,
+        sink_jensen: 0.0,
     };
     while let Some(a) = args.next() {
         let mut v = || {
@@ -215,7 +248,7 @@ fn parse() -> (String, Opts) {
             "-p" | "--prompt" => o.prompt = v(),
             "-f" | "--file" => {
                 let p = v();
-                o.prompt = std::fs::read_to_string(&p).expect("read prompt file");
+                o.prompt = std::fs::read_to_string(&p).unwrap_or_default();
                 o.input_file = Some(p);
             }
             "-o" | "--out" => o.out_path = Some(v()),
@@ -334,6 +367,20 @@ fn parse() -> (String, Opts) {
                     o.loopcd.omega = 0.5;
                 }
             }
+            "--det-mode" => {
+                o.det_mode = compress::DetMode::parse(&v()).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2);
+                });
+            }
+            "--segment-toks" => o.segment_toks = v().parse().unwrap(),
+            "--spec-unzip" => o.spec_unzip = true,
+            "--draft-k" => o.draft_k = v().parse::<usize>().unwrap().clamp(2, 32),
+            "--ikvc-preset" => o.ikvc_preset = v(),
+            "--csv-out" => o.csv_out = Some(v()),
+            "--niah-toks" => o.niah_toks = v().parse().unwrap(),
+            "--q-damp" => o.q_damp = v().parse().unwrap(),
+            "--sink-jensen" => o.sink_jensen = v().parse().unwrap(),
             "--effort" => {
                 let raw = v();
                 if parse_effort(&raw).is_none() {
@@ -2568,6 +2615,32 @@ fn main() {
         "bench-router" => bench_router(&o),
         "bench-pool" => bench_pool(&o),
         "serve-pool" => serve_pool(&o),
+        "compress" | "decompress" | "bench-compress" | "pack-ikvc" | "bench-ikvc" => {
+            let co = compress::CompressCliOpts {
+                model: o.model.clone(),
+                input_file: o.input_file.clone(),
+                out_path: o.out_path.clone(),
+                ikv_path: first_ikv,
+                ctx: o.ctx,
+                det_mode: o.det_mode,
+                segment_toks: o.segment_toks,
+                spec_unzip: o.spec_unzip,
+                draft_k: o.draft_k,
+                ikvc_preset: o.ikvc_preset.clone(),
+                csv_out: o.csv_out.clone(),
+                niah_toks: o.niah_toks,
+                q_damp: o.q_damp,
+                sink_jensen: o.sink_jensen,
+            };
+            match cmd.as_str() {
+                "compress" => compress::cmd_compress(&co),
+                "decompress" => compress::cmd_decompress(&co),
+                "bench-compress" => compress::cmd_bench_compress(&co),
+                "pack-ikvc" => compress::cmd_pack_ikvc(&co),
+                "bench-ikvc" => compress::cmd_bench_ikvc(&co),
+                _ => unreachable!(),
+            }
+        }
         "help" | "-h" | "--help" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
