@@ -1,0 +1,29 @@
+{
+  "protocol": "ADVERSARIAL_CHECK_3_PART_B_SINGLE_NEEDLE_PER_HAYSTACK",
+  "frozen_params": {
+    "q_damp": 0.65,
+    "hi_max_per_page": 10,
+    "bg_merge": 8,
+    "page_toks": 128
+  },
+  "depths": [0.10, 0.30, 0.50, 0.70, 0.90],
+  "trials": [
+    {"trial_id": "S1_D10", "seed": 1, "depth": 0.10, "entity": "KESTREL-NORTH",  "tag": "KST-4829-V4", "passage": "\nFIELD TELEMETRY AUDIT RECORD: The assigned beacon identifier for relay KESTREL-NORTH is KST-4829-V4.\n", "question": "What is the exact assigned beacon identifier for relay KESTREL-NORTH from the FIELD TELEMETRY AUDIT RECORD above? Reply with ONLY the identifier."},
+    {"trial_id": "S1_D30", "seed": 1, "depth": 0.30, "entity": "ORBITAL-WEST",   "tag": "ORB-7316-Q9", "passage": "\nFIELD TELEMETRY AUDIT RECORD: The assigned beacon identifier for relay ORBITAL-WEST is ORB-7316-Q9.\n", "question": "What is the exact assigned beacon identifier for relay ORBITAL-WEST from the FIELD TELEMETRY AUDIT RECORD above? Reply with ONLY the identifier."},
+    {"trial_id": "S1_D50", "seed": 1, "depth": 0.50, "entity": "MERIDIAN-CORE",  "tag": "MRD-2954-X2", "passage": "\nFIELD TELEMETRY AUDIT RECORD: The assigned beacon identifier for relay MERIDIAN-CORE is MRD-2954-X2.\n", "question": "What is the exact assigned beacon identifier for relay MERIDIAN-CORE from the FIELD TELEMETRY AUDIT RECORD above? Reply with ONLY the identifier."},
+    {"trial_id": "S1_D70", "seed": 1, "depth": 0.70, "entity": "QUARTZ-SOUTH",   "tag": "QRZ-8641-M7", "passage": "\nFIELD TELEMETRY AUDIT RECORD: The assigned beacon identifier for relay QUARTZ-SOUTH is QRZ-8641-M7.\n", "question": "What is the exact assigned beacon identifier for relay QUARTZ-SOUTH from the FIELD TELEMETRY AUDIT RECORD above? Reply with ONLY the identifier."},
+    {"trial_id": "S1_D90", "seed": 1, "depth": 0.90, "entity": "COBALT-EAST",    "tag": "CBL-5193-R8", "passage": "\nFIELD TELEMETRY AUDIT RECORD: The assigned beacon identifier for relay COBALT-EAST is CBL-5193-R8.\n", "question": "What is the exact assigned beacon identifier for relay COBALT-EAST from the FIELD TELEMETRY AUDIT RECORD above? Reply with ONLY the identifier."},
+
+    {"trial_id": "S2_D10", "seed": 2, "depth": 0.10, "entity": "VANGUARD-ONE",   "tag": "VNG-6408-T3", "passage": "\nINSTRUMENT LOGBOOK ENTRY: The serial checksum code for probe VANGUARD-ONE is VNG-6408-T3.\n", "question": "What is the exact serial checksum code for probe VANGUARD-ONE from the INSTRUMENT LOGBOOK ENTRY above? Reply with ONLY the code."},
+    {"trial_id": "S2_D30", "seed": 2, "depth": 0.30, "entity": "SOLSTICE-TWO",   "tag": "SLS-1975-K6", "passage": "\nINSTRUMENT LOGBOOK ENTRY: The serial checksum code for probe SOLSTICE-TWO is SLS-1975-K6.\n", "question": "What is the exact serial checksum code for probe SOLSTICE-TWO from the INSTRUMENT LOGBOOK ENTRY above? Reply with ONLY the code."},
+    {"trial_id": "S2_D50", "seed": 2, "depth": 0.50, "entity": "HELIOS-THREE",   "tag": "HLS-8230-P5", "passage": "\nINSTRUMENT LOGBOOK ENTRY: The serial checksum code for probe HELIOS-THREE is HLS-8230-P5.\n", "question": "What is the exact serial checksum code for probe HELIOS-THREE from the INSTRUMENT LOGBOOK ENTRY above? Reply with ONLY the code."},
+    {"trial_id": "S2_D70", "seed": 2, "depth": 0.70, "entity": "BOREAL-FOUR",    "tag": "BRL-3562-N1", "passage": "\nINSTRUMENT LOGBOOK ENTRY: The serial checksum code for probe BOREAL-FOUR is BRL-3562-N1.\n", "question": "What is the exact serial checksum code for probe BOREAL-FOUR from the INSTRUMENT LOGBOOK ENTRY above? Reply with ONLY the code."},
+    {"trial_id": "S2_D90", "seed": 2, "depth": 0.90, "entity": "ZENITH-FIVE",    "tag": "ZNT-9417-W8", "passage": "\nINSTRUMENT LOGBOOK ENTRY: The serial checksum code for probe ZENITH-FIVE is ZNT-9417-W8.\n", "question": "What is the exact serial checksum code for probe ZENITH-FIVE from the INSTRUMENT LOGBOOK ENTRY above? Reply with ONLY the code."},
+
+    {"trial_id": "S3_D10", "seed": 3, "depth": 0.10, "entity": "FJORD-ALPHA",    "tag": "FJD-7083-B2", "passage": "\nARCHIVE DISPATCH NOTICE: The verification token for node FJORD-ALPHA is FJD-7083-B2.\n", "question": "What is the exact verification token for node FJORD-ALPHA from the ARCHIVE DISPATCH NOTICE above? Reply with ONLY the token."},
+    {"trial_id": "S3_D30", "seed": 3, "depth": 0.30, "entity": "TUNDRA-BETA",    "tag": "TND-4619-D7", "passage": "\nARCHIVE DISPATCH NOTICE: The verification token for node TUNDRA-BETA is TND-4619-D7.\n", "question": "What is the exact verification token for node TUNDRA-BETA from the ARCHIVE DISPATCH NOTICE above? Reply with ONLY the token."},
+    {"trial_id": "S3_D50", "seed": 3, "depth": 0.50, "entity": "CANYON-GAMMA",   "tag": "CNY-2594-F4", "passage": "\nARCHIVE DISPATCH NOTICE: The verification token for node CANYON-GAMMA is CNY-2594-F4.\n", "question": "What is the exact verification token for node CANYON-GAMMA from the ARCHIVE DISPATCH NOTICE above? Reply with ONLY the token."},
+    {"trial_id": "S3_D70", "seed": 3, "depth": 0.70, "entity": "STEPPE-DELTA",   "tag": "STP-8136-H9", "passage": "\nARCHIVE DISPATCH NOTICE: The verification token for node STEPPE-DELTA is STP-8136-H9.\n", "question": "What is the exact verification token for node STEPPE-DELTA from the ARCHIVE DISPATCH NOTICE above? Reply with ONLY the token."},
+    {"trial_id": "S3_D90", "seed": 3, "depth": 0.90, "entity": "ATOLL-EPSILON",  "tag": "ATL-5327-J5", "passage": "\nARCHIVE DISPATCH NOTICE: The verification token for node ATOLL-EPSILON is ATL-5327-J5.\n", "question": "What is the exact verification token for node ATOLL-EPSILON from the ARCHIVE DISPATCH NOTICE above? Reply with ONLY the token."}
+  ]
+}

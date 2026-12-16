@@ -691,6 +691,7 @@ pub fn spawn_scheduler(
     let jh = thread::spawn(move || {
         // Resolve optional `.ikv` cartridge before Engine::load_with so max_ctx auto-sizes to fit!
         let mut ikv_local_path: Option<String> = None;
+        let mut is_ikvc2_prefix = false;
         let mut ikv_download_ms = 0.0f64;
         let mut eff_ctx = cfg.max_ctx;
         if let Some(ref uri) = cfg.ikv_uri {
@@ -698,29 +699,42 @@ pub fn spawn_scheduler(
             match ensure_ikv_local(uri) {
                 Ok((lp, dl_ms)) => {
                     ikv_download_ms = dl_ms;
-                    match peek_ikv_header(&lp) {
-                        Ok(hdr) => {
-                            let headroom = if max_lanes == 1 && cfg.sparse.enabled {
-                                81_920
-                            } else {
-                                2048
-                            };
-                            let need = (hdr.n_tokens as usize + headroom).div_ceil(64) * 64;
-                            if eff_ctx < need {
-                                eprintln!(
-                                    "[inky-lambda] auto-expanding max_ctx {} -> {need} to fit .ikv ({} tok)",
-                                    eff_ctx, hdr.n_tokens
-                                );
-                                eff_ctx = need;
-                            }
-                            ikv_local_path = Some(lp);
+                    if let Ok(hdr2) = crate::ikvc2::Ikvc2Cartridge::peek_header(&lp) {
+                        let need = (hdr2.orig_toks as usize + 2048).div_ceil(64) * 64;
+                        if eff_ctx < need {
+                            eprintln!(
+                                "[inky-lambda] auto-expanding max_ctx {} -> {need} to fit .ikvc2 ({} tok)",
+                                eff_ctx, hdr2.orig_toks
+                            );
+                            eff_ctx = need;
                         }
-                        Err(e) => {
-                            if from_s3 {
-                                let _ = std::fs::remove_file(&lp);
+                        is_ikvc2_prefix = true;
+                        ikv_local_path = Some(lp);
+                    } else {
+                        match peek_ikv_header(&lp) {
+                            Ok(hdr) => {
+                                let headroom = if max_lanes == 1 && cfg.sparse.enabled {
+                                    81_920
+                                } else {
+                                    2048
+                                };
+                                let need = (hdr.n_tokens as usize + headroom).div_ceil(64) * 64;
+                                if eff_ctx < need {
+                                    eprintln!(
+                                        "[inky-lambda] auto-expanding max_ctx {} -> {need} to fit .ikv ({} tok)",
+                                        eff_ctx, hdr.n_tokens
+                                    );
+                                    eff_ctx = need;
+                                }
+                                ikv_local_path = Some(lp);
                             }
-                            let _ = ready_tx.send(Err(e));
-                            return;
+                            Err(e) => {
+                                if from_s3 {
+                                    let _ = std::fs::remove_file(&lp);
+                                }
+                                let _ = ready_tx.send(Err(e));
+                                return;
+                            }
                         }
                     }
                 }
@@ -764,7 +778,8 @@ pub fn spawn_scheduler(
         // Single-stream (`max_lanes == 1`) + `--sparse` + monolithic `.ikv`:
         // Mount directly onto Engine's main KV buffer for Lossless #3 Sparse KvPageWht2 (88 tok/s)
         // instead of dense SharedPrefix (`k_attn_lanes`, 21 tok/s).
-        let use_single_sparse_mono = max_lanes == 1 && cfg.sparse.enabled && ikv_local_path.is_some();
+        let use_single_sparse_mono =
+            max_lanes == 1 && cfg.sparse.enabled && ikv_local_path.is_some() && !is_ikvc2_prefix;
         let mut single_sparse_prefix: Option<MonolithicSparsePrefix> = None;
         let mut ikv_mount_ms = 0.0f64;
         let mut shared_prefix_tokens = 0usize;
@@ -795,22 +810,45 @@ pub fn spawn_scheduler(
             }
         } else if let Some(ref lp) = ikv_local_path {
             let t_mnt = Instant::now();
-            match IkvCartridge::load(lp).and_then(|cart| {
-                let lbl = cart.header.label.clone();
-                let n = eng.load_shared_prefix_ikv(&cart)?;
-                Ok((n, lbl))
-            }) {
-                Ok((n, lbl)) => {
-                    shared_prefix_tokens = n;
-                    shared_prefix_label = lbl;
-                    ikv_mount_ms = t_mnt.elapsed().as_secs_f64() * 1e3;
-                }
-                Err(e) => {
-                    if cfg.ikv_uri.as_deref().is_some_and(|u| u.starts_with("s3://")) {
-                        let _ = std::fs::remove_file(lp);
+            if is_ikvc2_prefix {
+                let lbl = std::path::Path::new(lp)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "ikvc2".into());
+                match crate::ikvc2::Ikvc2Cartridge::load(lp)
+                    .and_then(|c2| eng.load_shared_prefix_ikvc2(&c2, true, &lbl))
+                {
+                    Ok(n) => {
+                        shared_prefix_tokens = n;
+                        shared_prefix_label = lbl;
+                        ikv_mount_ms = t_mnt.elapsed().as_secs_f64() * 1e3;
                     }
-                    let _ = ready_tx.send(Err(e));
-                    return;
+                    Err(e) => {
+                        if cfg.ikv_uri.as_deref().is_some_and(|u| u.starts_with("s3://")) {
+                            let _ = std::fs::remove_file(lp);
+                        }
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                }
+            } else {
+                match IkvCartridge::load(lp).and_then(|cart| {
+                    let lbl = cart.header.label.clone();
+                    let n = eng.load_shared_prefix_ikv(&cart)?;
+                    Ok((n, lbl))
+                }) {
+                    Ok((n, lbl)) => {
+                        shared_prefix_tokens = n;
+                        shared_prefix_label = lbl;
+                        ikv_mount_ms = t_mnt.elapsed().as_secs_f64() * 1e3;
+                    }
+                    Err(e) => {
+                        if cfg.ikv_uri.as_deref().is_some_and(|u| u.starts_with("s3://")) {
+                            let _ = std::fs::remove_file(lp);
+                        }
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
                 }
             }
         }
@@ -907,36 +945,6 @@ pub fn spawn_scheduler(
                 }
 
                 let t_pf = Instant::now();
-                eng.swap_lane(&mut lane);
-                if use_prefix {
-                    // Zero-copy SharedPrefix admission: copy only 3.66 MiB CS (~5 us), reserve ONLY suffix KV!
-                    eng.copy_shared_prefix_cs();
-                    eng.set_tokens(start_pos, &toks);
-                    let suffix_need = (toks.len() + item.req.max_tokens + 2).min(eng.max_ctx);
-                    eng.reserve_fresh(suffix_need, false);
-                    eng.ensure_batch(toks.len().min(eng.chunk));
-                    let mut p0 = start_pos;
-                    while p0 < end {
-                        let t = (end - p0).min(eng.chunk);
-                        eng.encode_prefill_with_prefix(p0, t, p0 + t == end, true);
-                        p0 += t;
-                    }
-                } else {
-                    eng.reset();
-                    eng.set_tokens(0, &toks);
-                    // Pre-reserve full prompt + max_tokens fresh (drops prior buffer FIRST -> zero 2x VRAM peak!)
-                    let full_need = (end + item.req.max_tokens + 2).min(eng.max_ctx);
-                    eng.reserve_fresh(full_need, false);
-                    eng.ensure_batch(end.min(eng.chunk));
-                    let mut p0 = 0usize;
-                    while p0 < end {
-                        let t = (end - p0).min(eng.chunk);
-                        eng.encode_prefill(p0, t, p0 + t == end, true);
-                        p0 += t;
-                    }
-                }
-                eng.gpu.sync();
-                let first_greedy = eng.token_at(end);
                 let mut sampler = Sampler::new(
                     item.req.temp,
                     item.req.top_k,
@@ -949,16 +957,70 @@ pub fn spawn_scheduler(
                     omega: item.req.loopcd_omega,
                     adaptive: item.req.loopcd_adaptive,
                 };
-                let first_tok = if is_greedy {
-                    first_greedy
+                let first_tok = if use_prefix && eng.shared_prefix_has_ikvc2() {
+                    // Zero-copy IKVC2 SharedPrefix suffix admission via `k_attn_ikvc_v2_lanes`!
+                    eng.swap_lane(&mut lane);
+                    eng.copy_shared_prefix_cs();
+                    let suffix_need = (toks.len() + item.req.max_tokens + 2).min(eng.max_ctx);
+                    eng.reserve_fresh(suffix_need, false);
+                    eng.swap_lane(&mut lane);
+                    let mut last_tok = 0u32;
+                    let mut greedy_tmp = Sampler::new(0.0, 1, 1.0, eng.softcap, 1);
+                    for (idx, &tk_id) in toks.iter().enumerate() {
+                        let is_last = idx + 1 == toks.len();
+                        let s_ref = if is_last { &mut sampler } else { &mut greedy_tmp };
+                        let mut b1 = [BatchLane {
+                            lane: &mut lane,
+                            pos: start_pos + idx,
+                            cur_tok: tk_id,
+                            sampler: s_ref,
+                        }];
+                        last_tok = eng.step_lanes_batch_with_prefix(&mut b1, true)[0];
+                    }
+                    last_tok
                 } else {
-                    let zf = eng.fetch_logits();
-                    sampler.sample(&zf)
+                    eng.swap_lane(&mut lane);
+                    if use_prefix {
+                        // Zero-copy SharedPrefix admission: copy only 3.66 MiB CS (~5 us), reserve ONLY suffix KV!
+                        eng.copy_shared_prefix_cs();
+                        eng.set_tokens(start_pos, &toks);
+                        let suffix_need = (toks.len() + item.req.max_tokens + 2).min(eng.max_ctx);
+                        eng.reserve_fresh(suffix_need, false);
+                        eng.ensure_batch(toks.len().min(eng.chunk));
+                        let mut p0 = start_pos;
+                        while p0 < end {
+                            let t = (end - p0).min(eng.chunk);
+                            eng.encode_prefill_with_prefix(p0, t, p0 + t == end, true);
+                            p0 += t;
+                        }
+                    } else {
+                        eng.reset();
+                        eng.set_tokens(0, &toks);
+                        // Pre-reserve full prompt + max_tokens fresh (drops prior buffer FIRST -> zero 2x VRAM peak!)
+                        let full_need = (end + item.req.max_tokens + 2).min(eng.max_ctx);
+                        eng.reserve_fresh(full_need, false);
+                        eng.ensure_batch(end.min(eng.chunk));
+                        let mut p0 = 0usize;
+                        while p0 < end {
+                            let t = (end - p0).min(eng.chunk);
+                            eng.encode_prefill(p0, t, p0 + t == end, true);
+                            p0 += t;
+                        }
+                    }
+                    eng.gpu.sync();
+                    let first_greedy = eng.token_at(end);
+                    let ft = if is_greedy {
+                        first_greedy
+                    } else {
+                        let zf = eng.fetch_logits();
+                        sampler.sample(&zf)
+                    };
+                    if eng.batch_cap() > 64 {
+                        eng.release_batch();
+                    }
+                    eng.swap_lane(&mut lane);
+                    ft
                 };
-                if eng.batch_cap() > 64 {
-                    eng.release_batch();
-                }
-                eng.swap_lane(&mut lane);
 
                 let prefill_ms = t_pf.elapsed().as_secs_f64() * 1e3;
                 let ttft_ms = item.enqueued_at.elapsed().as_secs_f64() * 1e3;
