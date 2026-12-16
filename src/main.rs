@@ -12,6 +12,7 @@ mod lanes;
 mod router_v2;
 mod sampler;
 mod session;
+mod tier3;
 mod tokenizer;
 mod unicode_tables;
 
@@ -50,6 +51,10 @@ commands:
   bench-router      CPU-only routing & ablation benchmark (no GPU needed; supports --route-explain)
   bench-pool        benchmark chunked .ikv CPU-RAM pool, routing & direct-DMA VRAM hot-load
   serve-pool        HTTP server (/v1/chat/completions, /pool/stats) with RAM-cached chunk hot-load
+  ikv-stats         byte-level sub-stream Shannon entropy audit of a WHT-KV4 .ikv cartridge
+  ikv-compress      zero-dep split-stream lossless .ikv -> .ikvz (IKVZ1) rANS compressor (BLAKE3)
+  ikv-decompress    lossless .ikvz -> .ikv decompressor with strict BLAKE3-256 verification
+  tier3-eval        Pillar 1 WSP loop pruning (3->2->1 pass) & zero-SGD healing benchmark
   debug             dump intermediate layer tensors for numerical bring-up
 
 options:
@@ -108,6 +113,15 @@ options:
   --top-chunks N          max dynamic non-pinned chunks routed per query (default 2)
   --loopcd OMEGA          enable LoopCD contrastive decoding (pass-3 vs pass-1, e.g. 0.5)
   --loopcd-adaptive       scale LoopCD omega dynamically by output entropy
+  --loop-passes N         override inkling2_loop middle passes (1|2|3, default 3)
+  --cal-file PATH         calibration text file for tier3-eval (zero-SGD WSP loop healing)
+  --eval-file PATH        disjoint held-out evaluation text file for tier3-eval
+  --max-cal-toks N        max calibration tokens for tier3-eval (default 256)
+  --max-eval-toks N       max evaluation tokens for tier3-eval (default 1024)
+  --verify-ac-toks N      tokens to verify with exact 64-bit arithmetic coding (default 128)
+  --domain NAME           domain label for tier3-eval CSV output (default generic)
+  --csv-out PATH          append tier3-eval results to CSV path
+  --split-out PATH        optional uncompressed split-stream dump path for ikv-stats
   --hide-thinking         suppress reasoning stream output
   --raw                   skip chat template and emit raw special tokens";
 
@@ -154,6 +168,15 @@ struct Opts {
     host_paged: bool,
     slab_pages: usize,
     far_v_u3: bool,
+    loop_passes: usize,
+    cal_file: Option<String>,
+    eval_file: Option<String>,
+    max_cal_toks: usize,
+    max_eval_toks: usize,
+    verify_ac_toks: usize,
+    domain: String,
+    csv_out: Option<String>,
+    split_out: Option<String>,
 }
 
 fn parse() -> (String, Opts) {
@@ -202,6 +225,15 @@ fn parse() -> (String, Opts) {
         host_paged: false,
         slab_pages: 256,
         far_v_u3: false,
+        loop_passes: engine::N_PASS,
+        cal_file: None,
+        eval_file: None,
+        max_cal_toks: 256,
+        max_eval_toks: 1024,
+        verify_ac_toks: 128,
+        domain: "generic".into(),
+        csv_out: None,
+        split_out: None,
     };
     while let Some(a) = args.next() {
         let mut v = || {
@@ -334,6 +366,22 @@ fn parse() -> (String, Opts) {
                     o.loopcd.omega = 0.5;
                 }
             }
+            "--loop-passes" => {
+                let p: usize = v().parse().unwrap();
+                if !(1..=engine::N_PASS).contains(&p) {
+                    eprintln!("--loop-passes must be in 1..={} (got {p})", engine::N_PASS);
+                    std::process::exit(2);
+                }
+                o.loop_passes = p;
+            }
+            "--cal-file" => o.cal_file = Some(v()),
+            "--eval-file" => o.eval_file = Some(v()),
+            "--max-cal-toks" => o.max_cal_toks = v().parse().unwrap(),
+            "--max-eval-toks" => o.max_eval_toks = v().parse().unwrap(),
+            "--verify-ac-toks" => o.verify_ac_toks = v().parse().unwrap(),
+            "--domain" => o.domain = v(),
+            "--csv-out" => o.csv_out = Some(v()),
+            "--split-out" => o.split_out = Some(v()),
             "--effort" => {
                 let raw = v();
                 if parse_effort(&raw).is_none() {
@@ -475,6 +523,7 @@ fn pack(o: &Opts) {
 
     let t0 = Instant::now();
     let eng = Engine::load(&o.model, o.ctx);
+    eng.set_active_passes(o.loop_passes);
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
     }
@@ -613,6 +662,7 @@ fn mount_ikvs_and_prefill_query(o: &Opts, sess: &mut Session<'_>, tk: &Tokenizer
 
 fn run(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.set_active_passes(o.loop_passes);
     eng.loopcd.set(o.loopcd);
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
@@ -676,6 +726,7 @@ fn run(o: &Opts) {
 
 fn chat(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.set_active_passes(o.loop_passes);
     eng.loopcd.set(o.loopcd);
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
@@ -750,6 +801,7 @@ fn chat(o: &Opts) {
 
 fn bench(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.set_active_passes(o.loop_passes);
     eng.loopcd.set(o.loopcd);
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
@@ -964,6 +1016,7 @@ fn debug(o: &Opts) {
 
 fn prof(o: &Opts) {
     let eng = Engine::load(&o.model, o.ctx);
+    eng.set_active_passes(o.loop_passes);
     if o.sparse.enabled {
         eng.set_sparse(o.sparse);
     }
@@ -2568,6 +2621,81 @@ fn main() {
         "bench-router" => bench_router(&o),
         "bench-pool" => bench_pool(&o),
         "serve-pool" => serve_pool(&o),
+        "ikv-stats" => {
+            let p = o.input_file.as_deref().or_else(|| o.ikvs.first().map(|s| s.as_str())).unwrap_or_else(|| {
+                eprintln!("ikv-stats requires -f <file.ikv> or --ikv <file.ikv>");
+                std::process::exit(2);
+            });
+            let rep = tier3::analyze_ikv(p, o.split_out.as_deref())
+                .unwrap_or_else(|e| { eprintln!("ikv-stats error: {e}"); std::process::exit(1); });
+            tier3::print_ikv_audit(&rep);
+        }
+        "ikv-compress" => {
+            let inp = o.input_file.as_deref().or_else(|| o.ikvs.first().map(|s| s.as_str())).unwrap_or_else(|| {
+                eprintln!("ikv-compress requires -f <in.ikv> -o <out.ikvz>");
+                std::process::exit(2);
+            });
+            let outp = o.out_path.as_deref().unwrap_or_else(|| {
+                eprintln!("ikv-compress requires -o <out.ikvz>");
+                std::process::exit(2);
+            });
+            let st = tier3::compress_ikv_file(inp, outp)
+                .unwrap_or_else(|e| { eprintln!("ikv-compress error: {e}"); std::process::exit(1); });
+            println!(
+                "ikv-compress: {} -> {} | raw={} B ({:.2} MiB) | ikvz={} B ({:.2} MiB) | {:.4}x ({:.4} bpb, {:.2}% saved) | {:.1} ms ({:.1} MiB/s) | sections(full={}, swa={}, cs={}, toks={}) | blake3={}",
+                inp, outp, st.raw_bytes, st.raw_bytes as f64 / (1u64 << 20) as f64,
+                st.compressed_bytes, st.compressed_bytes as f64 / (1u64 << 20) as f64,
+                st.ratio_x, st.bpb, (1.0 - 1.0 / st.ratio_x) * 100.0,
+                st.elapsed_ms, st.throughput_mib_s,
+                st.kv_full_comp_bytes, st.kv_swa_comp_bytes, st.cs_comp_bytes, st.toks_comp_bytes,
+                st.blake3_hex
+            );
+        }
+        "ikv-decompress" => {
+            let inp = o.input_file.as_deref().or_else(|| o.ikvs.first().map(|s| s.as_str())).unwrap_or_else(|| {
+                eprintln!("ikv-decompress requires -f <in.ikvz> -o <out.ikv>");
+                std::process::exit(2);
+            });
+            let outp = o.out_path.as_deref().unwrap_or_else(|| {
+                eprintln!("ikv-decompress requires -o <out.ikv>");
+                std::process::exit(2);
+            });
+            let st = tier3::decompress_ikv_file(inp, outp)
+                .unwrap_or_else(|e| { eprintln!("ikv-decompress error: {e}"); std::process::exit(1); });
+            println!(
+                "ikv-decompress: {} -> {} | ikvz={} B -> restored={} B ({:.2} MiB) | {:.1} ms ({:.1} MiB/s) | BLAKE3 MATCH ({})",
+                inp, outp, st.compressed_bytes, st.restored_bytes,
+                st.restored_bytes as f64 / (1u64 << 20) as f64,
+                st.elapsed_ms, st.throughput_mib_s, st.blake3_hex
+            );
+        }
+        "tier3-eval" => {
+            let cal_path = o.cal_file.as_deref().unwrap_or_else(|| {
+                eprintln!("tier3-eval requires --cal-file <path> --eval-file <path>");
+                std::process::exit(2);
+            });
+            let eval_path = o.eval_file.as_deref().unwrap_or_else(|| {
+                eprintln!("tier3-eval requires --cal-file <path> --eval-file <path>");
+                std::process::exit(2);
+            });
+            let cal_text = std::fs::read_to_string(cal_path).expect("read --cal-file");
+            let eval_text = std::fs::read_to_string(eval_path).expect("read --eval-file");
+            let model_label = o.model.rsplit('/').next().unwrap_or(&o.model).to_string();
+            let cfg = tier3::Tier3EvalConfig {
+                model_path: o.model.clone(),
+                model_label,
+                domain: o.domain.clone(),
+                cal_text,
+                eval_text,
+                max_cal_toks: o.max_cal_toks,
+                max_eval_toks: o.max_eval_toks,
+                verify_ac_toks: o.verify_ac_toks,
+                ctx: o.ctx,
+                csv_out: o.csv_out.clone(),
+            };
+            tier3::run_tier3_eval(&cfg)
+                .unwrap_or_else(|e| { eprintln!("tier3-eval error: {e}"); std::process::exit(1); });
+        }
         "help" | "-h" | "--help" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");
