@@ -14,6 +14,7 @@
 | **Track 1** · Zero-SGD Weight-Space Programming (`wsp-inspect`, `--wsp-patch`) | [WEIGHT_SPACE_PROGRAMMING_EXPERIMENTS.md](WEIGHT_SPACE_PROGRAMMING_EXPERIMENTS.md) | [`src/wsp.rs`](../src/wsp.rs), [`src/engine.rs`](../src/engine.rs), [`src/main.rs`](../src/main.rs) | [`wsp_inspect_q4_vs_m1.csv`](../data/wsp_inspect_q4_vs_m1.csv) (`502` rows) · [`wsp_inkling_experiments.csv`](../data/wsp_inkling_experiments.csv) (`51` rows) · [`data/wsp_patches/`](../data/wsp_patches/) (`17` JSON patches) |
 | **Track 2** · `ilogs` Lossless Compression (`IZP1`) & Potato Direct-KV (`.ikvc`) | [ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md](ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md) | [`src/compress.rs`](../src/compress.rs), [`src/sparse.cu`](../src/sparse.cu) (`k_attn_ikvc`), [`src/prefill.cu`](../src/prefill.cu), [`src/tokenizer.rs`](../src/tokenizer.rs) | [`ilogs_inky_compression.csv`](../data/ilogs_inky_compression.csv) (`102` rows, Phase A) · [`direct_compressed_ikv_potato.csv`](../data/direct_compressed_ikv_potato.csv) (`190` rows, Phase B) |
 | **Track 3** · Loop Pruning/Healing, `.ikvz` Shannon Ceiling & 3-Tier Law | [WSP_ILOGS_THREE_TIER_EXPERIMENTS.md](WSP_ILOGS_THREE_TIER_EXPERIMENTS.md) | [`src/tier3.rs`](../src/tier3.rs), [`src/engine.rs`](../src/engine.rs), [`src/main.rs`](../src/main.rs) | [`wsp_ilogs_3tier_experiments.csv`](../data/wsp_ilogs_3tier_experiments.csv) (`155` rows, Pillars 1 & 2) |
+| **Next Frontiers** · 4-Milestone Engineering & Research Roadmap (RFC) | [NEXT_FRONTIERS_ROADMAP.md](NEXT_FRONTIERS_ROADMAP.md) | `.ikvc v2`, `wsp-tune`, `--self-spec K`, `IZP2` (`k_sparse_cdf_u24`) | Prioritization matrix, byte budgets, speedup proofs, risk register & acceptance gates |
 | **Repo Index** · Master Catalog & Prior Context | [../EXECUTIVE_SUMMARY.md](../EXECUTIVE_SUMMARY.md) · [MAJORANA_1_EXPERIMENTS.md](MAJORANA_1_EXPERIMENTS.md) | Zero external crates beyond `libc = "0.2"` | [`data/README.md`](../data/README.md) (all canonical CSVs) |
 
 ---
@@ -296,3 +297,7 @@ cargo test --release
 ./target/release/inky-lambda run            -m Inkling-2-Mini-Q4_K_M.gguf \
   --loop-passes 1 -p "Fast early-exit inference"
 ```
+
+---
+
+> **What Comes Next:** See [`docs/NEXT_FRONTIERS_ROADMAP.md`](NEXT_FRONTIERS_ROADMAP.md) for the RFC-grade specification of the **4 High-Leverage Next Frontiers** building directly on this synthesis: (1) Adaptive Salience-Split `.ikvc v2` (`1M` tokens + verbatim NIAH in `<6 GiB` potato VRAM), (2) Automatic Cross-Quant `.wsp` Presets & `48`-Scalar `blk.11` `Basin4` Optimizer (`wsp-tune`), (3) Zero-VRAM Self-Speculative Decoding (`--self-spec K` with `37.5%` slot-`0..17` reuse), and (4) GPU-Native `.ikv`-Conditioned `IZP2` Fleet Telemetry Compression (`k_sparse_cdf_u24` `16 B/tok` D2H).
