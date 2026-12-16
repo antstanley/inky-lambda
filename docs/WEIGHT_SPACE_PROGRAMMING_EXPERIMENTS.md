@@ -97,5 +97,19 @@ Prior documentation ([`docs/MAJORANA_1_EXPERIMENTS.md`](MAJORANA_1_EXPERIMENTS.m
 
 ## 4. Regime 3A — Zero-SGD Cross-Quant `.ikv` Calibration (`Majorana-1` + `Q4_K_M` `.ikv`)
 
-*(Live NVIDIA L4 `g6.2xlarge` baseline runs in progress — results appended immediately on completion.)*
+### 4.1 Live Hardware & Unedited Baselines (`g6.2xlarge`, NVIDIA L4 `23,034 MiB`, `2,040 MHz`, `sm_89`)
+
+Before applying any weight-space patch, we reproduced all three unedited cross-quant baselines on `g6.2xlarge` (`i-08127d9dcaf3f5b3a`, `us-east-1c`, driver `595.112.13`, `31` routed `.ikv` chunks covering the union of `REG-20`, `Complex-30 k=2`, and `Complex-30 k=4` via `bench-router`):
+
+| Exp ID | Suite & Mode | Patch | Edited % | Q&A Pass | Route Hit | Warm Slab Hit % | Fault DMA (KiB/tok) | Decode (`tok/s`) | Peak KV+Idx VRAM | Failure Breakdown |
+| :--- | :--- | :--- | ---: | :---: | :---: | ---: | ---: | ---: | ---: | :--- |
+| **`3A-0a`** | `Complex-30` Bulk-DMA `8L k=2` | *(unedited)* | `0.0000%` | `24/30` (`80.0%`) | `28/30` | — | — | `49.0` | `4,045.7 MiB` | **4 routed fails:** `C10`, `C19`, `C20`, `C24` (`24/28 = 85.7%`) |
+| **`3A-0b`** | `Complex-30` HERO Stacked `p256 8L k=2` | *(unedited)* | `0.0000%` | `27/30` (`90.0%`) | `28/30` | `84.26%` | `10,914.2` | `46.8` | `456.2 MiB` | **1 routed fail:** `C10` (`80.3%` slab hit, `13,681 KiB/tok`) |
+| **`3A-0c`** | `REG-20` HERO Stacked `p256 8L k=2` | *(unedited)* | `0.0000%` | `20/20` (`100.0%`) | `20/20` | `87.93%` | `8,365.5` | `47.6` | `429.9 MiB` | Zero failures |
+
+**Observation on `3A-0a` vs `3A-0b`:** Notice that Bulk-DMA `8L k=2` fails **4 routed queries** (`C10_cc_longlora_65k`, `C19_multi_lserve_vs_longlora`, `C20_multi_kvcomm_vs_pagedattn`, `C24_multi_cacheblend_vs_scalesim`), while HERO Stacked `p256 8L k=2` recovers `C19`, `C20`, `C24` yet still fails `C10_cc_longlora_65k` (exact same query that native `Majorana-1` `.ikv` packing flipped `FAIL → PASS` in `MAJORANA_1_EXPERIMENTS.md`). All 4 Bulk-DMA failing queries live on just 4 dynamic chunks (`expanded_sparse_attn_01`, `expanded_sparse_attn_02`, `expanded_kv_quant_01`, `expanded_serving_sys_01`, `expanded_agents_rag_05`), enabling rapid 10-arm zero-SGD diagnostic sweeps (`Probe-6`: `C06, C09, C10, C19, C20, C24`) followed by full `Complex-30` + `REG-20` validation.
+
+### 4.2 Stage 1 Diagnostic Probe (`Probe-6`, 10 Zero-SGD Weight-Space Patch Families)
+
+*(10-arm diagnostic probe `p01..p10` executing on L4 — both Bulk-DMA and HERO Stacked results appended immediately upon completion.)*
 

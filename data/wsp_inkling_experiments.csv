@@ -1,1 +1,4 @@
 experiment_id,regime,hardware,model,cartridge_source,suite,mode,patch_name,tensors_edited,params_edited,edited_pct_26b,pass_count,total_count,pass_pct,route_hit,avg_slab_hit_pct,avg_fault_kib_tok,avg_dec_tok_s,avg_ttft_ms,active_vram_mib,notes
+3A-0a,3A,L4 24GB (g6.2xlarge),Majorana-1,Q4_K_M (zero-repack),Complex-30,bulk-dma 8L k=2,baseline (unedited),0,0,0.000000,24,30,80.0,28/30,,,49.0,3212.3,4045.7,Routed fails: C10 C19 C20 C24 (24/28=85.7% routed)
+3A-0b,3A,L4 24GB (g6.2xlarge),Majorana-1,Q4_K_M (zero-repack),Complex-30,host-paged p256 8L k=2,baseline (unedited),0,0,0.000000,27,30,90.0,28/30,84.26,10914.2,46.8,3289.5,456.2,Sole routed fail: C10 (80.3% slab hit / 13681 KiB/tok; 27/28=96.4% routed)
+3A-0c,3A,L4 24GB (g6.2xlarge),Majorana-1,Q4_K_M (zero-repack),REG-20,host-paged p256 8L k=2,baseline (unedited),0,0,0.000000,20,20,100.0,20/20,87.93,8365.5,47.6,2357.7,429.9,100% baseline parity on REG-20 (zero-repack)
