@@ -268,7 +268,10 @@ def run_pack_ikvc2(
     hi_max: int = 10,
     no_sparse_idx: bool = False,
     q_damp: float = 0.65,
+    sparse_leaders: int = 4,
 ) -> Dict[str, Any]:
+    hdr = read_ikv_header(ikv_path)
+    ctx_64 = ((hdr["n_tokens"] + 1024 + 63) // 64) * 64
     cmd = [
         bin_path,
         "pack-ikvc2",
@@ -282,8 +285,12 @@ def run_pack_ikvc2(
         salience,
         "--hi-max-per-page",
         str(hi_max),
+        "--sparse-leaders",
+        str(sparse_leaders),
         "--q-damp",
         f"{q_damp}",
+        "-c",
+        str(ctx_64),
     ]
     if model_path:
         cmd += ["-m", model_path]
@@ -339,7 +346,14 @@ def run_pack_ikvc2(
 
 
 RUN_IKVC2_RE = re.compile(
-    r"\[inky-lambda\] ikvc2=(\S+) \(([^,]+), (\d+) tok, sparse=(true|false)\) \| kv=([0-9.]+) MiB \| decode=([0-9.]+) tok/s"
+    r"\[inky-lambda\] ikvc2=(\S+) \(([^,]+), (\d+) tok(?:, edited=(true|false))?, sparse=(true|false)\)"
+    r" \| kv=([0-9.]+) MiB(?: \| cu_used=([0-9.]+) MiB \| peak_alloc=([0-9.]+) MiB \| ctx=([0-9.]+) MiB \| cap=(\d+) MiB)?"
+    r" \| decode=([0-9.]+) tok/s"
+)
+RUN_IKVC1_RE = re.compile(
+    r"\[inky-lambda\] ikvc=(\S+) \((\d+) tok, edited=(true|false)\)"
+    r" \| kv=([0-9.]+) MiB \| cu_used=([0-9.]+) MiB \| peak_alloc=([0-9.]+) MiB \| ctx=([0-9.]+) MiB \| cap=(\d+) MiB"
+    r" \| decode=([0-9.]+) tok/s"
 )
 RUN_GEN_RE = re.compile(r"gen:\s+(\d+) tok .*? ([0-9.]+) tok/s")
 RUN_KV_RE = re.compile(r"kv=([0-9.]+) MiB")
@@ -431,12 +445,27 @@ def eval_arm_query(
     wall_ms = (time.perf_counter() - t0) * 1000.0
     ans = proc.stdout.strip()
     kv_mib = 0.0
+    cu_used_mib = 0.0
+    peak_alloc_mib = 0.0
+    ctx_mib = 0.0
     dec_tps = 0.0
-    m = RUN_IKVC2_RE.search(proc.stderr)
-    if m:
-        orig_toks = int(m.group(3))
-        kv_mib = float(m.group(5))
-        dec_tps = float(m.group(6))
+    m2 = RUN_IKVC2_RE.search(proc.stderr)
+    m1 = RUN_IKVC1_RE.search(proc.stderr)
+    if m2:
+        orig_toks = int(m2.group(3))
+        kv_mib = float(m2.group(6))
+        if m2.group(7):
+            cu_used_mib = float(m2.group(7))
+            peak_alloc_mib = float(m2.group(8))
+            ctx_mib = float(m2.group(9))
+        dec_tps = float(m2.group(11))
+    elif m1:
+        orig_toks = int(m1.group(2))
+        kv_mib = float(m1.group(4))
+        cu_used_mib = float(m1.group(5))
+        peak_alloc_mib = float(m1.group(6))
+        ctx_mib = float(m1.group(7))
+        dec_tps = float(m1.group(9))
     else:
         mg = RUN_GEN_RE.search(proc.stderr)
         if mg:
@@ -451,6 +480,9 @@ def eval_arm_query(
         "sha256": hashlib.sha256(ans.encode("utf-8")).hexdigest()[:16],
         "orig_toks": orig_toks,
         "kv_mib": kv_mib,
+        "cu_used_mib": cu_used_mib,
+        "peak_alloc_mib": peak_alloc_mib,
+        "ctx_mib": ctx_mib,
         "decode_tps": dec_tps,
         "wall_ms": wall_ms,
         "stderr": proc.stderr.strip(),
@@ -630,7 +662,34 @@ def cmd_eval(args: argparse.Namespace) -> None:
 
         ikv_paths = [ikv_dir / f"{c}.ikv" for c in target_chunks]
         c2_path: Optional[Path] = None
-        if args.arm in ("ikvc2", "ikvc1"):
+        c1_path: Optional[Path] = None
+        if args.arm == "ikvc1" and args.ikvc1_dir:
+            ikvc1_dir = Path(args.ikvc1_dir)
+            ikvc1_dir.mkdir(parents=True, exist_ok=True)
+            if len(target_chunks) == 1:
+                cid = target_chunks[0]
+                c1_path = ikvc1_dir / f"{cid}.ikvc1_16x.ikvc"
+                if not c1_path.exists():
+                    subprocess.run(
+                        [args.bin, "pack-ikvc", "--ikv", str(ikv_paths[0]), "--ikvc-preset", "16x", "-o", str(c1_path)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+            else:
+                pair_name = "__".join(target_chunks)
+                c1_path = ikvc1_dir / f"{pair_name}.ikvc1_16x.ikvc"
+                if not c1_path.exists():
+                    stitched_ikv = stitch_dir / f"{pair_name}.ikv"
+                    if not stitched_ikv.exists():
+                        stitch_ikvs(ikv_paths, stitched_ikv, label=pair_name)
+                    subprocess.run(
+                        [args.bin, "pack-ikvc", "--ikv", str(stitched_ikv), "--ikvc-preset", "16x", "-o", str(c1_path)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                    )
+        elif args.arm in ("ikvc2", "ikvc1"):
             if len(target_chunks) == 1:
                 cid = target_chunks[0]
                 c2_path = ikvc2_dir / f"{cid}.{suffix}.ikvc2"
@@ -678,7 +737,7 @@ def cmd_eval(args: argparse.Namespace) -> None:
             max_tokens=args.max_tokens,
             ikv_paths=ikv_paths,
             ikvc2_path=c2_path,
-            ikvc1_path=None,
+            ikvc1_path=c1_path,
             sparse=args.sparse,
             no_edit=args.no_edit,
             raw_bos_prompt=args.raw_bos_prompt,
@@ -974,6 +1033,7 @@ def main() -> None:
     p_ev.add_argument("--drop-pinned-unless-expected", action="store_true")
     p_ev.add_argument("--ikv-dir", required=True)
     p_ev.add_argument("--ikvc2-dir", required=True)
+    p_ev.add_argument("--ikvc1-dir", default=None)
     p_ev.add_argument("--stitch-dir", default=None)
     p_ev.add_argument("--cleanup-stitched-ikv", action="store_true")
     p_ev.add_argument("--auto-pack", action="store_true")
