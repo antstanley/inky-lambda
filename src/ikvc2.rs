@@ -21,7 +21,8 @@ use crate::engine::{
     BatchLane, Engine, IkvcHeadEdit, KvMode, SparseLeaderMode, HD, NH, NKV, PAGE_MEAN_WHT4_BYTES,
     PAGE_SK_WHT2_BYTES,
 };
-use crate::ikv::{ensure_ikv_local, IkvCartridge};
+use crate::ikv::{ensure_ikv_local, IkvCartridge, IkvHeader};
+use crate::json::JsonValue;
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
 use std::collections::HashMap;
@@ -758,6 +759,16 @@ impl Ikvc2Cartridge {
         surprisal_bits: Option<&[f32]>,
         spec: Ikvc2Spec,
     ) -> Result<Self, String> {
+        Self::from_ikv_with_proj(cart, tok_bytes, surprisal_bits, spec, None)
+    }
+
+    pub fn from_ikv_with_proj(
+        cart: &IkvCartridge,
+        tok_bytes: Option<&[Vec<u8>]>,
+        surprisal_bits: Option<&[f32]>,
+        spec: Ikvc2Spec,
+        fixed_proj: Option<(&[f32], &[f32])>,
+    ) -> Result<Self, String> {
         if cart.header.kv_mode != KvMode::Kv4 {
             return Err("Ikvc2Cartridge::from_ikv requires a WHT-KV4 (.ikv --kv4) cartridge".into());
         }
@@ -856,49 +867,56 @@ impl Ikvc2Cartridge {
                 let k_stream_off = ((s * 2) * NKV + g) * orig_toks * rb;
                 let v_stream_off = ((s * 2 + 1) * NKV + g) * orig_toks * rb;
 
-                // Optional PCA basis fitted over strided corpus sample (well-conditioned 128x128 covariance)
+                // Optional PCA basis fitted over strided corpus sample (or reused from fixed_proj for exact splicing!)
                 if use_pca {
-                    let mut cov_k = [[0.0f64; HD]; HD];
-                    let mut cov_v = [[0.0f64; HD]; HD];
-                    let mut nsamp = 0usize;
-                    let stride = (orig_toks / 2048).max(1);
-                    for t in (0..orig_toks).step_by(stride) {
-                        unpack_wht_kv4_row(
-                            &cart.kv_full[k_stream_off + t * rb..k_stream_off + (t + 1) * rb],
-                            &mut row_tmp,
-                        );
-                        for i in 0..HD {
-                            let ri = row_tmp[i] as f64;
-                            for j in i..HD {
-                                cov_k[i][j] += ri * (row_tmp[j] as f64);
-                            }
-                        }
-                        unpack_wht_kv4_row(
-                            &cart.kv_full[v_stream_off + t * rb..v_stream_off + (t + 1) * rb],
-                            &mut row_tmp,
-                        );
-                        for i in 0..HD {
-                            let ri = row_tmp[i] as f64;
-                            for j in i..HD {
-                                cov_v[i][j] += ri * (row_tmp[j] as f64);
-                            }
-                        }
-                        nsamp += 1;
-                    }
-                    let inv_n = 1.0 / (nsamp.max(1) as f64);
-                    for i in 0..HD {
-                        for j in i..HD {
-                            cov_k[i][j] *= inv_n;
-                            cov_k[j][i] = cov_k[i][j];
-                            cov_v[i][j] *= inv_n;
-                            cov_v[j][i] = cov_v[i][j];
-                        }
-                    }
-                    let pk = compute_pca_basis(&cov_k, hi_rank);
-                    let pv = compute_pca_basis(&cov_v, hi_rank);
                     let off = stream * hi_rank * HD;
-                    proj_k.as_mut().unwrap()[off..off + hi_rank * HD].copy_from_slice(&pk);
-                    proj_v.as_mut().unwrap()[off..off + hi_rank * HD].copy_from_slice(&pv);
+                    if let Some((fpk, fpv)) = fixed_proj {
+                        proj_k.as_mut().unwrap()[off..off + hi_rank * HD]
+                            .copy_from_slice(&fpk[off..off + hi_rank * HD]);
+                        proj_v.as_mut().unwrap()[off..off + hi_rank * HD]
+                            .copy_from_slice(&fpv[off..off + hi_rank * HD]);
+                    } else {
+                        let mut cov_k = [[0.0f64; HD]; HD];
+                        let mut cov_v = [[0.0f64; HD]; HD];
+                        let mut nsamp = 0usize;
+                        let stride = (orig_toks / 2048).max(1);
+                        for t in (0..orig_toks).step_by(stride) {
+                            unpack_wht_kv4_row(
+                                &cart.kv_full[k_stream_off + t * rb..k_stream_off + (t + 1) * rb],
+                                &mut row_tmp,
+                            );
+                            for i in 0..HD {
+                                let ri = row_tmp[i] as f64;
+                                for j in i..HD {
+                                    cov_k[i][j] += ri * (row_tmp[j] as f64);
+                                }
+                            }
+                            unpack_wht_kv4_row(
+                                &cart.kv_full[v_stream_off + t * rb..v_stream_off + (t + 1) * rb],
+                                &mut row_tmp,
+                            );
+                            for i in 0..HD {
+                                let ri = row_tmp[i] as f64;
+                                for j in i..HD {
+                                    cov_v[i][j] += ri * (row_tmp[j] as f64);
+                                }
+                            }
+                            nsamp += 1;
+                        }
+                        let inv_n = 1.0 / (nsamp.max(1) as f64);
+                        for i in 0..HD {
+                            for j in i..HD {
+                                cov_k[i][j] *= inv_n;
+                                cov_k[j][i] = cov_k[i][j];
+                                cov_v[i][j] *= inv_n;
+                                cov_v[j][i] = cov_v[i][j];
+                            }
+                        }
+                        let pk = compute_pca_basis(&cov_k, hi_rank);
+                        let pv = compute_pca_basis(&cov_v, hi_rank);
+                        proj_k.as_mut().unwrap()[off..off + hi_rank * HD].copy_from_slice(&pk);
+                        proj_v.as_mut().unwrap()[off..off + hi_rank * HD].copy_from_slice(&pv);
+                    }
                 }
 
                 let pk_slice = proj_k
@@ -1588,6 +1606,194 @@ impl Ikvc2Cartridge {
         }
     }
 
+    /// Replace pages `[dst_page0 .. dst_page0 + needle_c2.n_pages)` inside `self` with the
+    /// compressed pages of `needle_c2`, updating `page_dir`, `hi_*`, `bg_*`, `bg_mult`, `sparse_sk`,
+    /// and `sparse_mean` while preserving every other page of `self` untouched!
+    /// Guarantees `total_hi + sum(bg_mult) == orig_toks`.
+    pub fn splice_pages(&self, needle_c2: &Self, dst_page0: usize) -> Self {
+        assert_eq!(self.hi_mode, needle_c2.hi_mode);
+        assert_eq!(self.n_full, needle_c2.n_full);
+        assert_eq!(self.page_toks, needle_c2.page_toks);
+        let n_pages = self.n_pages;
+        let n_streams = self.n_full * NKV;
+        let hi_words = self.hi_mode.code_words();
+        let bg_k_words = (HD * self.bg_k_bits) / 32;
+        let bg_v_words = (HD * self.bg_v_bits) / 32;
+        let end_p = (dst_page0 + needle_c2.n_pages).min(n_pages);
+
+        let mut page_dir = Vec::with_capacity(n_pages);
+        let mut new_hi = 0usize;
+        let mut new_bg = 0usize;
+        for lp in 0..n_pages {
+            let (src, sp) = if lp >= dst_page0 && lp < end_p {
+                (needle_c2, lp - dst_page0)
+            } else {
+                (self, lp)
+            };
+            let d = src.page_dir[sp];
+            page_dir.push(Ikvc2PageDir {
+                hi_off: new_hi as u32,
+                bg_off: new_bg as u32,
+                hi_cnt: d.hi_cnt,
+                bg_cnt: d.bg_cnt,
+                reserved: 0,
+            });
+            new_hi += d.hi_cnt as usize;
+            new_bg += d.bg_cnt as usize;
+        }
+        let mut bg_mult = Vec::with_capacity(new_bg);
+        for lp in 0..n_pages {
+            let (src, sp) = if lp >= dst_page0 && lp < end_p {
+                (needle_c2, lp - dst_page0)
+            } else {
+                (self, lp)
+            };
+            let d = src.page_dir[sp];
+            let s0 = d.bg_off as usize;
+            bg_mult.extend_from_slice(&src.bg_mult[s0..s0 + d.bg_cnt as usize]);
+        }
+
+        let mut hi_k_codes = vec![0u32; n_streams * new_hi * hi_words];
+        let mut hi_v_codes = vec![0u32; n_streams * new_hi * hi_words];
+        let mut hi_k_scales = if self.hi_mode.has_fp16_scales() {
+            vec![0u16; n_streams * new_hi]
+        } else {
+            Vec::new()
+        };
+        let mut hi_v_scales = if self.hi_mode.has_fp16_scales() {
+            vec![0u16; n_streams * new_hi]
+        } else {
+            Vec::new()
+        };
+        let mut bg_k_codes = vec![0u32; n_streams * new_bg * bg_k_words];
+        let mut bg_v_codes = vec![0u32; n_streams * new_bg * bg_v_words];
+        let mut bg_k_scales = vec![0u16; n_streams * new_bg];
+        let mut bg_v_scales = vec![0u16; n_streams * new_bg];
+
+        for st in 0..n_streams {
+            for lp in 0..n_pages {
+                let (src, sp) = if lp >= dst_page0 && lp < end_p {
+                    (needle_c2, lp - dst_page0)
+                } else {
+                    (self, lp)
+                };
+                let sd = src.page_dir[sp];
+                let dd = page_dir[lp];
+                let hc = sd.hi_cnt as usize;
+                if hc > 0 {
+                    let s_off = (st * src.total_hi + sd.hi_off as usize) * hi_words;
+                    let d_off = (st * new_hi + dd.hi_off as usize) * hi_words;
+                    hi_k_codes[d_off..d_off + hc * hi_words]
+                        .copy_from_slice(&src.hi_k_codes[s_off..s_off + hc * hi_words]);
+                    hi_v_codes[d_off..d_off + hc * hi_words]
+                        .copy_from_slice(&src.hi_v_codes[s_off..s_off + hc * hi_words]);
+                    if self.hi_mode.has_fp16_scales() {
+                        let ss = st * src.total_hi + sd.hi_off as usize;
+                        let ds = st * new_hi + dd.hi_off as usize;
+                        hi_k_scales[ds..ds + hc].copy_from_slice(&src.hi_k_scales[ss..ss + hc]);
+                        hi_v_scales[ds..ds + hc].copy_from_slice(&src.hi_v_scales[ss..ss + hc]);
+                    }
+                }
+                let bc = sd.bg_cnt as usize;
+                if bc > 0 {
+                    let sk = (st * src.total_bg + sd.bg_off as usize) * bg_k_words;
+                    let dk = (st * new_bg + dd.bg_off as usize) * bg_k_words;
+                    bg_k_codes[dk..dk + bc * bg_k_words]
+                        .copy_from_slice(&src.bg_k_codes[sk..sk + bc * bg_k_words]);
+                    let sv = (st * src.total_bg + sd.bg_off as usize) * bg_v_words;
+                    let dv = (st * new_bg + dd.bg_off as usize) * bg_v_words;
+                    bg_v_codes[dv..dv + bc * bg_v_words]
+                        .copy_from_slice(&src.bg_v_codes[sv..sv + bc * bg_v_words]);
+                    let ss = st * src.total_bg + sd.bg_off as usize;
+                    let ds = st * new_bg + dd.bg_off as usize;
+                    bg_k_scales[ds..ds + bc].copy_from_slice(&src.bg_k_scales[ss..ss + bc]);
+                    bg_v_scales[ds..ds + bc].copy_from_slice(&src.bg_v_scales[ss..ss + bc]);
+                }
+            }
+        }
+
+        let sparse_sk = if let (Some(base_sk), Some(ndl_sk)) = (&self.sparse_sk, &needle_c2.sparse_sk) {
+            let n_sk = if self.sparse_leaders == 4 { 4 } else { self.n_full };
+            let mut out = base_sk.clone();
+            for s in 0..n_sk {
+                for g in 0..NKV {
+                    for lp in dst_page0..end_p {
+                        let sp = lp - dst_page0;
+                        let s_off = ((s * NKV + g) * needle_c2.n_pages + sp) * PAGE_SK_WHT2_BYTES;
+                        let d_off = ((s * NKV + g) * n_pages + lp) * PAGE_SK_WHT2_BYTES;
+                        out[d_off..d_off + PAGE_SK_WHT2_BYTES]
+                            .copy_from_slice(&ndl_sk[s_off..s_off + PAGE_SK_WHT2_BYTES]);
+                    }
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+        let sparse_mean = if let (Some(base_mn), Some(ndl_mn)) = (&self.sparse_mean, &needle_c2.sparse_mean) {
+            let mut out = base_mn.clone();
+            for s in 0..self.n_full {
+                for g in 0..NKV {
+                    for lp in dst_page0..end_p {
+                        let sp = lp - dst_page0;
+                        let s_off = ((s * NKV + g) * needle_c2.n_pages + sp) * PAGE_MEAN_WHT4_BYTES;
+                        let d_off = ((s * NKV + g) * n_pages + lp) * PAGE_MEAN_WHT4_BYTES;
+                        out[d_off..d_off + PAGE_MEAN_WHT4_BYTES]
+                            .copy_from_slice(&ndl_mn[s_off..s_off + PAGE_MEAN_WHT4_BYTES]);
+                        out[d_off + 136..d_off + 140].copy_from_slice(&(lp as u32).to_le_bytes());
+                    }
+                }
+            }
+            Some(out)
+        } else {
+            None
+        };
+
+        let actual_orig_toks = new_hi + bg_mult.iter().map(|&m| m as usize).sum::<usize>();
+        Self {
+            hi_mode: self.hi_mode,
+            bg_merge: self.bg_merge,
+            bg_k_bits: self.bg_k_bits,
+            bg_v_bits: self.bg_v_bits,
+            page_toks: self.page_toks,
+            n_full: self.n_full,
+            orig_toks: actual_orig_toks,
+            n_pages,
+            total_hi: new_hi,
+            total_bg: new_bg,
+            swa_len: self.swa_len,
+            content_hash: self.content_hash,
+            sparse_leaders: self.sparse_leaders,
+            page_dir,
+            hi_k_codes,
+            hi_v_codes,
+            hi_k_scales,
+            hi_v_scales,
+            bg_k_codes,
+            bg_v_codes,
+            bg_k_scales,
+            bg_v_scales,
+            bg_mult,
+            proj_k: self.proj_k.clone(),
+            proj_v: self.proj_v.clone(),
+            edits_hi: self.edits_hi.clone(),
+            edits_bg: self.edits_bg.clone(),
+            sparse_sk,
+            sparse_mean,
+            kv_swa: self.kv_swa.clone(),
+            cs: self.cs.clone(),
+            hi_fraction: new_hi as f64 / actual_orig_toks.max(1) as f64,
+            mean_k_ret_hi: self.mean_k_ret_hi,
+            mean_v_ret_hi: self.mean_v_ret_hi,
+            mean_k_ret_bg: self.mean_k_ret_bg,
+            mean_v_ret_bg: self.mean_v_ret_bg,
+            mean_q_scale_hi: self.mean_q_scale_hi,
+            mean_q_scale_bg: self.mean_q_scale_bg,
+            mean_v_gain_hi: self.mean_v_gain_hi,
+            mean_v_gain_bg: self.mean_v_gain_bg,
+        }
+    }
+
     pub fn mount(
         &self,
         eng: &Engine,
@@ -1927,13 +2133,252 @@ impl Ikvc2Cartridge {
 }
 
 // =============================================================================
+// Real Non-Repeating Multi-Chunk `.ikv` Stitching + >=200-Pos Teacher-Forced KL
+// =============================================================================
+
+/// Stitch multiple distinct real WHT-KV4 `.ikv` cartridges into one non-repeating cartridge of
+/// `target_toks` (rounded down to total available tokens if `target_toks == 0`).
+/// Fails if `target_toks > sum(chunk.n_tokens)` — NEVER repeats or tiles chunks!
+pub fn stitch_real_ikvs(chunks: &[IkvCartridge], target_toks: usize, label: &str) -> Result<IkvCartridge, String> {
+    if chunks.is_empty() {
+        return Err("stitch_real_ikvs requires at least 1 .ikv cartridge".into());
+    }
+    let n_full = chunks[0].header.n_full as usize;
+    let n_swa = chunks[0].header.n_swa as usize;
+    let rb = 68usize;
+    let total_avail: usize = chunks.iter().map(|c| c.header.n_tokens as usize).sum();
+    let n_tok = if target_toks == 0 { total_avail } else { target_toks };
+    if n_tok > total_avail {
+        return Err(format!(
+            "stitch_real_ikvs: requested {n_tok} real non-repeating tokens, but provided chunks only contain {total_avail} tokens"
+        ));
+    }
+    for c in chunks {
+        if c.header.kv_mode != KvMode::Kv4 || c.header.n_full as usize != n_full {
+            return Err("stitch_real_ikvs requires all chunks to be WHT-KV4 with matching n_full".into());
+        }
+    }
+
+    let mut kv_full = vec![0u8; n_full * 2 * NKV * n_tok * rb];
+    let mut toks = Vec::with_capacity(n_tok);
+    let mut last_used_idx = 0usize;
+    let mut written = 0usize;
+    for (ci, c) in chunks.iter().enumerate() {
+        if written >= n_tok {
+            break;
+        }
+        let take = (c.header.n_tokens as usize).min(n_tok - written);
+        let src_n = c.header.n_tokens as usize;
+        for s in 0..n_full {
+            for kv in 0..2 {
+                for g in 0..NKV {
+                    let s_stream = ((s * 2 + kv) * NKV + g) * src_n * rb;
+                    let d_stream = ((s * 2 + kv) * NKV + g) * n_tok * rb;
+                    kv_full[d_stream + written * rb..d_stream + (written + take) * rb]
+                        .copy_from_slice(&c.kv_full[s_stream..s_stream + take * rb]);
+                }
+            }
+        }
+        toks.extend_from_slice(&c.toks[..take]);
+        written += take;
+        last_used_idx = ci;
+    }
+
+    let last = &chunks[last_used_idx];
+    let hdr = IkvHeader::new(
+        KvMode::Kv4,
+        n_tok as u32,
+        last.header.swa_len,
+        0,
+        n_swa as u32,
+        n_full as u32,
+        last.header.content_hash,
+        label.to_string(),
+    );
+    Ok(IkvCartridge {
+        header: hdr,
+        kv_full,
+        kv_swa: last.kv_swa.clone(),
+        cs: last.cs.clone(),
+        toks,
+    })
+}
+
+/// Splice a small prefilled needle `IkvCartridge` into `base` at token offset `insert_pos`.
+pub fn splice_needle_into_ikv(base: &mut IkvCartridge, needle: &IkvCartridge, insert_pos: usize) {
+    let n_full = base.header.n_full as usize;
+    let base_n = base.header.n_tokens as usize;
+    let ndl_n = needle.header.n_tokens as usize;
+    assert!(insert_pos + ndl_n <= base_n, "splice out of bounds");
+    let rb = 68usize;
+    for s in 0..n_full {
+        for kv in 0..2 {
+            for g in 0..NKV {
+                let s_off = ((s * 2 + kv) * NKV + g) * ndl_n * rb;
+                let d_off = ((s * 2 + kv) * NKV + g) * base_n * rb;
+                base.kv_full[d_off + insert_pos * rb..d_off + (insert_pos + ndl_n) * rb]
+                    .copy_from_slice(&needle.kv_full[s_off..s_off + ndl_n * rb]);
+            }
+        }
+    }
+    base.toks[insert_pos..insert_pos + ndl_n].copy_from_slice(&needle.toks);
+}
+
+/// Generate `max_new` greedy tokens and record EVERY step's token ID and full-vocab logits
+/// (for `>= 200`-position teacher-forced KL reference under `ADVERSARIAL_CHECK_3` §B.3).
+pub fn eval_generate_with_all_logits(
+    eng: &Engine,
+    tk: &Tokenizer,
+    start_pos: usize,
+    prompt_toks: &[u32],
+    max_new: usize,
+) -> (String, Vec<u32>, Vec<Vec<f32>>, f64) {
+    assert!(!prompt_toks.is_empty());
+    let mut pos = start_pos;
+    eng.set_tokens(pos, prompt_toks);
+    for i in 0..prompt_toks.len() {
+        let is_last = i + 1 == prompt_toks.len();
+        eng.encode_step(pos, is_last, false);
+        pos += 1;
+    }
+    eng.gpu.sync();
+    let sampler = Sampler::new(0.0, 1, 1.0, eng.softcap, 1);
+    let lg0 = eng.fetch_logits();
+    let mut cur = sampler.argmax(&lg0);
+    let mut gen_toks = Vec::with_capacity(max_new);
+    let mut logits_per_pos = Vec::with_capacity(max_new);
+    gen_toks.push(cur);
+    logits_per_pos.push(lg0);
+
+    let end_msg = tk.encode("<|end_message|>", true).into_iter().next().unwrap_or(tk.eos);
+    let t_dec = Instant::now();
+    for _ in 1..max_new {
+        if cur == tk.eos || cur == end_msg {
+            break;
+        }
+        eng.set_tokens(pos, &[cur]);
+        eng.encode_step(pos, true, false);
+        eng.gpu.sync();
+        let lg = eng.fetch_logits();
+        cur = sampler.argmax(&lg);
+        gen_toks.push(cur);
+        logits_per_pos.push(lg);
+        pos += 1;
+    }
+    let dec_s = t_dec.elapsed().as_secs_f64().max(1e-9);
+    let tok_s = (gen_toks.len().saturating_sub(1).max(1) as f64) / dec_s;
+    let mut raw = Vec::new();
+    for &t in &gen_toks {
+        if !tk.is_special(t) {
+            raw.extend_from_slice(&tk.decode_bytes(t));
+        }
+    }
+    (String::from_utf8_lossy(&raw).into_owned(), gen_toks, logits_per_pos, tok_s)
+}
+
+/// Teacher-force the `WHT-KV4` reference continuation `ref_gen_toks` over an already-mounted
+/// compressed cartridge and collect per-position `(kl_nats, top1_match)` across EVERY answer position!
+pub fn eval_teacher_forced_positions(
+    eng: &Engine,
+    start_pos: usize,
+    prompt_toks: &[u32],
+    ref_gen_toks: &[u32],
+    ref_logits_per_pos: &[Vec<f32>],
+) -> (Vec<f64>, usize) {
+    assert!(!prompt_toks.is_empty());
+    assert_eq!(ref_gen_toks.len(), ref_logits_per_pos.len());
+    let mut pos = start_pos;
+    eng.set_tokens(pos, prompt_toks);
+    for i in 0..prompt_toks.len() {
+        let is_last = i + 1 == prompt_toks.len();
+        eng.encode_step(pos, is_last, false);
+        pos += 1;
+    }
+    eng.gpu.sync();
+    let mut kls = Vec::with_capacity(ref_gen_toks.len());
+    let mut top1_hits = 0usize;
+    let lg0 = eng.fetch_logits();
+    let (kl0, t1_0) = logit_kl_nats(&ref_logits_per_pos[0], &lg0, eng.softcap);
+    kls.push(kl0);
+    if t1_0 {
+        top1_hits += 1;
+    }
+    for i in 1..ref_gen_toks.len() {
+        eng.set_tokens(pos, &[ref_gen_toks[i - 1]]);
+        eng.encode_step(pos, true, false);
+        eng.gpu.sync();
+        let lg = eng.fetch_logits();
+        let (kl, t1) = logit_kl_nats(&ref_logits_per_pos[i], &lg, eng.softcap);
+        kls.push(kl);
+        if t1 {
+            top1_hits += 1;
+        }
+        pos += 1;
+    }
+    (kls, top1_hits)
+}
+
+fn summarize_kl(kls: &[f64], top1_hits: usize) -> (f64, f64, f64, f64) {
+    if kls.is_empty() {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let mean = kls.iter().sum::<f64>() / kls.len() as f64;
+    let mut s = kls.to_vec();
+    s.sort_by(|a, b| a.total_cmp(b));
+    let median = s[s.len() / 2];
+    let p95 = s[((s.len() * 95) / 100).min(s.len() - 1)];
+    let top1_pct = 100.0 * top1_hits as f64 / kls.len() as f64;
+    (mean, median, p95, top1_pct)
+}
+
+struct HeldoutNeedleTrial {
+    trial_id: String,
+    seed: usize,
+    depth: f64,
+    tag: String,
+    passage: String,
+    question: String,
+}
+
+fn load_heldout_manifest(path: &str) -> Result<Vec<HeldoutNeedleTrial>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
+    let val = JsonValue::parse(&raw)?;
+    let arr = val
+        .get("trials")
+        .and_then(|v| v.as_arr())
+        .ok_or("manifest missing 'trials' array")?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let trial_id = item.get("trial_id").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let seed = item.get("seed").and_then(|v| v.as_f64()).unwrap_or(0.0) as usize;
+        let depth = item.get("depth").and_then(|v| v.as_f64()).unwrap_or(0.5);
+        let tag = item.get("tag").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let passage = item.get("passage").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let question = item.get("question").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if tag.is_empty() || passage.is_empty() || question.is_empty() {
+            return Err(format!("malformed trial entry '{trial_id}' in {path}"));
+        }
+        out.push(HeldoutNeedleTrial {
+            trial_id,
+            seed,
+            depth,
+            tag,
+            passage,
+            question,
+        });
+    }
+    Ok(out)
+}
+
+// =============================================================================
 // CLI Entry Points (`pack-ikvc2`, `bench-ikvc2`)
 // =============================================================================
 
 pub struct Ikvc2CliOpts {
     pub model: Option<String>,
-    pub ikv_path: Option<String>,
+    pub ikv_paths: Vec<String>,
     pub out_path: Option<String>,
+    pub manifest_path: Option<String>,
     pub ctx: usize,
     pub hi_mode: Ikvc2HiMode,
     pub salience_mode: SalienceMode,
@@ -1952,34 +2397,71 @@ fn decode_cart_tok_bytes(tk: &Tokenizer, toks: &[u32]) -> Vec<Vec<u8>> {
 }
 
 pub fn cmd_pack_ikvc2(o: &Ikvc2CliOpts) {
-    let ikv_uri = o
-        .ikv_path
-        .as_deref()
-        .expect("pack-ikvc2 requires --ikv <source.ikv>");
+    if o.ikv_paths.is_empty() {
+        panic!("pack-ikvc2 requires at least one --ikv <source.ikv>");
+    }
     let out_path = o
         .out_path
         .clone()
-        .unwrap_or_else(|| format!("{ikv_uri}.{}.ikvc2", o.hi_mode.name()));
-    let (local, _) = ensure_ikv_local(ikv_uri).expect("resolve --ikv");
+        .unwrap_or_else(|| format!("{}.{}.ikvc2", o.ikv_paths[0], o.hi_mode.name()));
     let t0 = Instant::now();
-    let cart = IkvCartridge::load(&local).expect("load .ikv");
+    let mut loaded_carts = Vec::with_capacity(o.ikv_paths.len());
+    for uri in &o.ikv_paths {
+        let (local, _) = ensure_ikv_local(uri).expect("resolve --ikv");
+        loaded_carts.push(IkvCartridge::load(&local).expect("load .ikv"));
+    }
+    let cart = if loaded_carts.len() == 1 && (o.niah_toks == 0 || o.niah_toks >= loaded_carts[0].header.n_tokens as usize) {
+        loaded_carts.remove(0)
+    } else {
+        let tgt = if o.niah_toks > 0 { o.niah_toks } else { 0 };
+        let lbl = format!("stitched_{}chunks", loaded_carts.len());
+        stitch_real_ikvs(&loaded_carts, tgt, &lbl).expect("stitch real non-repeating .ikv chunks")
+    };
+    drop(loaded_carts);
+    let local_desc = if o.ikv_paths.len() == 1 {
+        o.ikv_paths[0].clone()
+    } else {
+        format!("{} real chunks ({} tok)", o.ikv_paths.len(), cart.header.n_tokens)
+    };
 
     let (tok_bytes, surprisal_bits) = if let Some(ref model_path) = o.model {
-        let need_ctx = (cart.header.n_tokens as usize + 512).max(o.ctx);
+        let need_ctx = if cart.toks.len() > 300_000 {
+            131_072 + 512
+        } else {
+            (cart.header.n_tokens as usize + 512).max(o.ctx)
+        };
         let eng = Engine::load_with(model_path, need_ctx, KvMode::Kv4);
         let tk = Tokenizer::load(&eng.g);
         let tb = decode_cart_tok_bytes(&tk, &cart.toks);
         let sb = if matches!(o.salience_mode, SalienceMode::Combined | SalienceMode::Surprisal) {
-            let t_s = Instant::now();
-            let s = eng.compute_token_surprisal_1pass(&cart.toks);
-            let dt = t_s.elapsed().as_secs_f64().max(1e-9);
-            eprintln!(
-                "[ikvc2] 1-pass surprisal sweep over {} tok in {:.2}s ({:.1} tok/s)",
-                cart.toks.len(),
-                dt,
-                cart.toks.len() as f64 / dt
-            );
-            Some(s)
+            // Skip 1-pass GPU sweep if tokens exceed single-pass dense KV fit (>300K); use corpus IDF + lexical guard
+            if cart.toks.len() <= 300_000 {
+                let t_s = Instant::now();
+                let s = eng.compute_token_surprisal_1pass(&cart.toks);
+                let dt = t_s.elapsed().as_secs_f64().max(1e-9);
+                eprintln!(
+                    "[ikvc2] 1-pass surprisal sweep over {} tok in {:.2}s ({:.1} tok/s)",
+                    cart.toks.len(),
+                    dt,
+                    cart.toks.len() as f64 / dt
+                );
+                Some(s)
+            } else {
+                eprintln!(
+                    "[ikvc2] {} tok > 300K: using chunked 1-pass surprisal sweep (128K windows)...",
+                    cart.toks.len()
+                );
+                let mut all_s = Vec::with_capacity(cart.toks.len());
+                let win = 131_072usize;
+                let mut off = 0usize;
+                while off < cart.toks.len() {
+                    let end = (off + win).min(cart.toks.len());
+                    let sub_s = eng.compute_token_surprisal_1pass(&cart.toks[off..end]);
+                    all_s.extend_from_slice(&sub_s);
+                    off = end;
+                }
+                Some(all_s)
+            }
         } else {
             None
         };
@@ -2012,7 +2494,7 @@ pub fn cmd_pack_ikvc2(o: &Ikvc2CliOpts) {
     let bpt_sparse = ikvc2.global_bytes_per_tok(true);
     println!(
         "packed {} -> {} ({}, salience={}, leaders={}L) in {:.2?} | {} tok ({} pg) -> hi={} ({:.2}%) + bg={} | dense={:.1} B/tok ({:.2} MiB) | w/sparse={:.1} B/tok ({:.2} MiB) | file={:.2} MiB | hi_q={:.3} bg_q={:.3} hi_v={:.3} bg_v={:.3}",
-        local,
+        local_desc,
         out_path,
         ikvc2.hi_mode.name(),
         spec.salience_mode.name(),
@@ -2079,9 +2561,11 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
 
     let suite = o.suite.to_ascii_lowercase();
     let run_niah5 = suite == "all" || suite == "niah5";
-    let run_qa = (suite == "all" || suite == "qa") && o.ikv_path.is_some();
+    let run_qa = (suite == "all" || suite == "qa") && !o.ikv_paths.is_empty();
     let run_scale1m = suite == "all" || suite == "scale1m";
     let run_lanes = suite == "all" || suite == "lanes";
+    let run_kl200 = suite == "kl200" || suite == "check3b";
+    let run_check3b = suite == "check3b";
 
     let eng = Engine::load_with(model_path, o.ctx, KvMode::Kv4);
     let tk = Tokenizer::load(&eng.g);
@@ -2315,7 +2799,7 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
     // Exp 1B: Real Cartridge Q&A (`codebase_25k_prefix.ikv` / `core_curated.ikv`)
     // -------------------------------------------------------------------------
     if run_qa {
-        let ikv_uri = o.ikv_path.as_deref().unwrap();
+        let ikv_uri = &o.ikv_paths[0];
         let (local, _) = ensure_ikv_local(ikv_uri).expect("resolve --ikv");
         let cart = IkvCartridge::load(&local).expect("load .ikv");
         let ikv_label = cart.header.label.clone();
@@ -2657,7 +3141,7 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
                     smi_mib / 1024.0
                 );
                 rows.push(format!(
-                    "exp2_scale,{model_label},scale_{}t,{lbl},combined,true,{sparse_on},{leaders},1,{},{:.2},{:.1},{kv_mib:.2},{smi_mib:.1},{tps:.2},0.0,0.0,0.0,0,0,{:.3},{:.3}",
+                    "exp2_scale,{model_label},synthetic_tiled_speed_only_{}t,{lbl},combined,true,{sparse_on},{leaders},1,{},{:.2},{:.1},{kv_mib:.2},{smi_mib:.1},{tps:.2},0.0,0.0,0.0,0,0,{:.3},{:.3}",
                     cart_ref.orig_toks,
                     cart_ref.orig_toks,
                     cart_ref.hi_fraction * 100.0,
@@ -2679,7 +3163,7 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
                     smi_mib / 1024.0
                 );
                 rows.push(format!(
-                    "exp2_scale,{model_label},scale_{}t,ikvc2_kv2_sparse8l,combined,true,true,8,1,{},{:.2},{:.1},{kv_mib:.2},{smi_mib:.1},{tps:.2},0.0,0.0,0.0,0,0,{:.3},{:.3}",
+                    "exp2_scale,{model_label},synthetic_tiled_speed_only_{}t,ikvc2_kv2_sparse8l,combined,true,true,8,1,{},{:.2},{:.1},{kv_mib:.2},{smi_mib:.1},{tps:.2},0.0,0.0,0.0,0,0,{:.3},{:.3}",
                     t8.orig_toks,
                     t8.orig_toks,
                     t8.hi_fraction * 100.0,
@@ -2699,7 +3183,7 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
     // -------------------------------------------------------------------------
     if run_lanes {
         println!("\n=== EXP 3: Zero-Copy Multi-Lane SharedPrefix over IKVC2 (B = 1, 2, 4, 8) ===");
-        let src_cart = if let Some(ref uri) = o.ikv_path {
+        let src_cart = if let Some(uri) = o.ikv_paths.first() {
             let (local, _) = ensure_ikv_local(uri).expect("resolve --ikv");
             IkvCartridge::load(&local).expect("load .ikv")
         } else {
@@ -2853,6 +3337,485 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
         }
         eng.clear_shared_prefix();
         append_csv(o.csv_out.as_deref(), csv_header, &rows);
+        rows.clear();
+    }
+
+    // -------------------------------------------------------------------------
+    // ADVERSARIAL CHECK 3 PART B (`check3b` / `kl200`):
+    //   1. Real non-repeating stitched corpus (`--ikv c1 --ikv c2 ...` trimmed to `--niah-toks`, ZERO tiling!)
+    //   2. 3x repeat byte-identical determinism verification (`Check 1 §3.1`)
+    //   3. >=200-position teacher-forced KL & Top-1 across all arms (`WHT-KV4` ref vs IKVC1 vs IKVC2 random/unedited/edited)
+    //   4. 15 independent held-out 1-needle-per-haystack trials (5 depths x 3 seeds, frozen q_damp=0.65 & hi_max=10)
+    // -------------------------------------------------------------------------
+    if run_kl200 || run_check3b {
+        assert!(
+            !o.ikv_paths.is_empty(),
+            "check3b/kl200 requires one or more real --ikv <chunk.ikv> files"
+        );
+        let mut loaded = Vec::with_capacity(o.ikv_paths.len());
+        for uri in &o.ikv_paths {
+            let (local, _) = ensure_ikv_local(uri).expect("resolve --ikv");
+            loaded.push(IkvCartridge::load(&local).expect("load .ikv"));
+        }
+        let target_toks = o.niah_toks;
+        let mut base_cart = if loaded.len() == 1 && (target_toks == 0 || target_toks >= loaded[0].header.n_tokens as usize) {
+            loaded.remove(0)
+        } else {
+            stitch_real_ikvs(&loaded, target_toks, &format!("real_nonrep_{}t", target_toks))
+                .expect("stitch real non-repeating chunks")
+        };
+        drop(loaded);
+        let n_orig = base_cart.header.n_tokens as usize;
+        let ds_label = format!("real_nonrep_{}t", n_orig);
+        println!(
+            "\n=== ADVERSARIAL CHECK 3B ({ds_label} from {} real non-repeating chunks, q_damp={:.2}, hi_max={}) ===",
+            o.ikv_paths.len(),
+            o.q_damp,
+            o.hi_max_per_page
+        );
+
+        let tok_bytes = decode_cart_tok_bytes(&tk, &base_cart.toks);
+        // Chunked 1-pass surprisal sweep (128K windows so even 1M real tokens fits cleanly in L40S!)
+        let mut surprisal = Vec::with_capacity(n_orig);
+        let win = 131_072usize;
+        let mut soff = 0usize;
+        while soff < n_orig {
+            let send = (soff + win).min(n_orig);
+            let sub = eng.compute_token_surprisal_1pass(&base_cart.toks[soff..send]);
+            surprisal.extend_from_slice(&sub);
+            soff = send;
+        }
+        eng.reset();
+
+        // Build all compressed arms ONCE over the real non-repeating base corpus (strictly FROZEN params!)
+        let ikvc1_16x = IkvcCartridge::from_ikv(
+            &base_cart,
+            IkvcSpec::parse("ikvc_16x_kv2_m8").unwrap(),
+            o.q_damp,
+            o.sink_jensen,
+        )
+        .unwrap();
+        let c2_kv2_comb = Ikvc2Cartridge::from_ikv(
+            &base_cart,
+            Some(&tok_bytes),
+            Some(&surprisal),
+            Ikvc2Spec {
+                hi_mode: Ikvc2HiMode::Wht128Kv2,
+                hi_max_per_page: o.hi_max_per_page,
+                salience_mode: SalienceMode::Combined,
+                build_sparse_idx: true,
+                sparse_leaders: o.sparse_leaders,
+                q_damp: o.q_damp,
+                sink_jensen: o.sink_jensen,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c2_kv2_rand = Ikvc2Cartridge::from_ikv(
+            &base_cart,
+            Some(&tok_bytes),
+            Some(&surprisal),
+            Ikvc2Spec {
+                hi_mode: Ikvc2HiMode::Wht128Kv2,
+                hi_max_per_page: o.hi_max_per_page,
+                salience_mode: SalienceMode::Random,
+                build_sparse_idx: false,
+                q_damp: o.q_damp,
+                sink_jensen: o.sink_jensen,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c2_pca64 = if n_orig <= 300_000 {
+            Some(
+                Ikvc2Cartridge::from_ikv(
+                    &base_cart,
+                    Some(&tok_bytes),
+                    Some(&surprisal),
+                    Ikvc2Spec {
+                        hi_mode: Ikvc2HiMode::Pca64Kv2,
+                        hi_max_per_page: o.hi_max_per_page,
+                        salience_mode: SalienceMode::Combined,
+                        build_sparse_idx: false,
+                        q_damp: o.q_damp,
+                        sink_jensen: o.sink_jensen,
+                        ..Default::default()
+                    },
+                )
+                .unwrap(),
+            )
+        } else {
+            None
+        };
+
+        // ---- Part 1: >= 200-Position Teacher-Forced KL & Top-1 + 3x Byte-Identical Determinism ----
+        if run_kl200 {
+            let kl_prompts = [
+                "Summarize the key KV cache compression and sparse attention mechanisms discussed across these documents in a detailed paragraph.",
+                "Explain the main systems memory-bandwidth tradeoffs between quantized KV caches, paged attention, and sparse page retrieval.",
+                "List specific architectures, quantization bit-widths, and throughput metrics described in the provided research corpus.",
+                "Compare local sliding-window attention with global position-free attention layers as described in these notes.",
+                "Describe the storage, prefill, and multi-lane serving bottlenecks analyzed in these technical documents.",
+            ];
+            let fmt_p = |q: &str| -> Vec<u32> {
+                let mut v = Vec::new();
+                v.extend(tk.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>", true));
+                v.extend(tk.encode("<|message_user|><|content_text|>", true));
+                v.extend(tk.encode(q, false));
+                v.extend(tk.encode("<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>", true));
+                v
+            };
+            let p_toks: Vec<Vec<u32>> = kl_prompts.iter().map(|q| fmt_p(q)).collect();
+
+            // WHT-KV4 reference: generate 5 x 48 = 240 reference tokens + 3x determinism check on prompt 0!
+            eng.reset();
+            eng.reserve(n_orig + 512, true);
+            eng.mount_ikv_at(0, &base_cart, 0, n_orig, true).expect("mount real WHT-KV4 ref");
+            let mut det_base: Vec<String> = Vec::new();
+            for _ in 0..3 {
+                eng.restore_swa_tail_from_ikv(0, n_orig, base_cart.header.swa_len as usize, &base_cart.kv_swa, &base_cart.cs);
+                let (txt, _, _, _) = eval_generate_with_all_logits(&eng, &tk, n_orig, &p_toks[0], 48);
+                det_base.push(txt);
+            }
+            let base_det_ok = det_base[0] == det_base[1] && det_base[1] == det_base[2];
+            println!("  [CHECK1-DET WHT-KV4 3x repeat] byte_identical={base_det_ok}");
+            assert!(base_det_ok, "WHT-KV4 baseline failed 3x determinism check!");
+
+            let mut ref_gens: Vec<Vec<u32>> = Vec::with_capacity(p_toks.len());
+            let mut ref_lgs: Vec<Vec<Vec<f32>>> = Vec::with_capacity(p_toks.len());
+            let mut total_kl_pos = 0usize;
+            for pt in &p_toks {
+                eng.restore_swa_tail_from_ikv(0, n_orig, base_cart.header.swa_len as usize, &base_cart.kv_swa, &base_cart.cs);
+                let (_txt, gtoks, glgs, _tps) = eval_generate_with_all_logits(&eng, &tk, n_orig, pt, 48);
+                total_kl_pos += gtoks.len();
+                ref_gens.push(gtoks);
+                ref_lgs.push(glgs);
+            }
+            println!("  [CHECK3B-KL200 REF] collected {total_kl_pos} teacher-forced reference positions across {} prompts", p_toks.len());
+            eng.reset();
+
+            let mut eval_kl_arm = |arm_name: &str, sal_lbl: &str, edited: bool, sp_on: bool, leaders: u8, hi_pct: f64, bpt: f64, qhi: f64, qbg: f64, swa_len: usize, kv_swa: &[u8], cs: &[u8]| {
+                let kv_mib = eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0;
+                let smi_mib = query_nvidia_smi_vram_mib();
+                let mut all_kls = Vec::with_capacity(total_kl_pos);
+                let mut t1_tot = 0usize;
+                for i in 0..p_toks.len() {
+                    eng.restore_swa_tail_from_ikv(0, n_orig, swa_len, kv_swa, cs);
+                    let (kls, t1) = eval_teacher_forced_positions(&eng, n_orig, &p_toks[i], &ref_gens[i], &ref_lgs[i]);
+                    all_kls.extend_from_slice(&kls);
+                    t1_tot += t1;
+                }
+                let (mean_kl, med_kl, p95_kl, t1_pct) = summarize_kl(&all_kls, t1_tot);
+                println!(
+                    "  [CHECK3B-KL200 {arm_name:24}] n_pos={} | mean_KL={mean_kl:.4} med_KL={med_kl:.4} p95_KL={p95_kl:.4} | top1={t1_pct:.2}% | kv={kv_mib:.1} MiB | smi={smi_mib:.0} MiB",
+                    all_kls.len()
+                );
+                rows.push(format!(
+                    "check3b_kl200,{model_label},{ds_label},{arm_name},{sal_lbl},{edited},{sp_on},{leaders},1,{n_orig},{hi_pct:.2},{bpt:.1},{kv_mib:.2},{smi_mib:.1},0.0,{med_kl:.5},{mean_kl:.5},{t1_pct:.2},{t1_tot},{},{qhi:.3},{qbg:.3}",
+                    all_kls.len()
+                ));
+            };
+
+            // Arm 1: IKVC1 16x uniform merge
+            ikvc1_16x.mount(&eng, true, 512).unwrap();
+            eval_kl_arm("ikvc1_16x_m8_edited", "uniform", true, false, 0, 0.0, ikvc1_16x.spec.global_bytes_per_tok(), ikvc1_16x.mean_q_scale, ikvc1_16x.mean_q_scale, ikvc1_16x.swa_len, &ikvc1_16x.kv_swa, &ikvc1_16x.cs);
+            eng.clear_ikvc();
+
+            // Arm 2: IKVC2-KV2 random sham control
+            c2_kv2_rand.mount(&eng, true, false, 512).unwrap();
+            eval_kl_arm("ikvc2_kv2_sham_random", "random", true, false, 0, c2_kv2_rand.hi_fraction * 100.0, c2_kv2_rand.global_bytes_per_tok(false), c2_kv2_rand.mean_q_scale_hi, c2_kv2_rand.mean_q_scale_bg, c2_kv2_rand.swa_len, &c2_kv2_rand.kv_swa, &c2_kv2_rand.cs);
+            eng.clear_ikvc2();
+
+            // Arm 3: IKVC2-KV2 unedited
+            c2_kv2_comb.mount(&eng, false, false, 512).unwrap();
+            eval_kl_arm("ikvc2_kv2_unedited", "combined", false, false, 0, c2_kv2_comb.hi_fraction * 100.0, c2_kv2_comb.global_bytes_per_tok(false), 1.0, 1.0, c2_kv2_comb.swa_len, &c2_kv2_comb.kv_swa, &c2_kv2_comb.cs);
+            eng.clear_ikvc2();
+
+            // Arm 4: IKVC2-KV2 frozen-edited + 3x determinism check!
+            c2_kv2_comb.mount(&eng, true, false, 512).unwrap();
+            let mut det_c2: Vec<String> = Vec::new();
+            for _ in 0..3 {
+                eng.restore_swa_tail_from_ikv(0, n_orig, c2_kv2_comb.swa_len, &c2_kv2_comb.kv_swa, &c2_kv2_comb.cs);
+                let (txt, _, _, _) = eval_generate_with_all_logits(&eng, &tk, n_orig, &p_toks[0], 48);
+                det_c2.push(txt);
+            }
+            let c2_det_ok = det_c2[0] == det_c2[1] && det_c2[1] == det_c2[2];
+            println!("  [CHECK1-DET IKVC2-KV2 3x repeat] byte_identical={c2_det_ok}");
+            assert!(c2_det_ok, "IKVC2-KV2 failed 3x determinism check!");
+            eval_kl_arm("ikvc2_kv2_edited", "combined", true, false, 0, c2_kv2_comb.hi_fraction * 100.0, c2_kv2_comb.global_bytes_per_tok(false), c2_kv2_comb.mean_q_scale_hi, c2_kv2_comb.mean_q_scale_bg, c2_kv2_comb.swa_len, &c2_kv2_comb.kv_swa, &c2_kv2_comb.cs);
+            eng.clear_ikvc2();
+
+            // Arm 5: IKVC2-KV2 + Sparse4L frozen-edited
+            c2_kv2_comb.mount(&eng, true, true, 512).unwrap();
+            eval_kl_arm("ikvc2_kv2_sparse_edited", "combined", true, true, c2_kv2_comb.sparse_leaders, c2_kv2_comb.hi_fraction * 100.0, c2_kv2_comb.global_bytes_per_tok(true), c2_kv2_comb.mean_q_scale_hi, c2_kv2_comb.mean_q_scale_bg, c2_kv2_comb.swa_len, &c2_kv2_comb.kv_swa, &c2_kv2_comb.cs);
+            eng.clear_ikvc2();
+
+            // Arm 6 & 7: IKVC2-PCA64 unedited & frozen-edited (when <= 300K)
+            if let Some(ref c2p) = c2_pca64 {
+                c2p.mount(&eng, false, false, 512).unwrap();
+                eval_kl_arm("ikvc2_pca64_unedited", "combined", false, false, 0, c2p.hi_fraction * 100.0, c2p.global_bytes_per_tok(false), 1.0, 1.0, c2p.swa_len, &c2p.kv_swa, &c2p.cs);
+                eng.clear_ikvc2();
+                c2p.mount(&eng, true, false, 512).unwrap();
+                eval_kl_arm("ikvc2_pca64_edited", "combined", true, false, 0, c2p.hi_fraction * 100.0, c2p.global_bytes_per_tok(false), c2p.mean_q_scale_hi, c2p.mean_q_scale_bg, c2p.swa_len, &c2p.kv_swa, &c2p.cs);
+                eng.clear_ikvc2();
+            }
+            append_csv(o.csv_out.as_deref(), csv_header, &rows);
+            rows.clear();
+        }
+
+        // ---- Part 2: 15-Trial Held-Out 1-Needle-Per-Haystack (`5 depths x 3 seeds`) ----
+        if run_check3b {
+            let mpath = o
+                .manifest_path
+                .as_deref()
+                .unwrap_or("eval/frontier1_heldout_niah_manifest.json");
+            let trials = load_heldout_manifest(mpath).expect("load held-out needle manifest");
+            println!(
+                "\n--- CHECK3B HELD-OUT 1-NEEDLE-PER-HAYSTACK ({} trials from {mpath} inside real non-repeating {n_orig}-tok corpus) ---",
+                trials.len()
+            );
+
+            // Prefill each trial's single isolated 256-token needle passage (real surrounding corpus tokens + needle!)
+            let mut trial_ndls: Vec<(IkvCartridge, Vec<Vec<u8>>, Vec<f32>, Vec<u32>, usize)> =
+                Vec::with_capacity(trials.len());
+            for tr in &trials {
+                let dst_page = (((n_orig / 128) as f64) * tr.depth) as usize;
+                let dst_page = dst_page.clamp(2, (n_orig / 128).saturating_sub(4));
+                let dst_tok0 = dst_page * 128;
+                // Take 80 real surrounding tokens from the target corpus location, insert needle, pad to exact 256 tok!
+                let mut ndl_toks: Vec<u32> = Vec::with_capacity(256);
+                let pre = base_cart.toks[dst_tok0..dst_tok0 + 64].to_vec();
+                let mut mid = tk.encode(&tr.passage, false);
+                if mid.len() > 128 {
+                    mid.truncate(128);
+                }
+                ndl_toks.extend_from_slice(&pre);
+                ndl_toks.extend_from_slice(&mid);
+                let rem = 256usize.saturating_sub(ndl_toks.len());
+                ndl_toks.extend_from_slice(&base_cart.toks[dst_tok0 + 64..dst_tok0 + 64 + rem]);
+                ndl_toks.truncate(256);
+
+                // Prefill with 8 BOS-absorber tokens then strip BOS (position-free exact!)
+                let mut pf_toks = crate::ikv::bos_absorber_tokens(&tk, 8);
+                pf_toks.extend_from_slice(&ndl_toks);
+                eng.reset();
+                eng.reserve(pf_toks.len() + 64, true);
+                eng.set_tokens(0, &pf_toks);
+                let mut p = 0usize;
+                while p < pf_toks.len() {
+                    let t = (pf_toks.len() - p).min(eng.chunk);
+                    eng.ensure_batch(t);
+                    eng.encode_prefill(p, t, false, false);
+                    p += t;
+                }
+                eng.gpu.sync();
+                let ndl_ikv = eng.extract_ikv(8, 256, &ndl_toks, 0, 8, tr.trial_id.clone());
+                let ndl_tb = decode_cart_tok_bytes(&tk, &ndl_ikv.toks);
+                let ndl_surp = eng.compute_token_surprisal_1pass(&ndl_ikv.toks);
+                let mut qv = Vec::new();
+                qv.extend(tk.encode("<|message_system|><|content_text|>Thinking effort level: 0<|end_message|>", true));
+                qv.extend(tk.encode("<|message_user|><|content_text|>", true));
+                qv.extend(tk.encode(&tr.question, false));
+                qv.extend(tk.encode("<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>", true));
+                trial_ndls.push((ndl_ikv, ndl_tb, ndl_surp, qv, dst_page));
+            }
+            eng.reset();
+
+            let n_trials = trials.len();
+            let mut results_map: Vec<(&str, Vec<bool>, f64, f64, f64, f64, f64)> = Vec::new();
+
+            // Arm 0: WHT-KV4 ceiling (when fits in VRAM, e.g. 256K or 1M without ballast)
+            if n_orig <= 1_100_000 && crate::cuda::get_vram_cap_mib() == 0 {
+                let mut hits = Vec::with_capacity(n_trials);
+                let mut sum_tps = 0.0f64;
+                let mut kv_m = 0.0f64;
+                let mut smi_m = 0.0f64;
+                let rb = 68usize;
+                let n_full = base_cart.header.n_full as usize;
+                let n_streams = n_full * 2 * NKV;
+                let mut saved_kv = vec![0u8; n_streams * 256 * rb];
+                for (ti, tr) in trials.iter().enumerate() {
+                    let (ref ndl_ikv, _, _, ref qv, dst_page) = trial_ndls[ti];
+                    let ins = dst_page * 128;
+                    // Save ONLY the 256-token slice (2.2 MiB), splice needle in-place, evaluate, restore!
+                    let orig_toks_slice = base_cart.toks[ins..ins + 256].to_vec();
+                    for st in 0..n_streams {
+                        let off = st * n_orig * rb + ins * rb;
+                        saved_kv[st * 256 * rb..(st + 1) * 256 * rb]
+                            .copy_from_slice(&base_cart.kv_full[off..off + 256 * rb]);
+                    }
+                    splice_needle_into_ikv(&mut base_cart, ndl_ikv, ins);
+                    eng.reset();
+                    eng.reserve(n_orig + 256, true);
+                    eng.mount_ikv_at(0, &base_cart, 0, n_orig, true).expect("mount wht_kv4 trial");
+                    if ti == 0 {
+                        kv_m = eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0;
+                        smi_m = query_nvidia_smi_vram_mib();
+                    }
+                    eng.restore_swa_tail_from_ikv(0, n_orig, base_cart.header.swa_len as usize, &base_cart.kv_swa, &base_cart.cs);
+                    let (ans, tps, _) = eval_prompt_over_mounted(&eng, &tk, n_orig, qv, 24);
+                    let ok = ans.contains(&tr.tag);
+                    hits.push(ok);
+                    sum_tps += tps;
+                    println!("  [CHECK3B-15 wht_kv4_ceiling] {} (d={:.0}%, s={}) hit={ok} -> {:?}", tr.trial_id, tr.depth * 100.0, tr.seed, ans.replace('\n', " ").chars().take(36).collect::<String>());
+                    // Restore original 256-token slice for next independent single-needle trial!
+                    for st in 0..n_streams {
+                        let off = st * n_orig * rb + ins * rb;
+                        base_cart.kv_full[off..off + 256 * rb]
+                            .copy_from_slice(&saved_kv[st * 256 * rb..(st + 1) * 256 * rb]);
+                    }
+                    base_cart.toks[ins..ins + 256].copy_from_slice(&orig_toks_slice);
+                }
+                eng.reset();
+                results_map.push(("wht_kv4_ceiling", hits, kv_m, smi_m, sum_tps / n_trials as f64, 8704.0, 100.0));
+            }
+
+            // Arm 1: IKVC1 `ikvc_16x_kv2_m8` uniform-merge control
+            {
+                let mut hits = Vec::with_capacity(n_trials);
+                let mut sum_tps = 0.0f64;
+                let mut kv_m = 0.0f64;
+                let mut smi_m = 0.0f64;
+                let sp1 = IkvcSpec::parse("ikvc_16x_kv2_m8").unwrap();
+                for (ti, tr) in trials.iter().enumerate() {
+                    let (ref ndl_ikv, _, _, ref qv, dst_page) = trial_ndls[ti];
+                    let ndl_c1 = IkvcCartridge::from_ikv(ndl_ikv, sp1, o.q_damp, o.sink_jensen).unwrap();
+                    let mut work_c1 = ikvc1_16x.clone();
+                    let sup0 = (dst_page * 128) / sp1.merge_factor;
+                    let sup_n = ndl_c1.n_super;
+                    let n_streams = work_c1.n_full * NKV;
+                    let kw = (sp1.rank * sp1.k_bits) / 32;
+                    let vw = (sp1.rank * sp1.v_bits) / 32;
+                    for st in 0..n_streams {
+                        let dk = (st * work_c1.n_super + sup0) * kw;
+                        let sk = st * sup_n * kw;
+                        work_c1.k_codes[dk..dk + sup_n * kw].copy_from_slice(&ndl_c1.k_codes[sk..sk + sup_n * kw]);
+                        let dv = (st * work_c1.n_super + sup0) * vw;
+                        let sv = st * sup_n * vw;
+                        work_c1.v_codes[dv..dv + sup_n * vw].copy_from_slice(&ndl_c1.v_codes[sv..sv + sup_n * vw]);
+                        let ds = st * work_c1.n_super + sup0;
+                        let ss = st * sup_n;
+                        work_c1.k_scales[ds..ds + sup_n].copy_from_slice(&ndl_c1.k_scales[ss..ss + sup_n]);
+                        work_c1.v_scales[ds..ds + sup_n].copy_from_slice(&ndl_c1.v_scales[ss..ss + sup_n]);
+                    }
+                    work_c1.mount(&eng, true, 512).unwrap();
+                    if ti == 0 {
+                        kv_m = eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0;
+                        smi_m = query_nvidia_smi_vram_mib();
+                    }
+                    eng.restore_swa_tail_from_ikv(0, n_orig, work_c1.swa_len, &work_c1.kv_swa, &work_c1.cs);
+                    let (ans, tps, _) = eval_prompt_over_mounted(&eng, &tk, n_orig, qv, 24);
+                    hits.push(ans.contains(&tr.tag));
+                    sum_tps += tps;
+                    eng.clear_ikvc();
+                }
+                results_map.push(("ikvc1_16x_m8_edited", hits, kv_m, smi_m, sum_tps / n_trials as f64, sp1.global_bytes_per_tok(), 0.0));
+            }
+
+            // Helper to run any IKVC2 arm across all 15 independent single-needle trials!
+            let run_ikvc2_15 = |arm_lbl: &str, base_c2: &Ikvc2Cartridge, sal: SalienceMode, edited: bool, sp_on: bool| -> (Vec<bool>, f64, f64, f64, f64, f64) {
+                let mut hits = Vec::with_capacity(n_trials);
+                let mut sum_tps = 0.0f64;
+                let mut kv_m = 0.0f64;
+                let mut smi_m = 0.0f64;
+                let spec_ndl = Ikvc2Spec {
+                    hi_mode: base_c2.hi_mode,
+                    hi_max_per_page: o.hi_max_per_page,
+                    salience_mode: sal,
+                    build_sparse_idx: sp_on,
+                    sparse_leaders: base_c2.sparse_leaders,
+                    q_damp: o.q_damp,
+                    sink_jensen: o.sink_jensen,
+                    ..Default::default()
+                };
+                let fixed_proj = match (&base_c2.proj_k, &base_c2.proj_v) {
+                    (Some(pk), Some(pv)) => Some((pk.as_slice(), pv.as_slice())),
+                    _ => None,
+                };
+                for (ti, tr) in trials.iter().enumerate() {
+                    let (ref ndl_ikv, ref ndl_tb, ref ndl_surp, ref qv, dst_page) = trial_ndls[ti];
+                    let ndl_c2 = Ikvc2Cartridge::from_ikv_with_proj(
+                        ndl_ikv,
+                        Some(ndl_tb),
+                        Some(ndl_surp),
+                        spec_ndl,
+                        fixed_proj,
+                    )
+                    .unwrap();
+                    let spliced = base_c2.splice_pages(&ndl_c2, dst_page);
+                    spliced.mount(&eng, edited, sp_on, 512).unwrap();
+                    if ti == 0 {
+                        kv_m = eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0;
+                        smi_m = query_nvidia_smi_vram_mib();
+                    }
+                    eng.restore_swa_tail_from_ikv(0, spliced.orig_toks, spliced.swa_len, &spliced.kv_swa, &spliced.cs);
+                    let (ans, tps, _) = eval_prompt_over_mounted(&eng, &tk, spliced.orig_toks, qv, 24);
+                    let ok = ans.contains(&tr.tag);
+                    hits.push(ok);
+                    sum_tps += tps;
+                    println!("  [CHECK3B-15 {arm_lbl:24}] {} (d={:.0}%, s={}) hit={ok} -> {:?}", tr.trial_id, tr.depth * 100.0, tr.seed, ans.replace('\n', " ").chars().take(36).collect::<String>());
+                    eng.clear_ikvc2();
+                }
+                (
+                    hits,
+                    kv_m,
+                    smi_m,
+                    sum_tps / n_trials as f64,
+                    base_c2.global_bytes_per_tok(sp_on),
+                    base_c2.hi_fraction * 100.0,
+                )
+            };
+
+            let (h_rand, kv_r, smi_r, tps_r, bpt_r, hip_r) =
+                run_ikvc2_15("ikvc2_kv2_sham_random", &c2_kv2_rand, SalienceMode::Random, true, false);
+            results_map.push(("ikvc2_kv2_sham_random", h_rand, kv_r, smi_r, tps_r, bpt_r, hip_r));
+
+            let (h_un, kv_u, smi_u, tps_u, bpt_u, hip_u) =
+                run_ikvc2_15("ikvc2_kv2_unedited", &c2_kv2_comb, SalienceMode::Combined, false, false);
+            results_map.push(("ikvc2_kv2_unedited", h_un, kv_u, smi_u, tps_u, bpt_u, hip_u));
+
+            let (h_ed, kv_e, smi_e, tps_e, bpt_e, hip_e) =
+                run_ikvc2_15("ikvc2_kv2_edited", &c2_kv2_comb, SalienceMode::Combined, true, false);
+            results_map.push(("ikvc2_kv2_edited", h_ed, kv_e, smi_e, tps_e, bpt_e, hip_e));
+
+            let (h_sp, kv_sp, smi_sp, tps_sp, bpt_sp, hip_sp) =
+                run_ikvc2_15("ikvc2_kv2_sparse_edited", &c2_kv2_comb, SalienceMode::Combined, true, true);
+            results_map.push(("ikvc2_kv2_sparse_edited", h_sp, kv_sp, smi_sp, tps_sp, bpt_sp, hip_sp));
+
+            if let Some(ref c2p) = c2_pca64 {
+                let (h_pu, kv_pu, smi_pu, tps_pu, bpt_pu, hip_pu) =
+                    run_ikvc2_15("ikvc2_pca64_unedited", c2p, SalienceMode::Combined, false, false);
+                results_map.push(("ikvc2_pca64_unedited", h_pu, kv_pu, smi_pu, tps_pu, bpt_pu, hip_pu));
+
+                let (h_pe, kv_pe, smi_pe, tps_pe, bpt_pe, hip_pe) =
+                    run_ikvc2_15("ikvc2_pca64_edited", c2p, SalienceMode::Combined, true, false);
+                results_map.push(("ikvc2_pca64_edited", h_pe, kv_pe, smi_pe, tps_pe, bpt_pe, hip_pe));
+            }
+
+            println!("\n=== CHECK3B 15-TRIAL HELD-OUT SUMMARY ({ds_label}) ===");
+            for (lbl, hits, kv_m, smi_m, tps, bpt, hip) in &results_map {
+                let pass = hits.iter().filter(|&&x| x).count();
+                let bitstr: String = hits.iter().map(|&x| if x { '1' } else { '0' }).collect();
+                println!("  {lbl:26} | recall={pass:2}/{n_trials} [{bitstr}] | {bpt:6.1} B/tok | kv={kv_m:6.1} MiB | smi={smi_m:6.0} MiB | {tps:5.1} tok/s");
+                let edited_flag = !lbl.contains("unedited") && !lbl.contains("wht_kv4");
+                let sp_flag = lbl.contains("sparse");
+                let sal_str = if lbl.contains("random") {
+                    "random"
+                } else if lbl.contains("ikvc1") {
+                    "uniform"
+                } else if lbl.contains("wht_kv4") {
+                    "none"
+                } else {
+                    "combined"
+                };
+                rows.push(format!(
+                    "check3b_niah15,{model_label},{ds_label},{lbl},{sal_str},{edited_flag},{sp_flag},{},1,{n_orig},{hip:.2},{bpt:.1},{kv_m:.2},{smi_m:.1},{tps:.2},0.0,0.0,0.0,{pass},{n_trials},0.000,0.000",
+                    if sp_flag { c2_kv2_comb.sparse_leaders } else { 0 }
+                ));
+            }
+            append_csv(o.csv_out.as_deref(), csv_header, &rows);
+            rows.clear();
+        }
     }
 }
 
@@ -3088,5 +4051,37 @@ mod tests {
         let bin = c2.encode_binary();
         let dec = Ikvc2Cartridge::decode_binary(&bin).expect("decode pca64");
         assert_eq!(dec.proj_k.as_ref().unwrap().len(), pk.len());
+    }
+
+    #[test]
+    fn test_heldout_manifest_and_real_stitch_and_splice() {
+        let trials = load_heldout_manifest("eval/frontier1_heldout_niah_manifest.json")
+            .expect("load heldout manifest");
+        assert_eq!(trials.len(), 15);
+        let uniq_tags: std::collections::HashSet<&str> =
+            trials.iter().map(|t| t.tag.as_str()).collect();
+        assert_eq!(uniq_tags.len(), 15, "all 15 held-out tags must be unique");
+
+        let (c1, tb1) = make_synthetic_ikv(128);
+        let (c2, _tb2) = make_synthetic_ikv(128);
+        let stitched = stitch_real_ikvs(&[c1, c2], 256, "real_test").expect("stitch");
+        assert_eq!(stitched.header.n_tokens, 256);
+        assert!(stitch_real_ikvs(&[stitched], 512, "too_big").is_err());
+
+        let (base_ikv, base_tb) = make_synthetic_ikv(256);
+        let (ndl_ikv, ndl_tb) = make_synthetic_ikv(128);
+        let spec = Ikvc2Spec {
+            hi_mode: Ikvc2HiMode::Wht128Kv2,
+            hi_max_per_page: 10,
+            build_sparse_idx: true,
+            ..Default::default()
+        };
+        let base_c2 = Ikvc2Cartridge::from_ikv(&base_ikv, Some(&base_tb), None, spec).unwrap();
+        let ndl_c2 = Ikvc2Cartridge::from_ikv(&ndl_ikv, Some(&ndl_tb), None, spec).unwrap();
+        let spliced = base_c2.splice_pages(&ndl_c2, 1);
+        let mult_sum: usize = spliced.bg_mult.iter().map(|&m| m as usize).sum();
+        assert_eq!(spliced.total_hi + mult_sum, 256);
+        assert_eq!(spliced.n_pages, 2);
+        let _ = tb1;
     }
 }
