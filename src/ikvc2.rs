@@ -171,7 +171,7 @@ impl Default for Ikvc2Spec {
             bg_v_bits: 2,
             page_toks: 128,
             hi_max_per_page: 10,
-            hi_hard_max: 16,
+            hi_hard_max: 48,
             salience_mode: SalienceMode::Combined,
             build_sparse_idx: true,
             sparse_leaders: 4,
@@ -389,7 +389,11 @@ pub struct PagePartition {
 }
 
 /// Partition all `orig_toks` tokens across `n_pages` into high-salience (`hi`) and background (`bg`)
-/// streams. Guarantees `sum(hi_cnt) + sum(bg_mult) == orig_toks` identically!
+/// streams. Uses global salience budgeting (strictly `<= orig_toks * hi_max_per_page / page_toks`)
+/// with a `±2`-token induction-head & 4-tap short-conv halo around high-salience peaks in `Combined`
+/// mode so isolated verbatim spans (e.g. `CAL-7492-ALPHA` + preceding induction keys) are preserved
+/// intact while boring repeated filler pages donate their unused slots.
+/// Guarantees `sum(hi_cnt) + sum(bg_mult) == orig_toks` identically!
 pub fn partition_pages(
     orig_toks: usize,
     toks: &[u32],
@@ -413,88 +417,109 @@ pub fn partition_pages(
         vec![false; orig_toks]
     };
 
-    // Global credit pool: pages with fewer high-salience tokens donate spare budget to dense
-    // numeric/needle pages up to `hi_hard_max`, keeping global average <= `hi_max_per_page / page_toks`.
-    let mut credit_pool: usize = 0;
-    let mut pages = Vec::with_capacity(n_pages);
+    // 1. Compute base per-token salience scores across the entire sequence
+    let mut scores = vec![0.0f32; orig_toks];
+    for t in 0..orig_toks {
+        let s_val = surprisal_bits
+            .and_then(|sb| sb.get(t).copied())
+            .unwrap_or(idf[t]);
+        let g = guard_flags[t];
+        scores[t] = match spec.salience_mode {
+            // Gate lexical guard bonus on non-trivial surprisal (>= 1.0 bit) so repeated
+            // predictable filler digits (e.g. `14.2C`, `300 GB/s`, `0` with s_t ~ 0.01) do NOT
+            // crowd out genuine novel digits/constants (`749`, `2`, `ALPHA` with s_t >= 2.5)!
+            SalienceMode::Combined => {
+                if g && s_val >= 1.0 {
+                    s_val + 6.0
+                } else {
+                    s_val
+                }
+            }
+            // Pure lexical + corpus IDF rarity (zero model surprisal pass)
+            SalienceMode::Lexical => {
+                if g {
+                    idf[t] + 6.0
+                } else {
+                    idf[t] * 0.5
+                }
+            }
+            // Pure model surprisal without lexical guard
+            SalienceMode::Surprisal => s_val,
+            // Equal-budget deterministic random control
+            SalienceMode::Random => det_rand_score(t / page_toks, t),
+        };
+    }
 
+    // 2. Induction-head & 4-tap k_conv/v_conv halo expansion for Combined & Lexical modes:
+    //    Protects `[t-2, t-1]` (induction keys such as `station ALPHA is CAL-`) and `[t+1, t+2]`
+    //    (4-tap short-conv downstream smearing + trailing digits) around peak salience tokens!
+    if matches!(spec.salience_mode, SalienceMode::Combined | SalienceMode::Lexical) {
+        let base = scores.clone();
+        for t in 0..orig_toks {
+            let peak = base[t];
+            if peak >= 8.0 {
+                for delta in [-2isize, -1, 1, 2] {
+                    let nb = t as isize + delta;
+                    if nb >= 0 && (nb as usize) < orig_toks {
+                        let decay = if delta.abs() == 1 { 0.85f32 } else { 0.72f32 };
+                        let prop = peak * decay;
+                        let nbu = nb as usize;
+                        if prop > scores[nbu] {
+                            scores[nbu] = prop;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Global top-budget selection with per-page hard cap (`hi_hard_max`, default 48)
+    //    Preserves exact worst-case global VRAM budget (`<= hi_max_per_page / page_toks`).
+    let target_hi = ((orig_toks * spec.hi_max_per_page).div_ceil(page_toks)).min(orig_toks);
+    let hard_cap = spec.hi_hard_max.max(spec.hi_max_per_page);
+
+    let mut order: Vec<(f32, usize)> = scores
+        .iter()
+        .enumerate()
+        .map(|(t, &sc)| (sc, t))
+        .collect();
+    order.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut is_hi = vec![false; orig_toks];
+    let mut page_hi_cnt = vec![0usize; n_pages];
+    let mut chosen = 0usize;
+    for &(_, t) in &order {
+        if chosen >= target_hi {
+            break;
+        }
+        let p = t / page_toks;
+        if page_hi_cnt[p] >= hard_cap {
+            continue;
+        }
+        is_hi[t] = true;
+        page_hi_cnt[p] += 1;
+        chosen += 1;
+    }
+
+    // 4. Materialize per-page sorted `hi_toks` and in-order `bg_clusters` (`1..=bg_merge`)
+    let bg_m = spec.bg_merge.clamp(1, 8);
+    let mut pages = Vec::with_capacity(n_pages);
     for p in 0..n_pages {
         let p0 = p * page_toks;
         let p1 = (p0 + page_toks).min(orig_toks);
-        let plen = p1 - p0;
-
-        // Target base budget proportional to page length (exact `hi_max_per_page` on full 128-tok pages)
-        let base_budget = if plen == page_toks {
-            spec.hi_max_per_page.min(plen)
-        } else {
-            ((spec.hi_max_per_page * plen).div_ceil(page_toks)).min(plen)
-        };
-        let hard_cap = spec.hi_hard_max.max(base_budget).min(plen);
-
-        let mut scored: Vec<(f32, usize)> = Vec::with_capacity(plen);
-        let mut n_very_high = 0usize;
+        let mut hi_toks = Vec::with_capacity(page_hi_cnt[p]);
+        let mut bg_toks = Vec::with_capacity((p1 - p0).saturating_sub(page_hi_cnt[p]));
         for t in p0..p1 {
-            let s_val = surprisal_bits
-                .and_then(|sb| sb.get(t).copied())
-                .unwrap_or(idf[t]);
-            let g = guard_flags[t];
-            let score = match spec.salience_mode {
-                SalienceMode::Combined => s_val + if g { 6.0 } else { 0.0 },
-                SalienceMode::Lexical => (if g { 100.0 } else { 0.0 }) + idf[t],
-                SalienceMode::Surprisal => s_val,
-                SalienceMode::Random => det_rand_score(p, t),
-            };
-            if matches!(spec.salience_mode, SalienceMode::Combined) && score >= 14.0 {
-                n_very_high += 1;
-            }
-            scored.push((score, t));
-        }
-
-        // Sort descending by score (tie-break deterministically by token index)
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-        let k_hi = if matches!(spec.salience_mode, SalienceMode::Combined) && n_very_high > base_budget {
-            let want_extra = (n_very_high - base_budget).min(hard_cap - base_budget);
-            let take_extra = want_extra.min(credit_pool);
-            credit_pool -= take_extra;
-            base_budget + take_extra
-        } else {
-            // Donate up to 2 unused slots on very low-entropy pages so dense needle pages can overflow
-            if matches!(spec.salience_mode, SalienceMode::Combined) && base_budget >= 2 {
-                let low_cnt = scored
-                    .iter()
-                    .take(base_budget)
-                    .filter(|&&(sc, _)| sc < 4.5)
-                    .count();
-                let donate = low_cnt.min(2).min(base_budget);
-                credit_pool = (credit_pool + donate).min(64);
-                base_budget - donate
+            if is_hi[t] {
+                hi_toks.push(t);
             } else {
-                base_budget
-            }
-        };
-
-        let mut is_hi = vec![false; plen];
-        let mut hi_toks = Vec::with_capacity(k_hi);
-        for &(_, t) in scored.iter().take(k_hi) {
-            is_hi[t - p0] = true;
-            hi_toks.push(t);
-        }
-        hi_toks.sort_unstable();
-
-        // Group remaining background tokens in chronological order into clusters of size `1..=bg_merge`
-        let bg_m = spec.bg_merge.clamp(1, 8);
-        let mut bg_toks = Vec::with_capacity(plen - hi_toks.len());
-        for off in 0..plen {
-            if !is_hi[off] {
-                bg_toks.push(p0 + off);
+                bg_toks.push(t);
             }
         }
         let mut bg_clusters = Vec::with_capacity(bg_toks.len().div_ceil(bg_m));
         for chunk in bg_toks.chunks(bg_m) {
             bg_clusters.push(chunk.to_vec());
         }
-
         pages.push(PagePartition {
             hi_toks,
             bg_clusters,
@@ -831,20 +856,13 @@ impl Ikvc2Cartridge {
                 let k_stream_off = ((s * 2) * NKV + g) * orig_toks * rb;
                 let v_stream_off = ((s * 2 + 1) * NKV + g) * orig_toks * rb;
 
-                // Optional PCA basis fitted primarily on high-salience tokens (falling back to all if sparse)
+                // Optional PCA basis fitted over strided corpus sample (well-conditioned 128x128 covariance)
                 if use_pca {
                     let mut cov_k = [[0.0f64; HD]; HD];
                     let mut cov_v = [[0.0f64; HD]; HD];
                     let mut nsamp = 0usize;
-                    let use_hi_samples = total_hi >= 64;
-                    let stride = if use_hi_samples {
-                        (total_hi / 2048).max(1)
-                    } else {
-                        (orig_toks / 2048).max(1)
-                    };
-                    let n_iter = if use_hi_samples { total_hi } else { orig_toks };
-                    for idx in (0..n_iter).step_by(stride) {
-                        let t = if use_hi_samples { hi_map[idx] } else { idx };
+                    let stride = (orig_toks / 2048).max(1);
+                    for t in (0..orig_toks).step_by(stride) {
                         unpack_wht_kv4_row(
                             &cart.kv_full[k_stream_off + t * rb..k_stream_off + (t + 1) * rb],
                             &mut row_tmp,
@@ -977,8 +995,8 @@ impl Ikvc2Cartridge {
                 }
 
                 // 2. Pack & calibrate Background Merged Stream (`8:1` in-order clusters with exact `m_j`)
-                let mut orig_k_bg_ss = 0.0f64;
-                let mut orig_v_bg_ss = 0.0f64;
+                let mut avg_k_bg_ss = 0.0f64;
+                let mut avg_v_bg_ss = 0.0f64;
                 let mut hat_k_bg_ss = 0.0f64;
                 let mut hat_v_bg_ss = 0.0f64;
                 let mut k_dot_bg = 0.0f64;
@@ -995,7 +1013,6 @@ impl Ikvc2Cartridge {
                         );
                         for d in 0..HD {
                             k_avg[d] += row_tmp[d];
-                            orig_k_bg_ss += (row_tmp[d] as f64) * (row_tmp[d] as f64);
                         }
                         unpack_wht_kv4_row(
                             &cart.kv_full[v_stream_off + t * rb..v_stream_off + (t + 1) * rb],
@@ -1003,13 +1020,14 @@ impl Ikvc2Cartridge {
                         );
                         for d in 0..HD {
                             v_avg[d] += row_tmp[d];
-                            orig_v_bg_ss += (row_tmp[d] as f64) * (row_tmp[d] as f64);
                         }
                     }
                     let inv_c = 1.0 / cnt;
                     for d in 0..HD {
                         k_avg[d] *= inv_c;
                         v_avg[d] *= inv_c;
+                        avg_k_bg_ss += (k_avg[d] as f64) * (k_avg[d] as f64) * (cnt as f64);
+                        avg_v_bg_ss += (v_avg[d] as f64) * (v_avg[d] as f64) * (cnt as f64);
                     }
                     let kw_off = (stream * total_bg + bi) * bg_k_words;
                     let vw_off = (stream * total_bg + bi) * bg_v_words;
@@ -1064,7 +1082,11 @@ impl Ikvc2Cartridge {
                     )
                 };
 
-                // (B) `edits_bg`: `8:1` background merged stream (`log_merge = 1.0` enables exact runtime `logf(bg_mult[bi])`!)
+                // (B) `edits_bg`: `8:1` background merged stream
+                //     Calibrate against quantization attenuation (`hat / avg`) rather than temporal-merge
+                //     variance cancellation so `bg` clusters share the exact same logit temperature as
+                //     unmerged `hi` keys (preventing `bg` from drowning out sharp `hi` needle matches!),
+                //     while `log_merge = 1.0` applies exact `+ln(m_j)` multiplicity mass!
                 let (rho_k_bg, rho_v_bg, ed_bg) = if total_bg == 0 {
                     (
                         1.0,
@@ -1077,12 +1099,12 @@ impl Ikvc2Cartridge {
                         },
                     )
                 } else {
-                    let rk = (hat_k_bg_ss / orig_k_bg_ss.max(1e-12)).clamp(0.05, 1.0);
-                    let rv = (hat_v_bg_ss / orig_v_bg_ss.max(1e-12)).clamp(0.05, 1.0);
+                    let rk = (hat_k_bg_ss / avg_k_bg_ss.max(1e-12)).clamp(0.05, 1.0);
+                    let rv = (hat_v_bg_ss / avg_v_bg_ss.max(1e-12)).clamp(0.05, 1.0);
                     let q_sc = ((1.0 / rk.sqrt()) as f32).powf(spec.q_damp).clamp(1.0, 2.25);
                     let mmse_v = (v_dot_bg / hat_v_bg_ss.max(1e-12)).clamp(0.8, 1.5) as f32;
                     let v_gn = (mmse_v * ((1.0 / rv.sqrt()) as f32).powf(0.35)).clamp(1.0, 1.75);
-                    let dist_k = (1.0 - (k_dot_bg / orig_k_bg_ss.max(1e-12)).clamp(0.0, 1.0)) as f32;
+                    let dist_k = (1.0 - (k_dot_bg / avg_k_bg_ss.max(1e-12)).clamp(0.0, 1.0)) as f32;
                     (
                         rk,
                         rv,
@@ -2120,6 +2142,7 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
 
         // 1. WHT-KV4 baseline
         eng.reset();
+        eng.reserve(hay_len + 512, true);
         eng.mount_ikv_at(0, &niah_cart, 0, hay_len, true).expect("mount niah base");
         let base_kv = eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0;
         let base_smi = query_nvidia_smi_vram_mib();
@@ -2331,6 +2354,7 @@ pub fn cmd_bench_ikvc2(o: &Ikvc2CliOpts) {
 
         // WHT-KV4 baseline
         eng.reset();
+        eng.reserve(n_orig + 512, true);
         eng.mount_ikv_at(0, &cart, 0, n_orig, true).expect("mount base .ikv");
         let base_kv = eng.active_kv_and_index_vram_bytes() as f64 / 1_048_576.0;
         let base_smi = query_nvidia_smi_vram_mib();
