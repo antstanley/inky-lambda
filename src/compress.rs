@@ -2772,6 +2772,9 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
     let header = "model,cartridge,mode,edited,orig_toks,merge_factor,rank,k_bits,v_bits,global_b_per_tok,comp_vs_kv4,comp_vs_fp16,kv_vram_mib,nvidia_smi_mib,tok_per_s,mean_kl_nats,top1_agree_pct,qa_pass,qa_total,k_retention,v_retention,mean_q_scale,mean_v_gain";
     let mut csv_rows: Vec<String> = Vec::new();
 
+    let niah_only = o.ikvc_preset.eq_ignore_ascii_case("niah-only");
+
+    if !niah_only {
     // 1. Exact WHT-KV4 Baseline
     eng.reset();
     let n_orig = cart.header.n_tokens as usize;
@@ -2888,19 +2891,34 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
         }
         eng.clear_ikvc();
     }
+    } // end if !niah_only
 
-    // 3. Live NIAH Needle-in-a-Haystack over Direct Compressed `.ikvc` (Unedited vs Edited!)
+    // 3. Live 5-Depth Multi-Needle NIAH over Direct Compressed `.ikvc` (Unedited vs Edited!)
+    //    Uses benign scientific sensor calibration tags (zero safety-refusal triggers) and proper
+    //    single-turn chat framing so exact WHT-KV4 achieves clean baseline recall.
     {
-        let needle = "POTATO-KEY-7492-OMEGA";
-        let mut hay = String::new();
+        let needles: [(&str, &str, usize); 5] = [
+            ("ALPHA",   "CAL-7492-ALPHA",   24),
+            ("BRAVO",   "CAL-3819-BRAVO",   72),
+            ("CHARLIE", "CAL-9054-CHARLIE", 120),
+            ("DELTA",   "CAL-6127-DELTA",   168),
+            ("ECHO",    "CAL-4583-ECHO",    216),
+        ];
+        let mut hay = String::from(
+            "<|message_system|><|content_text|>Thinking effort level: 0<|end_message|><|message_user|><|content_text|>Below is a telemetry log containing five station calibration reports. Read them carefully.\n\n",
+        );
         let filler = "Telemetry log entry: subsystem nominal, thermal margin 14.2C, memory bandwidth 300 GB/s, cache line aligned, retry count 0.\n";
         for i in 0..240 {
-            if i == 84 {
-                hay.push_str(&format!("\nCRITICAL PASSKEY RECORD: The secret potato verification key is {needle}. Remember this exact string.\n\n"));
+            for &(st, code, pos) in &needles {
+                if i == pos {
+                    hay.push_str(&format!(
+                        "\nSENSOR CALIBRATION REPORT: The calibration tag for station {st} is {code}.\n\n"
+                    ));
+                }
             }
             hay.push_str(&format!("[tick {i:04}] {filler}"));
         }
-        let hay_toks = tk.encode(&hay, false);
+        let hay_toks = tk.encode(&hay, true);
         let hay_len = hay_toks.len();
         eng.reset();
         eng.reserve(hay_len + 512, true);
@@ -2913,43 +2931,88 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
             p += t;
         }
         eng.gpu.sync();
-        let niah_cart = eng.extract_ikv(0, hay_len, &hay_toks, 0, 0x7492_0001, "niah_haystack".into());
-        let niah_q = format_q("What is the exact secret potato verification key from the CRITICAL PASSKEY RECORD? Reply with ONLY the key string.");
+        let niah_cart = eng.extract_ikv(0, hay_len, &hay_toks, 0, 0x7492_0005, "niah5_haystack".into());
+        let niah_qs: Vec<Vec<u32>> = needles
+            .iter()
+            .map(|&(st, _, _)| {
+                tk.encode(
+                    &format!(
+                        "\n\nQuestion: What is the exact calibration tag for station {st} from the SENSOR CALIBRATION REPORT above? Reply with only the tag.<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>The calibration tag for station {st} is "
+                    ),
+                    true,
+                )
+            })
+            .collect();
 
-        // WHT-KV4 NIAH baseline
+        // WHT-KV4 5-depth NIAH baseline
         eng.reset();
         eng.mount_ikv_at(0, &niah_cart, 0, hay_len, true).expect("mount niah base");
-        let (base_ans, base_tps, base_lg) = eval_prompt_over_mounted(&eng, &tk, hay_len, &niah_q, 24);
-        let base_hit = base_ans.contains(needle);
         let base_kv = eng.active_kv_and_index_vram_bytes() as f64 / (1 << 20) as f64;
         let base_smi = query_nvidia_smi_vram_mib();
+        let mut base_hits = 0usize;
+        let mut base_tps = 0.0f64;
+        let mut base_lgs: Vec<Vec<f32>> = Vec::with_capacity(needles.len());
+        for (ni, &(st, code, _)) in needles.iter().enumerate() {
+            eng.restore_swa_tail_from_ikv(0, hay_len, niah_cart.header.swa_len as usize, &niah_cart.kv_swa, &niah_cart.cs);
+            let (ans, tps, lg) = eval_prompt_over_mounted(&eng, &tk, hay_len, &niah_qs[ni], 20);
+            let hit = ans.contains(code);
+            if hit {
+                base_hits += 1;
+            }
+            base_tps += tps;
+            base_lgs.push(lg);
+            println!("  [NIAH5 BASE] {st}: hit={hit} -> {:?}", ans.replace('\n', " ").chars().take(48).collect::<String>());
+        }
+        base_tps /= needles.len() as f64;
         println!(
-            "\n[NIAH BASE WHT-KV4] hay={hay_len} tok | hit={base_hit} | {base_tps:.1} tok/s | ans={:?}",
-            base_ans.replace('\n', " ")
+            "\n[NIAH5 BASE WHT-KV4] hay={hay_len} tok | recall={base_hits}/5 | {base_tps:.1} tok/s"
         );
         csv_rows.push(format!(
-            "{model_label},niah_{hay_len}t,wht_kv4_niah,false,{hay_len},1,128,4,4,8704.0,1.00,3.76,{base_kv:.2},{base_smi:.1},{base_tps:.2},0.0000,100.0,{},1,1.000,1.000,1.000,1.000",
-            usize::from(base_hit)
+            "{model_label},niah5_{hay_len}t,wht_kv4_niah5,false,{hay_len},1,128,4,4,8704.0,1.00,3.76,{base_kv:.2},{base_smi:.1},{base_tps:.2},0.0000,100.0,{base_hits},5,1.000,1.000,1.000,1.000"
         ));
 
-        for preset_name in ["ikvc_2x_kv2", "ikvc_4x_kv2_m2", "ikvc_4x_kv2_r64", "ikvc_8x_kv2_m4", "ikvc_8x_kv2_r64_m2", "ikvc_16x_kv2_m8", "ikvc_15x_kv2_r64_m4"] {
+        for preset_name in ["ikvc_2x_kv2", "ikvc_4x_kv2_m2", "ikvc_4x_kv2_r64", "ikvc_5x_k2v1_m2", "ikvc_8x_kv2_m4", "ikvc_8x_kv2_r64_m2", "ikvc_16x_kv2_m8", "ikvc_15x_kv2_r64_m4"] {
             let spec = IkvcSpec::parse(preset_name).unwrap();
             let ikvc = IkvcCartridge::from_ikv(&niah_cart, spec, o.q_damp, o.sink_jensen).unwrap();
             for edited in [false, true] {
                 ikvc.mount(&eng, edited, 512).unwrap();
                 let kv_mib = eng.active_kv_and_index_vram_bytes() as f64 / (1 << 20) as f64;
                 let smi_mib = query_nvidia_smi_vram_mib();
-                let (ans, tps, lg) = eval_prompt_over_mounted(&eng, &tk, hay_len, &niah_q, 24);
-                let (kl, t1) = logit_kl_nats(&base_lg, &lg, eng.softcap);
-                let hit = ans.contains(needle);
+                let mut hits = 0usize;
+                let mut sum_kl = 0.0f64;
+                let mut t1_ok = 0usize;
+                let mut sum_tps = 0.0f64;
+                for (ni, &(st, code, _)) in needles.iter().enumerate() {
+                    eng.restore_swa_tail_from_ikv(0, hay_len, ikvc.swa_len, &ikvc.kv_swa, &ikvc.cs);
+                    let (ans, tps, lg) = eval_prompt_over_mounted(&eng, &tk, hay_len, &niah_qs[ni], 20);
+                    let (kl, t1) = logit_kl_nats(&base_lgs[ni], &lg, eng.softcap);
+                    let hit = ans.contains(code);
+                    if hit {
+                        hits += 1;
+                    }
+                    if t1 {
+                        t1_ok += 1;
+                    }
+                    sum_kl += kl;
+                    sum_tps += tps;
+                    if !hit {
+                        println!("    [NIAH5 {} ed={edited}] {st} MISS -> {:?}", spec.name, ans.replace('\n', " ").chars().take(48).collect::<String>());
+                    }
+                }
+                let mean_kl = sum_kl / needles.len() as f64;
+                let top1_pct = 100.0 * t1_ok as f64 / needles.len() as f64;
+                let mean_tps = sum_tps / needles.len() as f64;
                 println!(
-                    "  [NIAH {} edited={edited}] hit={hit} kl={kl:.4} top1={t1} ({tps:.1} tok/s) -> {:?}",
-                    spec.name,
-                    ans.replace('\n', " ").chars().take(70).collect::<String>()
+                    "  [NIAH5 {} edited={edited}] recall={hits}/5 | KL={mean_kl:.4} | top1={top1_pct:.1}% | {mean_tps:.1} tok/s",
+                    spec.name
                 );
+                let tag = if (o.q_damp - 0.65).abs() > 1e-3 || o.sink_jensen.abs() > 1e-3 {
+                    format!("{}_niah5_qd{:.2}_sj{:.2}", spec.name, o.q_damp, o.sink_jensen)
+                } else {
+                    format!("{}_niah5", spec.name)
+                };
                 csv_rows.push(format!(
-                    "{model_label},niah_{hay_len}t,{}_niah,{edited},{hay_len},{},{},{},{},{:.1},{:.2},{:.2},{kv_mib:.2},{smi_mib:.1},{tps:.2},{kl:.5},{:.1},{},1,{:.4},{:.4},{:.4},{:.4}",
-                    spec.name,
+                    "{model_label},niah5_{hay_len}t,{tag},{edited},{hay_len},{},{},{},{},{:.1},{:.2},{:.2},{kv_mib:.2},{smi_mib:.1},{mean_tps:.2},{mean_kl:.5},{top1_pct:.1},{hits},5,{:.4},{:.4},{:.4},{:.4}",
                     spec.merge_factor,
                     spec.rank,
                     spec.k_bits,
@@ -2957,8 +3020,6 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
                     spec.global_bytes_per_tok(),
                     spec.compression_vs_kv4(),
                     spec.compression_vs_fp16(),
-                    if t1 { 100.0 } else { 0.0 },
-                    usize::from(hit),
                     ikvc.mean_k_retention,
                     ikvc.mean_v_retention,
                     if edited { ikvc.mean_q_scale } else { 1.0 },
