@@ -5112,12 +5112,12 @@ impl Engine {
                 n: g.n,
                 n_part: 1,
                 rbs_g: g.rbs_g,
-                mode: if t == 1 { 4 } else { 2 },
+                mode: if t == 1 && !self.det_simt_moe.get() { 4 } else { 2 },
                 n_tok: t as u32,
                 ..Default::default()
             };
             let mb = (g.m / 16) as usize;
-            if t == 1 {
+            if t == 1 && !self.det_simt_moe.get() {
                 let sm = (self.gpu.info.sm_count as usize).max(1);
                 let gx = mb.div_ceil(2).min(sm * 3).max(1);
                 self.go(C_LMHEAD, "k_trellis_mm_head_b1", kv_ptr, &mm, (gx, 1, 1), 256);
@@ -5179,7 +5179,7 @@ impl Engine {
         }
         // For tiny t (decode t=1..3), 768-thread k_mix saturates SMs better across E=2304;
         // for batched prefill (t>=4), barrier-free single-warp analytic Gram k_mix_b shines!
-        if t < 4 {
+        if t < 4 && !self.det_simt_moe.get() {
             self.go(cls, "k_mix", self.kv_swa.borrow().ptr, &ma, (jobs.len(), t, 1), 768);
         } else {
             self.go(cls, "k_mix_b", self.kv_swa.borrow().ptr, &ma, (t.div_ceil(4), jobs.len(), 1), 128);
@@ -7301,7 +7301,9 @@ impl Engine {
             a.seg[i].tile_start = tiles;
             tiles += sg.nrows.div_ceil(4);
         }
-        let kname = if b <= 4 {
+        let kname = if self.det_simt_moe.get() {
+            "k_mv_b16"
+        } else if b <= 4 {
             "k_mv_b4"
         } else if b <= 8 {
             "k_mv_b8"

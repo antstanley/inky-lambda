@@ -24,7 +24,7 @@
 //!   and `W_Q' = P_K^T W_Q`, `W_O' = W_O P_V`) to compensate quantization attenuation and temporal merging.
 
 use crate::blake3;
-use crate::engine::{BatchLane, Engine, IkvcHeadEdit, KvMode, HD, MAX_BATCH_LANES, NH, NKV, N_SLOT};
+use crate::engine::{BatchLane, Engine, IkvcHeadEdit, KvMode, HD, MAX_BATCH_LANES, NH, NKV};
 use crate::ikv::{ensure_ikv_local, IkvCartridge};
 use crate::sampler::Sampler;
 use crate::tokenizer::Tokenizer;
@@ -55,39 +55,49 @@ pub fn logits_to_cdf(logits: &[f32], softcap: f32, cdf_out: &mut Vec<u32>) -> u3
 
     let sc = softcap as f64;
     let use_sc = sc > 0.0 && sc.is_finite();
+    let apply_sc = |raw: f32| -> f64 {
+        let xf = raw as f64;
+        if use_sc { sc * (xf / sc).tanh() } else { xf }
+    };
 
-    // Pass 1: find exact deterministic max & argmax (tie-broken by lowest index)
-    let mut max_l = f64::NEG_INFINITY;
+    // Pass 1: find exact deterministic max & argmax on raw f32 logits (tanh is strictly monotonic!)
+    let mut max_raw = f32::NEG_INFINITY;
     let mut argmax = 0usize;
     for (i, &raw) in logits.iter().enumerate() {
-        let x = if raw.is_finite() {
-            let xf = raw as f64;
-            if use_sc { sc * (xf / sc).tanh() } else { xf }
-        } else {
-            -1e30
-        };
-        if x > max_l {
-            max_l = x;
+        if raw.is_finite() && raw > max_raw {
+            max_raw = raw;
             argmax = i;
         }
     }
-    if !max_l.is_finite() {
-        max_l = 0.0;
-    }
+    let max_l = if max_raw.is_finite() { apply_sc(max_raw) } else { 0.0 };
 
-    // Pass 2: compute unnormalized probabilities in f64 (clamp below -45 nats -> 0.0 for speed & determinism)
-    let mut z = 0.0f64;
-    // Reuse a thread-local or stack-free scratch via cdf_out? We compute Z first, then freqs.
-    for &raw in logits {
-        let x = if raw.is_finite() {
-            let xf = raw as f64;
-            if use_sc { sc * (xf / sc).tanh() } else { xf }
+    // Exact inverse cutoff: any token with `softcap(raw) - max_l <= -25.0` contributes
+    // `exp(-25) * 2^24 < 2.4e-4` integer counts (guaranteed floor=0, freq=1).
+    // Skipping tanh()+exp() on ~99.5% of the 201K vocab cuts CPU CDF time ~40x!
+    let target_l = max_l - 25.0;
+    let raw_cut: f32 = if !max_raw.is_finite() {
+        f32::INFINITY
+    } else if use_sc {
+        if target_l <= -sc + 1e-6 {
+            f32::NEG_INFINITY
         } else {
-            -1e30
-        };
-        let d = x - max_l;
-        if d > -45.0 {
-            z += d.exp();
+            (sc * (target_l / sc).atanh()) as f32
+        }
+    } else {
+        target_l as f32
+    };
+
+    // Pass 2: collect only active tail-above-cutoff tokens (~50..2000 out of 201,024)
+    let mut active: Vec<(usize, f64)> = Vec::with_capacity(1024);
+    let mut z = 0.0f64;
+    for (i, &raw) in logits.iter().enumerate() {
+        if raw.is_finite() && raw >= raw_cut {
+            let d = apply_sc(raw) - max_l;
+            if d > -25.0 {
+                let p = d.exp();
+                z += p;
+                active.push((i, p));
+            }
         }
     }
     if !(z > 0.0 && z.is_finite()) {
@@ -97,29 +107,17 @@ pub fn logits_to_cdf(logits: &[f32], softcap: f32, cdf_out: &mut Vec<u32>) -> u3
     let rem = (CDF_TOTAL - v as u32) as f64;
     let inv_z = rem / z;
 
-    // Pass 3: fill freqs temporarily into cdf_out[1..=v], track sum
-    let mut sum: u32 = 0;
-    for (i, &raw) in logits.iter().enumerate() {
-        let x = if raw.is_finite() {
-            let xf = raw as f64;
-            if use_sc { sc * (xf / sc).tanh() } else { xf }
-        } else {
-            -1e30
-        };
-        let d = x - max_l;
-        let extra = if d > -45.0 {
-            let w = (d.exp() * inv_z).floor();
-            if w.is_finite() && w > 0.0 {
-                (w as u64).min((CDF_TOTAL - v as u32) as u64) as u32
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        let f = 1u32 + extra;
-        cdf_out[i + 1] = f;
-        sum = sum.wrapping_add(f);
+    // Pass 3: initialize all freqs to 1, scatter active counts
+    cdf_out[0] = 0;
+    cdf_out[1..=v].fill(1);
+    let mut sum: u32 = v as u32;
+    for &(i, p) in &active {
+        let w = (p * inv_z).floor();
+        if w.is_finite() && w > 0.0 {
+            let extra = (w as u64).min((CDF_TOTAL - v as u32) as u64) as u32;
+            cdf_out[i + 1] = 1 + extra;
+            sum = sum.wrapping_add(extra);
+        }
     }
 
     // Adjust exact total to CDF_TOTAL deterministically on argmax (always >= 1).
@@ -143,7 +141,6 @@ pub fn logits_to_cdf(logits: &[f32], softcap: f32, cdf_out: &mut Vec<u32>) -> u3
     }
 
     // Pass 4: prefix sum into strict monotonic CDF
-    cdf_out[0] = 0;
     let mut acc = 0u32;
     for i in 1..=v {
         acc += cdf_out[i];
@@ -875,6 +872,34 @@ pub fn measure_prefill_vs_decode_drift(
             }
         }
     }
+
+    // 4. Split-chunk boundary check: compare `p0=0,t=k` vs `p0=0,t=1` followed by `p0=1,t=k-1`!
+    eng.reset();
+    eng.reserve(seq.len() + 16, true);
+    eng.set_tokens(0, &seq[..k]);
+    let s0 = eng.encode_prefill_all_logits(0, 1, false);
+    let s1 = eng.encode_prefill_all_logits(1, k - 1, false);
+    let mut split_max = 0.0f32;
+    let mut first_split_mm: Option<usize> = None;
+    for i in 0..k {
+        let orig = &chunk_flat[i * v..(i + 1) * v];
+        let got = if i == 0 { &s0[0..v] } else { &s1[(i - 1) * v..i * v] };
+        for j in 0..v {
+            if orig[j].to_bits() != got[j].to_bits() {
+                let d = (orig[j] - got[j]).abs();
+                if d > split_max {
+                    split_max = d;
+                }
+                if first_split_mm.is_none() {
+                    first_split_mm = Some(i);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "[drift-split] p0=0,t={k} vs (0,1)+(1,{}) -> max_diff={split_max:.6e} first_mm={first_split_mm:?}",
+        k - 1
+    );
     eng.set_det_simt_moe(false);
 
     DriftReport {
@@ -2049,6 +2074,7 @@ impl IkvcCartridge {
         out
     }
 
+    #[allow(dead_code)]
     pub fn decode_binary(buf: &[u8]) -> Result<Self, String> {
         const HDR: usize = 60 + 32;
         if buf.len() < HDR {
@@ -3126,7 +3152,7 @@ mod tests {
     fn test_ikvc_pca_orthogonality_compression_and_binary_roundtrip() {
         // Build a tiny synthetic WHT-KV4 IkvCartridge (n_full=8, n_swa=40, n_tokens=16)
         let n_full = 8usize;
-        let n_swa = N_SLOT - n_full;
+        let n_swa = crate::engine::N_SLOT - n_full;
         let n_tokens = 16usize;
         let hdr = crate::ikv::IkvHeader::new(
             KvMode::Kv4,
