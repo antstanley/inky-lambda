@@ -87,10 +87,10 @@ inky-lambda bench-pool -m Majorana-1.gguf --wsp-patch data/wsp_patches/majorana1
 # Track 2 Phase A — ilogs-Style Lossless Compression (IZP1, BLAKE3-verified)
 inky-lambda compress   -m Majorana-1-1.5bpw.gguf -f doc.md -o doc.izp --ikv core_curated.ikv --det-mode chunk
 inky-lambda decompress -m Majorana-1-1.5bpw.gguf -f doc.izp -o doc.restored.md --ikv core_curated.ikv --spec-unzip --draft-k 32
-inky-lambda bench-compress -m Majorana-1-1.5bpw.gguf --csv-out out.csv
+inky-lambda bench-compress -m Majorana-1-1.5bpw.gguf -f doc.md --csv-out out.csv
 
 # Track 2 Phase B — Direct-Compressed Potato-KV (.ikvc + k_attn_ikvc + Zero-SGD Head Edit)
-inky-lambda pack-ikvc  -f codebase_25k_prefix.ikv -o codebase_8x.ikvc --ikvc-preset 8x
+inky-lambda pack-ikvc  --ikv codebase_25k_prefix.ikv -o codebase_8x.ikvc --ikvc-preset 8x
 inky-lambda bench-ikvc -m Majorana-1-1.5bpw.gguf --ikv codebase_25k_prefix.ikv --niah-toks 1048576 --q-damp 0.65
 
 # Track 3 — Loop Pruning/Healing & Split-Stream Lossless .ikvz Storage
