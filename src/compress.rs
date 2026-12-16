@@ -2345,9 +2345,14 @@ pub fn eval_prompt_over_mounted(
     let mut gen = Vec::with_capacity(max_new);
     gen.push(cur);
 
+    let end_msg = tk
+        .encode("<|end_message|>", true)
+        .into_iter()
+        .next()
+        .unwrap_or(tk.eos);
     let t_dec = Instant::now();
     for _ in 1..max_new {
-        if cur == tk.eos {
+        if cur == tk.eos || cur == end_msg {
             break;
         }
         eng.set_tokens(pos, &[cur]);
@@ -2937,7 +2942,7 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
             .map(|&(st, _, _)| {
                 tk.encode(
                     &format!(
-                        "\n\nQuestion: What is the exact calibration tag for station {st} from the SENSOR CALIBRATION REPORT above? Reply with only the tag.<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>The calibration tag for station {st} is "
+                        "\n\nQuestion: What is the exact calibration tag for station {st} from the SENSOR CALIBRATION REPORT above? Reply with ONLY the tag (e.g. CAL-0000-NAME).<|end_message|><|message_assistant|><|content_thought|><|end_content|><|content_text|>"
                     ),
                     true,
                 )
@@ -2954,21 +2959,21 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
         let mut base_lgs: Vec<Vec<f32>> = Vec::with_capacity(needles.len());
         for (ni, &(st, code, _)) in needles.iter().enumerate() {
             eng.restore_swa_tail_from_ikv(0, hay_len, niah_cart.header.swa_len as usize, &niah_cart.kv_swa, &niah_cart.cs);
-            let (ans, tps, lg) = eval_prompt_over_mounted(&eng, &tk, hay_len, &niah_qs[ni], 20);
+            let (ans, tps, lg) = eval_prompt_over_mounted(&eng, &tk, hay_len, &niah_qs[ni], 48);
             let hit = ans.contains(code);
             if hit {
                 base_hits += 1;
             }
             base_tps += tps;
             base_lgs.push(lg);
-            println!("  [NIAH5 BASE] {st}: hit={hit} -> {:?}", ans.replace('\n', " ").chars().take(48).collect::<String>());
+            println!("  [NIAH5 BASE] {st}: hit={hit} -> {:?}", ans.replace('\n', " ").chars().take(64).collect::<String>());
         }
         base_tps /= needles.len() as f64;
         println!(
             "\n[NIAH5 BASE WHT-KV4] hay={hay_len} tok | recall={base_hits}/5 | {base_tps:.1} tok/s"
         );
         csv_rows.push(format!(
-            "{model_label},niah5_{hay_len}t,wht_kv4_niah5,false,{hay_len},1,128,4,4,8704.0,1.00,3.76,{base_kv:.2},{base_smi:.1},{base_tps:.2},0.0000,100.0,{base_hits},5,1.000,1.000,1.000,1.000"
+            "{model_label},niah5c_{hay_len}t,wht_kv4_niah5c,false,{hay_len},1,128,4,4,8704.0,1.00,3.76,{base_kv:.2},{base_smi:.1},{base_tps:.2},0.0000,100.0,{base_hits},5,1.000,1.000,1.000,1.000"
         ));
 
         for preset_name in ["ikvc_2x_kv2", "ikvc_4x_kv2_m2", "ikvc_4x_kv2_r64", "ikvc_5x_k2v1_m2", "ikvc_8x_kv2_m4", "ikvc_8x_kv2_r64_m2", "ikvc_16x_kv2_m8", "ikvc_15x_kv2_r64_m4"] {
@@ -2984,7 +2989,7 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
                 let mut sum_tps = 0.0f64;
                 for (ni, &(st, code, _)) in needles.iter().enumerate() {
                     eng.restore_swa_tail_from_ikv(0, hay_len, ikvc.swa_len, &ikvc.kv_swa, &ikvc.cs);
-                    let (ans, tps, lg) = eval_prompt_over_mounted(&eng, &tk, hay_len, &niah_qs[ni], 20);
+                    let (ans, tps, lg) = eval_prompt_over_mounted(&eng, &tk, hay_len, &niah_qs[ni], 48);
                     let (kl, t1) = logit_kl_nats(&base_lgs[ni], &lg, eng.softcap);
                     let hit = ans.contains(code);
                     if hit {
@@ -2996,7 +3001,7 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
                     sum_kl += kl;
                     sum_tps += tps;
                     if !hit {
-                        println!("    [NIAH5 {} ed={edited}] {st} MISS -> {:?}", spec.name, ans.replace('\n', " ").chars().take(48).collect::<String>());
+                        println!("    [NIAH5 {} ed={edited}] {st} MISS -> {:?}", spec.name, ans.replace('\n', " ").chars().take(64).collect::<String>());
                     }
                 }
                 let mean_kl = sum_kl / needles.len() as f64;
@@ -3007,12 +3012,12 @@ pub fn cmd_bench_ikvc(o: &CompressCliOpts) {
                     spec.name
                 );
                 let tag = if (o.q_damp - 0.65).abs() > 1e-3 || o.sink_jensen.abs() > 1e-3 {
-                    format!("{}_niah5_qd{:.2}_sj{:.2}", spec.name, o.q_damp, o.sink_jensen)
+                    format!("{}_niah5c_qd{:.2}_sj{:.2}", spec.name, o.q_damp, o.sink_jensen)
                 } else {
-                    format!("{}_niah5", spec.name)
+                    format!("{}_niah5c", spec.name)
                 };
                 csv_rows.push(format!(
-                    "{model_label},niah5_{hay_len}t,{tag},{edited},{hay_len},{},{},{},{},{:.1},{:.2},{:.2},{kv_mib:.2},{smi_mib:.1},{mean_tps:.2},{mean_kl:.5},{top1_pct:.1},{hits},5,{:.4},{:.4},{:.4},{:.4}",
+                    "{model_label},niah5c_{hay_len}t,{tag},{edited},{hay_len},{},{},{},{},{:.1},{:.2},{:.2},{kv_mib:.2},{smi_mib:.1},{mean_tps:.2},{mean_kl:.5},{top1_pct:.1},{hits},5,{:.4},{:.4},{:.4},{:.4}",
                     spec.merge_factor,
                     spec.rank,
                     spec.k_bits,
