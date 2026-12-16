@@ -39,6 +39,63 @@ Thinking Machines' **`Inkling 2 Mini`** (`inkling2_loop`, `26.07B` total / `~3.4
 
 ---
 
-## 3. Experimental Log (Updated Incrementally)
+## 3. Regime 1 — Reading `inkling2_loop` & `Majorana-1` Weight Space (`wsp-inspect`)
 
-*(Pending AWS Spot GPU launch and Regime 1 inspection — entries appended after every milestone.)*
+We ran `wsp-inspect` on `Inkling-2-Mini-Q4_K_M.gguf` (`16.28 GiB`, `704` tensors) and `Majorana-1.gguf` (`5.32 GiB`, `1,674` tensors) with `--compare` to produce the full 502-tensor cross-quant profile ([`data/wsp_inspect_q4_vs_m1.csv`](../data/wsp_inspect_q4_vs_m1.csv)):
+
+```bash
+./target/release/inky-lambda wsp-inspect \
+  -m ~/work/models/Inkling-2-Mini-Q4_K_M.gguf \
+  --compare ~/work/models/Majorana-1.gguf \
+  --csv ~/work/results/wsp_inspect_q4_vs_m1.csv \
+  --out ~/work/results/wsp_inspect_q4_vs_m1.json
+```
+
+### 3.1 Discovery #1 (Weight-Space Forensics): `Majorana-1` QAT-Calibrated `382/502` Control Tensors While Freezing `120/502`
+
+Prior documentation ([`docs/MAJORANA_1_EXPERIMENTS.md`](MAJORANA_1_EXPERIMENTS.md)) assumed that `Majorana-1`'s small `F32`/`BF16` control tensors were bit-identical to `Inkling-2-Mini-Q4_K_M`. Direct weight-space inspection **disproved that assumption** and reverse-engineered Syzygy Research's exact post-quantization recovery recipe:
+
+- **Control plane footprint:** `478` `F32` tensors in `Q4_K_M` (`140.69 MiB` in `F32` on disk, packed to `~75.7 MiB` in `Pb` after `BF16` conversion of loop controllers/routers) plus `24` `attn_sink_proj.weight` matrices (`Q4_K` in `Q4_K_M`, promoted to `BF16` `2.5 MiB` in `Majorana-1`) = **`502` shared control tensors (`38,208,000` elements = `0.1466%` of `26.07B` parameters)**.
+- **Exact `120/502` FROZEN tensors (`rel_l2 = 0.000000`, bit-for-bit identical):**
+  - `attn_k_conv.weight` (`24/24`), `attn_v_conv.weight` (`24/24`), `attn_post_conv.weight` (`24/24`), `ffn_post_conv.weight` (`24/24`), and `exp_probs_b.bias` (`24/24`).
+- **Exact `382/502` CALIBRATED tensors (`0.83%–8.12%` relative L2 shift):**
+
+| Control Tensor Class | Count | Exact | `Q4_K_M` Avg RMS | `M1 / Q4` RMS Ratio (Min..Max) | Avg `rel_L2` | Avg Cosine | Mechanistic Interpretation |
+| :--- | :---: | :---: | ---: | :---: | ---: | ---: | :--- |
+| `attn_k/v/post_conv`, `ffn_post_conv`, `exp_probs_b` | `120` | `120` | `0.055–2.723` | `1.00000` (exact) | `0.00000` | `1.0000000` | Frozen during Majorana-1 QAT/calibration |
+| `attn_sink_proj.weight` (`Q4_K` vs `BF16`) | `24` | `0` | `0.02083` | `1.00011` (`0.9994–1.0007`) | **`0.07354`** | `0.9972903` | `Q4_K` quantization noise + `BF16` promotion in `M1` |
+| `loop_{q,k,v,ffn}_ctrl_{down,gain,forget}` | `144` | `0` | `0.015–0.138` | `0.9994–1.0000` | **`0.0352–0.0380`** | `0.99928–0.99938` | **Largest F32/BF16 drift (`3.5%–4.0%`)** — loop gating retuned to compensate trellis error |
+| `loop_msg_query.weight` | `12` | `0` | `0.69932` | `0.99982` (`0.9984–1.0014`) | `0.02689` | `0.9995930` | Cross-pass message routing (`blk.8` peaks at `4.05%`) |
+| `output_res_query.weight` | `1` | `0` | `0.37778` | `1.00347` | `0.03056` | `0.9995410` | Final depth-residual mix retuned |
+| `ffn_gate_inp.weight` (MoE router) | `24` | `0` | `0.02083` | `1.00104` (`1.0003–1.0028`) | `0.02345` | `0.9997087` | Router logits mildly sharpened (`+0.10%` RMS) |
+| `ffn_norm.weight` | `24` | `0` | `1.13778` | **`1.00972`** (`1.0025–1.0243`) | `0.02165` | `0.9998166` | **Systematically boosted in 24/24 blocks (`+0.97%` avg, `+2.43%` at `blk.23`)** to offset `1.18 bpw` VHASH MoE attenuation |
+| `attn_res_query.weight` / `ffn_res_query.weight` | `47` | `0` | `0.395 / 0.367` | `0.99973 / 0.99976` | `0.0200 / 0.0219` | `0.99975–0.99979` | Depth-residual mixing retuned across passes |
+| `attn_q_clip.weight` / `attn_rel_clip.weight` | `48` | `0` | `1.242 / 1.653` | `0.99981 / 1.00041` | `0.0184 / 0.0172` | `0.99983–0.99985` | Per-head query & relative-bias clips (`blk.23 q_clip` `-0.27%`) |
+| `attn_q_inp_norm.weight` (Global-NoPE only) | `4` | `0` | `1.08445` | **`0.99828`** (`0.9967–0.9996`) | `0.01672` | `0.9998612` | **Shrunk in 4/4 Global-NoPE blocks** (`blk.5 -0.27%`, `blk.23 -0.33%`) |
+| `attn_k_inp_norm` / `attn_v_inp_norm` (Global-NoPE) | `8` | `0` | `1.202 / 1.027` | `0.99969 / 1.00022` | `0.0168 / 0.0184` | `0.99983–0.99986` | Global-NoPE key/value pre-norms |
+| `output_norm.weight` / `token_embd_norm.weight` | `2` | `0` | `5.591 / 0.902` | **`1.00545 / 1.00208`** | `0.0146 / 0.0192` | `0.99982–0.99991` | Embedding & LM-head gain boosted (`+0.55%` output) |
+| `attn_rel_bias.weight` | `24` | `0` | `0.29451` | `0.99998` | `0.00829` | `0.9999656` | Smallest non-zero calibration drift (`0.83%`) |
+
+- **Trellis bitwidth allocation in `Majorana-1` (true effective `bpw`):**
+  - **All attention projections (`attn_q`, `attn_k`, `attn_v`, `attn_gate`, `attn_output`, `attn_rel`, `attn_k_conv_proj`, `attn_v_conv_proj`)** are kept at **`4.000 bpw`** (`trellis_scale = 1/sqrt(d_in)` = `0.02083` for `d_in=2304`, `0.01804` for `d_in=3072`), while **`trellis_io_scale`** shows subtle downward attenuation on coda Global-NoPE (`blk.23.attn_q io_rms = 0.9921`, `blk.23.attn_output io_rms = 0.9899`).
+  - **MoE FFN experts (`128` experts × `24` blocks)** absorb the aggressive sub-2-bit compression via 4-weight vector-trellis (`TR_KIND_VHASH`): **`1.175 bpw`** mean on `ffn_gate_up_exps` and **`1.192 bpw`** mean on `ffn_down_exps`.
+
+### 3.2 Discovery #2: Structural Signatures of `inkling2_loop` (NoPE vs SWA, GQA Asymmetry & Loop Roles)
+
+1. **Muon/Spectral Normalization Invariant:** Every linear projection (`attn_sink_proj`, `ffn_gate_inp`, trellis `scale`) has exact row L2 norm `1.0000` (`RMS = 1/sqrt(2304) = 0.020833`). Consequently, **`attn_q_clip` and `attn_rel_clip` carry the entire per-head gain structure** of the model!
+2. **Global-NoPE Amplification & `blk.11` Dominance:**
+   - Global-NoPE blocks (`blk.5, 11, 17, 23`) have **`1.37×` higher `q_clip` RMS** (`1.599` vs `1.171` for SWA) and **`1.61×` higher `rel_clip` RMS** (`2.23` vs `1.52`).
+   - **`blk.11` (the exact `Basin4` leader!) has the highest `q_clip` RMS in the entire 24-block network (`1.9625`)**, with 9 of 24 heads exceeding `2.10` RMS (peaking at `g6.h0 = 2.749`, `g2.h1 = 2.695`, `g1.h0 = 2.675`, `g3.h0 = 2.561`)!
+3. **Extreme Within-GQA-Group `q_clip` Asymmetry (Up to `5.74×` Spread):**
+   - Within a single 3-head GQA group sharing 1 KV head, `q_clip` RMS spans up to **`5.74×`** (`blk.5 g0: 0.355 / 2.040 / 0.826`), **`5.21×`** (`blk.17 g7: 2.232 / 0.428 / 1.355`), **`3.22×`** (`blk.23 g0`), and **`2.55×`** (`blk.11 g3: 2.565 / 2.481 / 1.006`).
+   - Because `k_score_pages_wht2` takes `max_{h ∈ {0,1,2}} (q_h · k - sink_h)`, the high-`q_clip` heads in each GQA group dominate sparse page selection!
+4. **Looped-Core Functional Polarity (`blk.6..17`):**
+   - `loop_msg_query` RMS peaks at the middle of the loop (`blk.11 = 0.814`, `blk.12 = 1.018`, `blk.13 = 1.080`, `blk.14 = 0.892`) vs loop entry (`blk.7 = 0.428`, `blk.8 = 0.438`).
+   - **`blk.11` (first looped NoPE)** is a **query accumulator** (`q_gain / q_forget = 1.428`, `k_gain / k_forget = 1.877`), whereas **`blk.17` (second looped NoPE)** is a **query reset / FFN accumulator** (`q_gain / q_forget = 0.834`, `v_gain / v_forget = 0.829`, `f_gain / f_forget = 1.384` — the *only* looped block where FFN gain exceeds forget).
+
+---
+
+## 4. Regime 3A — Zero-SGD Cross-Quant `.ikv` Calibration (`Majorana-1` + `Q4_K_M` `.ikv`)
+
+*(Live NVIDIA L4 `g6.2xlarge` baseline runs in progress — results appended immediately on completion.)*
+

@@ -267,6 +267,7 @@ pub struct TensorStats {
     pub kurtosis_excess: f64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DiffStats {
     pub name: String,
@@ -512,8 +513,11 @@ fn read_trellis_profile(g: &Gguf, base: &str, sfx: &str) -> Option<TrellisMatrix
     let mut max_bits = i32::MIN;
     let mut n_mat = 0usize;
     for chunk in desc_bytes.chunks_exact(32) {
+        let kind = i32::from_le_bytes(chunk[0..4].try_into().unwrap());
         let bits = i32::from_le_bytes(chunk[4..8].try_into().unwrap());
-        sum_bits += bits as f64;
+        // TR_KIND_VHASH (3) packs 4 weights per `bits`-bit vector-trellis code => bpw = bits / 4.0.
+        let bpw = if kind == 3 { bits as f64 / 4.0 } else { bits as f64 };
+        sum_bits += bpw;
         if bits < min_bits {
             min_bits = bits;
         }
