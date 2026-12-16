@@ -1,0 +1,26 @@
+{
+  "name": "majorana1_nope_coda_comp",
+  "description": "Zero-SGD analytic compensation of Regime 1 measured Majorana-1 Global-NoPE attenuation (0.000071% params): restores Global-NoPE attn_q_inp_norm (+0.3%), blk.23 attn_q/attn_output trellis_scale (+0.8%/+1.0%), and Global-NoPE ffn_norm (-1.0%)",
+  "ops": [
+    {
+      "tensor": "blk.global.attn_q_inp_norm.weight",
+      "op": "scale",
+      "value": 1.003
+    },
+    {
+      "tensor": "blk.23.attn_q.trellis_scale",
+      "op": "scale",
+      "value": 1.008
+    },
+    {
+      "tensor": "blk.23.attn_output.trellis_scale",
+      "op": "scale",
+      "value": 1.010
+    },
+    {
+      "tensor": "blk.global.ffn_norm.weight",
+      "op": "scale",
+      "value": 0.990
+    }
+  ]
+}

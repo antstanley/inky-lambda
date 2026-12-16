@@ -1,0 +1,16 @@
+{
+  "name": "b11_loop_q_boost",
+  "description": "Amplify blk.11 Pass-2 query refinement controller (loop_q_ctrl_gain x1.30, loop_q_ctrl_forget x0.80 = 294,912 params = 0.001131%)",
+  "ops": [
+    {
+      "tensor": "blk.11.loop_q_ctrl_gain.weight",
+      "op": "scale",
+      "value": 1.30
+    },
+    {
+      "tensor": "blk.11.loop_q_ctrl_forget.weight",
+      "op": "scale",
+      "value": 0.80
+    }
+  ]
+}

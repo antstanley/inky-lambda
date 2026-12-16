@@ -1,0 +1,11 @@
+{
+  "name": "b11_sink_boost_125",
+  "description": "Raise Basin4 leader blk.11 attn_sink_proj by 1.25x to suppress background distractors in L11p2 Top-64 scoring",
+  "ops": [
+    {
+      "tensor": "blk.11.attn_sink_proj.weight",
+      "op": "scale",
+      "value": 1.25
+    }
+  ]
+}

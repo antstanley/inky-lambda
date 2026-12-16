@@ -1,0 +1,24 @@
+{
+  "name": "majorana1_q4_nope_qcontrol_sink",
+  "description": "Zero-SGD cross-quant control-plane transplant (0.000931% params): copies Q4_K_M Global-NoPE attn_q_clip + attn_q_inp_norm + attn_sink_proj into Majorana-1; achieves highest Complex-30 warm slab hit (84.92%, -4.2% fault DMA) and lifts C10 slab hit 80.3%->85.1% (PASS)",
+  "ops": [
+    {
+      "tensor": "blk.global.attn_q_clip.weight",
+      "op": "blend_gguf",
+      "source_gguf": "./Inkling-2-Mini-Q4_K_M.gguf",
+      "alpha": 1.0
+    },
+    {
+      "tensor": "blk.global.attn_q_inp_norm.weight",
+      "op": "blend_gguf",
+      "source_gguf": "./Inkling-2-Mini-Q4_K_M.gguf",
+      "alpha": 1.0
+    },
+    {
+      "tensor": "blk.global.attn_sink_proj.weight",
+      "op": "blend_gguf",
+      "source_gguf": "./Inkling-2-Mini-Q4_K_M.gguf",
+      "alpha": 1.0
+    }
+  ]
+}

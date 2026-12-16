@@ -14,6 +14,7 @@ mod sampler;
 mod session;
 mod tokenizer;
 mod unicode_tables;
+mod wsp;
 
 use cartridge_pool::{ChunkRouter, CorpusManifest, RamCartridgePool, RouteDecision};
 use cuda::{Event, Gpu};
@@ -50,6 +51,7 @@ commands:
   bench-router      CPU-only routing & ablation benchmark (no GPU needed; supports --route-explain)
   bench-pool        benchmark chunked .ikv CPU-RAM pool, routing & direct-DMA VRAM hot-load
   serve-pool        HTTP server (/v1/chat/completions, /pool/stats) with RAM-cached chunk hot-load
+  wsp-inspect       CPU-only Regime 1 weight-space inspector (--compare GGUF, --out JSON, --csv CSV)
   debug             dump intermediate layer tensors for numerical bring-up
 
 options:
@@ -108,6 +110,9 @@ options:
   --top-chunks N          max dynamic non-pinned chunks routed per query (default 2)
   --loopcd OMEGA          enable LoopCD contrastive decoding (pass-3 vs pass-1, e.g. 0.5)
   --loopcd-adaptive       scale LoopCD omega dynamically by output entropy
+  --wsp-patch PATH        apply zero-SGD sparse weight-space JSON patch during VRAM load
+  --compare PATH          second GGUF for cross-quant comparison in wsp-inspect
+  --csv PATH              CSV output path for wsp-inspect
   --hide-thinking         suppress reasoning stream output
   --raw                   skip chat template and emit raw special tokens";
 
@@ -154,6 +159,9 @@ struct Opts {
     host_paged: bool,
     slab_pages: usize,
     far_v_u3: bool,
+    wsp_patch: Option<String>,
+    wsp_compare: Option<String>,
+    wsp_csv: Option<String>,
 }
 
 fn parse() -> (String, Opts) {
@@ -202,6 +210,9 @@ fn parse() -> (String, Opts) {
         host_paged: false,
         slab_pages: 256,
         far_v_u3: false,
+        wsp_patch: None,
+        wsp_compare: None,
+        wsp_csv: None,
     };
     while let Some(a) = args.next() {
         let mut v = || {
@@ -334,6 +345,13 @@ fn parse() -> (String, Opts) {
                     o.loopcd.omega = 0.5;
                 }
             }
+            "--wsp-patch" => {
+                let p = v();
+                engine::set_wsp_patch_path(Some(p.clone()));
+                o.wsp_patch = Some(p);
+            }
+            "--compare" => o.wsp_compare = Some(v()),
+            "--csv" => o.wsp_csv = Some(v()),
             "--effort" => {
                 let raw = v();
                 if parse_effort(&raw).is_none() {
@@ -2568,6 +2586,17 @@ fn main() {
         "bench-router" => bench_router(&o),
         "bench-pool" => bench_pool(&o),
         "serve-pool" => serve_pool(&o),
+        "wsp-inspect" => {
+            if let Err(e) = wsp::run_wsp_inspect(
+                &o.model,
+                o.wsp_compare.as_deref(),
+                o.out_path.as_deref(),
+                o.wsp_csv.as_deref(),
+            ) {
+                eprintln!("wsp-inspect error: {e}");
+                std::process::exit(1);
+            }
+        }
         "help" | "-h" | "--help" => println!("{USAGE}"),
         other => {
             eprintln!("unknown command: {other}\n\n{USAGE}");

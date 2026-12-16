@@ -1,0 +1,8 @@
+{
+  "name": "b11_tau_sharpen_140",
+  "description": "Sharpen Global-NoPE log_alpha 0.10 -> 0.14 (1 scalar) to increase selectivity under 725.3K k=4 distractor crowding",
+  "scalars": {
+    "log_alpha": 0.14
+  },
+  "ops": []
+}

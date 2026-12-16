@@ -1,0 +1,14 @@
+{
+  "name": "b11_combo_tau070_sink125",
+  "description": "Combine the two orthogonal 6/12 Basin4 winners: log_alpha=0.070 (1 scalar) + blk.11.attn_sink_proj x1.25",
+  "scalars": {
+    "log_alpha": 0.07
+  },
+  "ops": [
+    {
+      "tensor": "blk.11.attn_sink_proj.weight",
+      "op": "scale",
+      "value": 1.25
+    }
+  ]
+}
