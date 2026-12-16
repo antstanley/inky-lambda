@@ -100,6 +100,7 @@ impl Ikvc2HiMode {
         !matches!(self, Self::Wht128Kv4)
     }
 
+    #[allow(dead_code)]
     pub fn bytes_per_stream_tok(self) -> usize {
         match self {
             Self::Pca64Kv2 => 36,
