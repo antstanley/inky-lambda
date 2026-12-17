@@ -2,7 +2,7 @@
 
 > **Document Class:** RFC-Grade Experiment & Systems Architecture Specification  
 > **Target System:** `Majorana-1S-Logs` (zero-SGD domain-pruned specialization of `Majorana-1-1.5bpw.gguf` on `inky-lambda`)  
-> **Status:** Proposed — pre-registered design and acceptance gates (no pruning benchmarks executed yet)  
+> **Status:** Proposed — pre-registered design and acceptance gates (no pruning benchmarks executed yet). **Extension:** [§5 Search-Only Variant (`Majorana-1S-Search`)](#5-extension-search-only-variant-majorana-1s-search) — pointer-mode depth truncation + deterministic normalisation (also unexecuted)  
 > **Codebase Invariants Preserved:** Zero external Rust crates (`Cargo.toml` retains `libc = "0.2"` only), zero SGD / zero gradient updates, backward compatibility with `.ikv` / `.ikvc2` cartridges, deterministic greedy execution (`3×` byte-identical), and native CUDA Graph / `WHT-KV4` / `IKVC2` / `Basin4 Sparse4L` support across `sm_75` (Tesla T4), `sm_86` (A10G), and `sm_89` (L4 / L40S).  
 > **Grounded In:** [`NEXT_FRONTIERS_ROADMAP.md`](NEXT_FRONTIERS_ROADMAP.md) · [`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md) · [`FRONTIER1_SUMMARY.md`](FRONTIER1_SUMMARY.md) · [`ADVERSARIAL_REVIEW_2026_12_16.md`](ADVERSARIAL_REVIEW_2026_12_16.md) · [`ADVERSARIAL_CHECK_1_NOISE_FLOOR.md`](ADVERSARIAL_CHECK_1_NOISE_FLOOR.md) · [`ADVERSARIAL_CHECK_2_HELD_OUT_QUERIES.md`](ADVERSARIAL_CHECK_2_HELD_OUT_QUERIES.md) · [`ADVERSARIAL_CHECK_3_REAL_LONG_CONTEXT.md`](ADVERSARIAL_CHECK_3_REAL_LONG_CONTEXT.md)
 
@@ -341,3 +341,176 @@ run_id,git_sha,gpu_name,sm_arch,arm_id,rho_keep,alloc_mode,vocab_tier,v_keep,swa
 ```
 
 *(Note: Because `niah30_bitstring` stores the exact 30-character `0`/`1` trial vector per row, every paired McNemar $p$-value and per-format breakdown can be recomputed independently from the CSV without re-running the GPU.)*
+
+---
+
+## 5. Extension: Search-Only Variant (`Majorana-1S-Search`)
+
+> **Status:** Proposed. Nothing in this section has been run. Measured figures are cited inline; everything else is labelled as a **projection** derived from the §1.2 anatomy table.
+> **Relationship to §1–§4:** The truncation arms (§5.2) need none of the §2 machinery and can run first. The vocab and expert arms (§5.4) reuse Interventions 1–2 unchanged, scoped to the kept blocks.
+
+### 5.1 Scope: What "Search" Means Here
+
+`Majorana-1S-Search` returns **pointers**, not prose. A pointer is `(chunk, page, byte span)` into the original source text. The cartridge is the index; the model is used only to score cartridge pages against a query.
+
+- **Tier 1 stays BM25.** Router v2 (`src/router_v2.rs`) already answers lexical queries in `~1–3 ms` with `0 B` of VRAM ([`ROUTER_V2_EXPERIMENTS.md` §1](ROUTER_V2_EXPERIMENTS.md#1-headline-live-l40s-results-g6e8xlarge-1674m-tokens--105-chunks)). The search variant is only worth building if it wins where BM25 loses: zero-filename, paraphrased, or multi-hop queries (the `Complex-30` class).
+- **Answer generation is optional and separate.** The two-stage arm (`S7`, §5.7) hands the top pages to the full model when prose is wanted. The search model itself never decodes.
+
+Dropping generation removes the dependency on the LM head and on every layer past the deepest attention layer used for ranking. That is the main lever. It is larger than vocabulary slicing, and unlike expert pruning it adds no approximation error.
+
+### 5.2 Depth-Causal Truncation Is Exact
+
+The engine runs blocks in a fixed order ([`src/engine.rs:6803-6853`](../src/engine.rs#L6803-L6853); the batched and prefill paths at `7959`, `8084` and `8982` have the same structure): prelude `blk.0..5`, then loop passes over `blk.6..17`, then the coda `blk.18..23`. **Pass 1 gets no loop message** (`msg = None` when `pass == 0`, [`src/engine.rs:6818`](../src/engine.rs#L6818)). So the hidden state, and therefore the K/V, of any slot depends only on slots that run before it. A model cut off after slot `s*` produces **exactly the same K, V and attention scores for every slot up to `s*`** as the full model. This covers both cartridge tokens and query tokens.
+
+Global-NoPE attention sits in `blk.5, 11, 17, 23`. Global KV planes are numbered in slot order ([`src/engine.rs:3038-3049`](../src/engine.rs#L3038-L3049)), and `.ikv` stores `kv_full` as `[n_full][2][NKV][n_tokens][row_bytes]` ([`src/ikv.rs:245`](../src/ikv.rs#L245)):
+
+| `kv_full` plane | Slot | Block / pass | Runs after | Kept by mode B (`blk.0..11`, pass 1) | Kept by mode A (`blk.0..17`, 3 passes) |
+| :-: | :-: | :--- | :--- | :-: | :-: |
+| 0 | 5 | `blk.5` (prelude) | `blk.0..4` | ✅ | ✅ |
+| 1 | 11 | `blk.11` pass 1 | prelude + `blk.6..10` p1 | ✅ (readout) | ✅ |
+| 2 | 17 | `blk.17` pass 1 | … | — | ✅ |
+| 3 | 23 | `blk.23` (coda) | all passes | — | — |
+| 4–7 | 29, 35, 41, 47 | `blk.11` / `blk.17` passes 2–3 | earlier passes | — | ✅ |
+
+Two consequences:
+
+1. **Mode B keeps a prefix of the file.** Its global planes are `{0, 1}` and its SWA planes are the first 10 of 40 (`blk.0..4, 6..10` pass 1). An existing `.ikv` can therefore be **sliced instead of repacked**. You truncate `kv_full` and `kv_swa` and rewrite the header (`n_full = 2`, `n_swa = 10`, [`src/ikv.rs:43-61`](../src/ikv.rs#L43-L61)). This only holds for arms that keep the raw token stream and the original weights (`S3`). The plane ordering is read from code and must be confirmed by gate `GS1` before anyone relies on it.
+2. **The readout slot never needs V.** Ranking uses only `softmax(QKᵀ)` at the readout slot. Mode B therefore needs K and V at `blk.5` but **K only** at `blk.11` pass 1.
+
+The **open question is quality, not exactness**: is attention at `blk.11` pass 1 discriminative enough for semantic queries? Two hints suggest it might be. Pass 1 was trained with LoopCD early-exit supervision ([`WSP_ILOGS_THREE_TIER_EXPERIMENTS.md`](WSP_ILOGS_THREE_TIER_EXPERIMENTS.md)). And `blk.11` shows `8` sharp outlier heads that the roadmap reads as needle-retrieval heads ([`NEXT_FRONTIERS_ROADMAP.md:174`](NEXT_FRONTIERS_ROADMAP.md)). Neither is evidence of retrieval quality. Phase S0 (§5.9) measures it directly before any engineering.
+
+### 5.3 Deterministic Normaliser `N_v1`
+
+The same normaliser runs at pack time and at query time. It exists to (a) make query and cartridge tokenize identically for exact identifiers, (b) narrow the input distribution so expert pruning is safer, and (c) bound the reachable vocabulary.
+
+**Transforms, in order** (byte-level, or via the existing `U_WS` flag in `src/unicode_tables.rs`):
+
+1. Invalid UTF-8 passes through byte-exact. The tokenizer's `byte_to_id` fallback already handles it.
+2. `CRLF` / `CR` → `LF`.
+3. Remove C0 controls except `\t` and `\n`. Remove `U+FEFF` and zero-width characters (`U+200B..U+200D`, `U+2060`).
+4. Collapse interior runs of horizontal whitespace to one `U+0020`. **Keep leading indentation** (it carries meaning in code). Strip trailing spaces before `\n`. Collapse `≥ 3` newlines to 2.
+5. **`N_v1b` only:** ASCII `A–Z` → `a–z`. Non-ASCII case is left alone.
+
+**Deliberately not applied:** Unicode NFC/NFKC and full case folding (the in-tree tables carry general-category flags only; adding them means extending `tools/gen_unicode.py`, deferred to `N_v2`); digit or hex masking; stemming; stopword or punctuation removal. Each of these destroys identifiers or moves text away from the distribution the model was trained on.
+
+**Mapping back to source.** `N` is lossy, so every cartridge carries a monotone run-length offset map `M: normalised byte → original byte`. Pointers resolve through `M` to spans in the raw source. Page → token range comes from the stored source tokens ([`src/ikv.rs:251`](../src/ikv.rs#L251)) plus `decode_bytes`.
+
+**Versioning.** `spec_id = BLAKE3-256(normaliser spec + version)` (`src/blake3.rs`) is written to each cartridge and to the router index. Mount and query both **refuse on mismatch**.
+
+**Case folding is an ablation, not a default.** `N_v1b` helps exact matching (`KST-4829-V4` ≡ `kst-4829-v4`). But it removes the camelCase signal used by `is_verbatim_guard` ([`src/ikvc2.rs:295-354`](../src/ikvc2.rs#L295-L354)) and by Router v2 identifier splitting. `N_v1a` (steps 1–4 only) and `N_v1b` are separate arms.
+
+**Reachable vocabulary `V_norm`.** `V_norm = byte_to_id[0..255] ∪ specials ∪ {v ∈ V_keep(§2.2) : decode_bytes(v) contains no byte N can never emit}`. Under `N_v1b` that excludes `A–Z`; under both it excludes `\r` and the removed controls. Computing a superset is safe. The exact count is a deterministic function of the vocab table and is produced in Phase S0. **§5.4 uses `32,768` as a placeholder.**
+
+**Effect on IKVC2 salience.** `Combined` and `Surprisal` salience need model logits, which means the LM head and full depth. The search build packs with the existing **`SalienceMode::Lexical`** (lexical guard + corpus IDF, "zero model pass", [`src/ikvc2.rs:117-121, 451-457`](../src/ikvc2.rs#L117-L121)), extended with the §2.4 compound-ID guard. The packer therefore needs no head at all.
+
+### 5.4 Cut List & Weight Waterfall (**Projection**)
+
+Per-block bases come from §1.2: experts `3,948 / 24 ≈ 164.5 MiB` per block (an average, since rates vary per expert), attention `322 / 24 ≈ 13.4`, `pb` `75.7 / 24 ≈ 3.15`. `token_embd ≈ 165 MiB` and `output ≈ 195 MiB` are back-derived from the Tier 2B / Tier 2A savings in §2.2. Embedding and head at `V_norm = 32,768` scale by row count: `~27` and `~32 MiB`.
+
+| Component | Today | `Search-Gen` (all layers, writes answers) | Mode A `Pointer-18` (`blk.0..17`, 3 passes) | Mode B `Pointer-12` (`blk.0..11`, pass 1) |
+| :--- | ---: | ---: | ---: | ---: |
+| MoE experts | `3,948` | `ρ × 3,948` | `ρ × 2,961` | `ρ × 1,974` |
+| Attention | `322` | `322` | `~241` | `~161` |
+| `pb` control plane | `76` | `76` | `~57` | `~38` |
+| `token_embd` | `~165` | `~27` | `~27` | `~27` (or `~165` in `B0`, raw text) |
+| LM head | `~195` | `~32` | **`0`** | **`0`** |
+| Slot executions per token | `48` | `48` | `42` | **`12`** |
+
+| Build | `ρ = 1.0` (128 experts) | `ρ = 0.5` (64) | `ρ = 0.25` (32, exploratory) | Cartridge compatibility |
+| :--- | ---: | ---: | ---: | :--- |
+| Baseline `Majorana-1-1.5bpw` *(measured)* | `4,704 MiB` (`4.59 GiB`) | — | — | — |
+| `Logs-80` (§2.5, `ρ = 0.625`) | — | — | — | `2.90 GiB` reference point |
+| `Search-Gen` | `~4,405` (`4.30 GiB`) | `~2,431` (`2.37 GiB`) | `~1,444` (`1.41 GiB`) | Repack (new normaliser) |
+| Mode A `Pointer-18` | `~3,286` (`3.21 GiB`) | `~1,806` (`1.76 GiB`) | `~1,065` (`1.04 GiB`) | Repack (normaliser), or drop plane 3 if raw |
+| Mode B `B0` (raw text, full embed) | **`~2,338` (`2.28 GiB`)** | — | — | **Slice existing `.ikv`, exact** |
+| Mode B `B-N` (normalised) | `~2,200` (`2.15 GiB`) | `~1,213` (`1.18 GiB`) | `~720` (`0.70 GiB`) | Repack; exact only at `ρ = 1` |
+
+`ρ = 0.25` is the §2.1 `K_min = 32` floor applied to every block. It lies outside the RFC's pre-registered range and is listed only to map where quality breaks.
+
+**Where the savings come from.** All of `B0`'s **`~2.31 GiB` (`~2,366 MiB`) saving comes from truncation alone**: the head, `12` dropped blocks of experts, attention and `pb`. That saving has zero approximation error. Normalising the vocabulary adds `~138 MiB`. Expert pruning adds `~1 GiB` per halving of `ρ` and is the only lever that costs accuracy.
+
+### 5.5 Index (Cartridge) Shrink
+
+WHT-KV4 global KV is `8 planes × 2 × NKV(8) × 68 B = 8,704 B/tok`.
+
+| Variant | Global KV per token | `1M` tokens | `16.74M` corpus global KV (measured total today `140.53 GiB` incl. SWA/CS) |
+| :--- | ---: | ---: | ---: |
+| Full model (8 planes, K+V) | `8,704 B` | `8.50 GiB` | `~135.7 GiB` |
+| Mode A (7 planes) | `7,616 B` | `7.44 GiB` | `~118.8 GiB` |
+| Mode B (2 planes, K+V) | `2,176 B` | `2.13 GiB` | `~33.9 GiB` |
+| Mode B, K-only at readout slot | `1,632 B` | `1.59 GiB` | `~25.4 GiB` |
+
+SWA tails drop from `42.5` to `10.6 MiB` per file under mode B. For the 105-file corpus that brings the total from **`140.53 GiB` to roughly `35 GiB`** (`~4×`). IKVC2 page streams should scale per global plane, giving `~330–350 MiB` per `1M` tokens versus `1,336.5 MiB` (§2.5). That scaling has **not been verified** against `src/ikvc2.rs`.
+
+**Projected T4 footprint at `1M` tokens.** Add the measured `51.3 MiB` runtime arenas and the `88.6 MiB` driver delta (§2.5). Mode B `B-N` at `ρ = 1`: `~4.42 GiB` with WHT-KV4, `~2.63 GiB` with IKVC2. At `ρ = 0.5`: `~3.46 GiB` / `~1.66 GiB`.
+
+**Pack throughput.** Packing runs `12` of `48` slot executions and no head. The measured anchor is 1-pass (`24` slots) prefill at `2.12–2.13×` ([`WSP_ILOGS_THREE_TIER_EXPERIMENTS.md` §3.3](WSP_ILOGS_THREE_TIER_EXPERIMENTS.md#33-complete-live-l40s-results--majorana-1-15bpw-467-gib-1500-bpw-trellis)). The **projection** for 12 slots is `~3.5–4×`.
+
+### 5.6 Retrieval Readout
+
+Ranking runs one query prefill through the truncated model, then reads attention probabilities at a small fixed set of `(slot, head)` pairs `H` and aggregates them over 128-token pages:
+
+$$\text{score}(p) = \sum_{(g,h) \in H} \max_{q \in Q} \sum_{t \in p} \tilde{\alpha}_{g,h}(q, t)$$
+
+- $Q$ is the normalised query tokens inside a fixed template (template chosen on dev only).
+- $\tilde{\alpha}$ is renormalised **after removing** attention-sink mass (`attn_sink_proj`) and any retained BOS-absorber positions ([`src/ikv.rs:351-353`](../src/ikv.rs#L351-L353); check the `bos_stripped` header field). Otherwise sink mass dominates every page.
+- **Choosing `H`** (`|H| ∈ {4, 8, 16}`): use deterministic synthetic needles in `D_cal`, disjoint from the Suite 1 strings, each paired with a paraphrased query. Rank every `(slot, head)` by mean renormalised mass on the gold page and keep the top `|H|`. Selection happens once and is frozen before test.
+- **Dense, not sparse, at readout.** For exactness, the kept global slots attend densely over the mounted cartridge. The bandwidth floor is `1,632 B/tok` (K+V at `blk.5`, K at `blk.11`), about `1.6 GiB` per `1M` tokens, or **`~5 ms` on T4 at `320 GB/s`** (projection).
+- **Output:** the top-k pages, each mapped through stored tokens and the offset map `M` to source byte spans.
+
+This adds one reduction kernel (per-page attention-mass accumulation) and an early-exit path in the layer loop. Both are a departure from §2's zero-kernel-change property and are confined to the new `search` subcommand.
+
+### 5.7 Arms
+
+| Arm | Configuration | Role |
+| :-: | :--- | :--- |
+| **`S0`** | Unmodified `Majorana-1-1.5bpw`, full depth, raw text, existing cartridges, Router v2 `k=2` | End-to-end Q&A reference |
+| **`S1`** | Router v2 BM25 at passage level, no model | **Lexical baseline the variant must beat** |
+| **`S2`** | Depth probe: unmodified model, readout at each of the 8 global planes (`S2.0 … S2.7`) | Picks readout depth `d*`; changes no weights |
+| **`S3`** | Mode B `B0`: truncated after slot 11, raw text, **sliced** existing cartridges (`S3k`: K-only readout plane) | Exactness gate + zero-approximation recall |
+| **`S4`** | Mode B `B-N`: `N_v1a` (`S4a`) / `N_v1b` (`S4b`), repacked, `V_norm` embedding | Isolates normalisation |
+| **`S5`** | `S4*` + REAP `ρ = 0.5` on `blk.0..11` (§2.1 saliency with `passes(b) = {1}`), repacked with the pruned model; **`S5r`**: equal-budget random-expert sham | Isolates expert pruning |
+| **`S6`** | Mode A `Pointer-18`, run only if `S2` puts `d*` beyond plane 1 | Fallback depth |
+| **`S7`** | Two-stage: `S1` → best of `S3`–`S6` reranks pages → full `S0` model answers from the top pages only | End-to-end value |
+| **`S8`** | `Search-Gen` (full depth, `V_norm` head, `ρ = 0.5`) | Compact build that still writes answers |
+
+**Datasets.** On telemetry, reuse §3.1 `D_cal` / `D_dev` / `D_test_1M` (Suite 1 needles and `LogQA-50` single-hop lookups give gold pages directly). On the 105-chunk notes corpus, use `REG-20` + `Complex-30` as **dev only**; they have been run many times and cannot serve as test. Add **`NotesQ-100`**: 100 held-out queries with gold evidence spans, authored from raw notes and SHA-256-frozen before any `S`-arm run. Metrics: page Recall@1/5/10, MRR, query latency, `w + pb`, cartridge bytes/token, and (for `S7`/`S8`) exact-rubric Q&A.
+
+### 5.8 Go / No-Go Rules
+
+| # | Axis | **GO** | **NO-GO** |
+| :-: | :--- | :--- | :--- |
+| **GS1** | Truncation exactness | `S3` K/V and readout attention bit-identical to the matching `S0` slots (max abs diff `0`, same `INK_CHUNK`, `≥ 10K` tokens); sliced `.ikv` mounts and matches | Any mismatch → **HALT**; fix slot mapping before reading any recall number |
+| **GS2** | Readout depth | `d*` = shallowest plane whose dev Recall@5 is `≥ 95%` of the best plane's. Plane 1 → mode B; planes 2 / 4–7 → mode A | Only plane 3 (`blk.23`) qualifies → **withdraw pointer truncation**; keep `S8` only |
+| **GS3** | Value over BM25 | On held-out data, the chosen pointer arm beats `S1` Recall@5 (paired McNemar `p < 0.05`), **or** `S7` matches `S0` Q&A while mounting `≥ 2×` fewer tokens | Neither → **withdraw**: BM25 is sufficient for this corpus |
+| **GS4** | Normalisation | Offset map `M` round-trips `100%` on the §3.2 `1,000`-line fuzz set; `S4` Recall@5 `≥ S3 − 2 pp`; Suite 1 exact-ID recall `≥ S3` | `M` errors, or a recall drop `> 5 pp` → disable that `N` variant |
+| **GS5** | Expert pruning | `S5` Recall@5 `≥ 95%` of `S4` relative **and** beats `S5r` (`p < 0.05`) | Indistinguishable from the sham → withdraw domain-saliency claim for search |
+| **GS6** | Determinism | `3×` byte-identical rankings on every arm | Any divergence → **HALT** |
+| **GS7** | Waterfall honesty | Measured `w + pb` within `±10%` of §5.4 | Outside → republish §5.4 from measurements |
+
+### 5.9 Phases, Risks & CSV Schema
+
+| Phase | Deliverable | Gate |
+| :--- | :--- | :--- |
+| **S0: depth probe (first)** | Attention-dump hook per global plane; `S2` on existing cartridges; exact `V_norm` counts for `N_v1a` / `N_v1b` from the vocab table | `GS2` decides whether anything else is built |
+| **S1: mode B `B0`** | Early exit after slot `s*`; `slice-ikv` (header slot map); readout kernel; `search` subcommand; `S3`, `S3k` | `GS1`, `GS3` (partial) |
+| **S2: normaliser** | `N_v1` + offset map + `spec_id` enforcement; `V_norm` embedding slice (§2.2 Tier 2B machinery); repack with `SalienceMode::Lexical`; `S4a`, `S4b` | `GS4` |
+| **S3: pruning** | §2.1 REAP restricted to `blk.0..11` pass 1; `S5`, `S5r` | `GS5` |
+| **S4: frozen test** | `S1`, `S3`–`S8` on `D_test_1M` + `NotesQ-100`, T4 + L4 | `GS3`, `GS6`, `GS7` |
+
+**Risks.**
+
+| ID | Risk | Mitigation |
+| :-: | :--- | :--- |
+| RS1 | Early-layer attention is mostly lexical, so mode B is no better than BM25 | Phase S0 measures this before any build; `GS3` withdraws the claim if so; `S7` (rerank) may still help when standalone retrieval doesn't |
+| RS2 | Normalised arms need the full corpus repacked (`140.53 GiB` today) | `B0` (`S3`) runs on sliced existing cartridges; mode-B packing is projected `~3.5–4×` faster |
+| RS3 | `N_v1b` case folding erases the camelCase signal used by the guard and router | Separate `S4a` / `S4b` arms; default to `N_v1a` if `GS4` is ambiguous |
+| RS4 | Head-set `H` overfits a small dev set | Choose `H` on synthetic `D_cal` needles only, then freeze; dev only picks `|H|` and the template |
+| RS5 | Pruning the truncated model breaks bit-exact compatibility | `S5` always repacks with the pruned model; the cross-quant `.ikv` tolerance in [`MAJORANA_1_EXPERIMENTS.md` §5](MAJORANA_1_EXPERIMENTS.md#5-1674m-macro-rag-zero-repack-cross-quant-discovery-vs-native-ikv-packing) is not treated as evidence for `ρ = 0.5` |
+| RS6 | Attention-sink mass swamps page scores | Sink and BOS-absorber removal in §5.6; report raw vs renormalised in `S2` |
+
+**CSV (`data/search_variant.csv`):**
+
+```text
+run_id,git_sha,gpu_name,sm_arch,arm_id,mode,readout_planes,k_only,heads_h,normaliser,spec_id,v_norm,rho_keep,corpus,split,n_queries,recall1,recall5,recall10,mrr,qa_pass,bm25_recall5,mcnemar_p,query_ms,pack_tok_s,w_pb_mib,kv_bytes_per_tok,cartridge_gib,alloc_peak_mib,nvidia_smi_peak_mib,exact_parity,det_3x_identical,notes
+```
