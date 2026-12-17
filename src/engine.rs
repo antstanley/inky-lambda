@@ -124,6 +124,7 @@ const C_CTRLN: u32 = 20;
 const C_TOPK: u32 = 21;
 const C_SCORE: u32 = 22;
 
+#[allow(dead_code)]
 pub const KERNELS: &[&str] = &[
     "k_embed",
     "k_mix",
@@ -168,6 +169,7 @@ pub const KERNELS: &[&str] = &[
     "k_kv_slice_copy",
 ];
 
+#[allow(dead_code)]
 pub const SPARSE_KERNELS: &[&str] = &[
     "k_page_summarize_wht2",
     "k_kvprep_wht4_dec",
@@ -187,6 +189,7 @@ pub const SPARSE_KERNELS: &[&str] = &[
     "k_attn_ikvc_v2_lanes",
 ];
 
+#[allow(dead_code)]
 pub const TRELLIS_KERNELS: &[&str] = &[
     "k_trellis_embed",
     "k_trellis_rot_in",
@@ -205,6 +208,53 @@ pub const TRELLIS_KERNELS: &[&str] = &[
     "k_trellis_moe_comb_dec",
     "k_trellis_head_dense",
     "k_trellis_head_gather",
+];
+
+/// Core B=1 decode kernels common to both Trellis and Q4_K/Q6_K models.
+/// Preloaded in `Gpu::new` before measuring `ctx_overhead` and pinning `--vram-cap-mib` ballast;
+/// optional prefill / multi-lane / IVF / host-paged kernels resolve lazily on first use.
+const CORE_DECODE_KERNELS: &[&str] = &[
+    "k_mix",
+    "k_mv",
+    "k_norm",
+    "k_ctrl_apply",
+    "k_attn",
+    "k_attn_combine",
+    "k_topk",
+    "k_argmax1",
+    "k_argmax2",
+    "k_set_step",
+    "k_kv_grow",
+    "k_kv_slice_copy",
+];
+
+const Q4K_DECODE_KERNELS: &[&str] = &[
+    "k_embed",
+    "k_moe_gu",
+    "k_moe_down",
+];
+
+const TRELLIS_DECODE_KERNELS: &[&str] = &[
+    "k_trellis_embed",
+    "k_trellis_rot_in",
+    "k_trellis_rot_in_grp",
+    "k_trellis_mm_dec_grp",
+    "k_trellis_rot_out_grp",
+    "k_trellis_mm_hash_b1",
+    "k_trellis_mm_head_b1",
+    "k_trellis_mm_moe_b1",
+    "k_trellis_rot_out",
+    "k_trellis_moe_comb_dec",
+    "k_trellis_head_dense",
+    "k_trellis_head_gather",
+];
+
+const KV4_DECODE_KERNELS: &[&str] = &[
+    "k_kvprep_wht4_dec",
+    "k_score_pages_wht2",
+    "k_topk_merge_wht2",
+    "k_attn_ikvc_v2",
+    "k_attn_ikvc_v2_sparse",
 ];
 
 pub const PAGE_SK_WHT2_BYTES: usize = 272;
@@ -1798,11 +1848,218 @@ struct TrellisLayer {
 }
 
 struct TrellisScratch {
-    _buf: Buf,
+    buf: Option<Buf>,
     xr_ptr: u64,
     z_ptr: u64,
     wd_ptr: u64,
     head_tmp_ptr: u64,
+    max_t: usize,
+    head_lanes: usize,
+    has_wd: bool,
+    max_head_m: usize,
+}
+
+/// Compute exact 256-byte-aligned byte sizes `(xr, z, wd, head_tmp, total)` for `TrellisScratch`.
+/// For `B = 1` decode (`max_t = 1, head_lanes = 1, need_wd = false`), omits the 13.50 MiB FP16
+/// dense-prefill weight buffer `wd` and sizes `head_tmp`/`z` for 1 lane (~1.7 MiB total vs ~42-80 MiB).
+pub fn trellis_scratch_sizes(
+    max_t: usize,
+    head_lanes: usize,
+    need_wd: bool,
+    max_head_m: usize,
+) -> (usize, usize, usize, usize, usize) {
+    let align256 = |x: usize| (x + 255) & !255;
+    let max_t = max_t.max(1);
+    let head_lanes = head_lanes.max(1);
+    let grp_floor = 8 * align256(NH * HD * 4);
+    let xr_bytes = align256(
+        ((max_t * TOPK * 2 * E).max(max_t * NH * HD) * 4).max(grp_floor),
+    );
+    let z_bytes = align256(
+        ((max_t * TOPK * 2 * FF)
+            .max(max_t * TOPK * E)
+            .max(max_t * NH * HD)
+            .max(2 * NH * HD)
+            .max(head_lanes * max_head_m)
+            * 4)
+        .max(grp_floor),
+    );
+    let wd_bytes = if need_wd {
+        align256((NH * HD) * E * 2)
+    } else {
+        0
+    };
+    let htmp_bytes = align256(head_lanes * 200_064 * 4);
+    let total = xr_bytes + z_bytes + wd_bytes + htmp_bytes;
+    (xr_bytes, z_bytes, wd_bytes, htmp_bytes, total)
+}
+
+impl TrellisScratch {
+    fn alloc(
+        gpu: &Gpu,
+        max_t: usize,
+        head_lanes: usize,
+        need_wd: bool,
+        max_head_m: usize,
+    ) -> TrellisScratch {
+        let max_t = max_t.max(1);
+        let head_lanes = head_lanes.max(1);
+        let (xr_bytes, z_bytes, wd_bytes, _htmp_bytes, total_s) =
+            trellis_scratch_sizes(max_t, head_lanes, need_wd, max_head_m);
+        let sbuf = gpu.buffer_zeroed(total_s);
+        let base = sbuf.ptr;
+        TrellisScratch {
+            buf: Some(sbuf),
+            xr_ptr: base,
+            z_ptr: base + xr_bytes as u64,
+            wd_ptr: if need_wd { base + (xr_bytes + z_bytes) as u64 } else { 0 },
+            head_tmp_ptr: base + (xr_bytes + z_bytes + wd_bytes) as u64,
+            max_t,
+            head_lanes,
+            has_wd: need_wd,
+            max_head_m,
+        }
+    }
+
+    fn base_ptr(&self) -> u64 {
+        self.xr_ptr
+    }
+
+    fn total_bytes(&self) -> usize {
+        self.buf.as_ref().map(|b| b.len()).unwrap_or(0)
+    }
+}
+
+/// Compacted device-VRAM span for a single GGUF weight tensor in `w`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WeightSpan {
+    pub file_off: u64,
+    pub dev_off: u64,
+    pub nbytes: u64,
+}
+
+/// Compacted `w` weight-buffer layout that strips the GGUF header/metadata/vocab prefix
+/// (`[0 .. data_off)`) and all F32/BF16 control tensors already resident in `pb` (`pb_spans`),
+/// packing the remaining device tensors contiguously with 256-byte alignment in ascending
+/// file-offset order for sequential NVMe streaming.
+#[derive(Debug, Clone)]
+pub struct WeightLayout {
+    pub spans: Vec<WeightSpan>,
+    pub by_file_off: HashMap<u64, u64>,
+    pub total_bytes: usize,
+    pub excluded_pb_tensors: usize,
+    pub excluded_pb_bytes: u64,
+    pub stripped_header_bytes: u64,
+}
+
+impl WeightLayout {
+    pub fn build_from_tensors<'a>(
+        tensors: impl IntoIterator<Item = &'a Tensor>,
+        data_off: u64,
+        pb_spans: &HashMap<String, crate::wsp::PbSpan>,
+    ) -> WeightLayout {
+        let mut included: Vec<&Tensor> = Vec::new();
+        let mut excluded_pb_tensors = 0usize;
+        let mut excluded_pb_bytes = 0u64;
+        for t in tensors {
+            if pb_spans.contains_key(&t.name) {
+                excluded_pb_tensors += 1;
+                excluded_pb_bytes += t.nbytes;
+            } else {
+                included.push(t);
+            }
+        }
+        // Sort by ascending file offset so NVMe pread streams sequentially.
+        included.sort_by(|a, b| a.file_off.cmp(&b.file_off).then_with(|| a.name.cmp(&b.name)));
+
+        let mut dev_cur = 0u64;
+        let mut spans = Vec::with_capacity(included.len());
+        let mut by_file_off = HashMap::with_capacity(included.len());
+        for t in included {
+            if let Some(&existing) = by_file_off.get(&t.file_off) {
+                let _ = existing;
+                continue;
+            }
+            dev_cur = (dev_cur + 255) & !255;
+            by_file_off.insert(t.file_off, dev_cur);
+            if t.nbytes > 0 {
+                spans.push(WeightSpan {
+                    file_off: t.file_off,
+                    dev_off: dev_cur,
+                    nbytes: t.nbytes,
+                });
+                dev_cur += t.nbytes;
+            }
+        }
+        let total_bytes = usize::try_from((dev_cur + 255) & !255)
+            .expect("WeightLayout total_bytes fits usize");
+        WeightLayout {
+            spans,
+            by_file_off,
+            total_bytes,
+            excluded_pb_tensors,
+            excluded_pb_bytes,
+            stripped_header_bytes: data_off,
+        }
+    }
+
+    pub fn build(g: &Gguf, pb_spans: &HashMap<String, crate::wsp::PbSpan>) -> WeightLayout {
+        Self::build_from_tensors(g.tensors.values(), g.data_off, pb_spans)
+    }
+
+    #[inline]
+    pub fn try_dev_off(&self, file_off: u64) -> Option<u64> {
+        if file_off == u64::MAX {
+            Some(u64::MAX)
+        } else {
+            self.by_file_off.get(&file_off).copied()
+        }
+    }
+
+    #[inline]
+    pub fn dev_off(&self, file_off: u64) -> u64 {
+        self.try_dev_off(file_off)
+            .unwrap_or_else(|| panic!("WeightLayout: unmapped tensor file_off {file_off}"))
+    }
+
+    pub fn span_tuples(&self) -> Vec<(u64, u64, u64)> {
+        self.spans
+            .iter()
+            .map(|s| (s.file_off, s.dev_off, s.nbytes))
+            .collect()
+    }
+
+    fn remap_qw(&self, q: &mut QW) {
+        q.off = self.dev_off(q.off);
+    }
+
+    fn remap_trellis_weight(&self, tw: &mut TrellisWeight) {
+        tw.codes_off = self.dev_off(tw.codes_off);
+        tw.desc_off = self.dev_off(tw.desc_off);
+        tw.gamma_off = self.dev_off(tw.gamma_off);
+        tw.signs_off = self.dev_off(tw.signs_off);
+        tw.scale_off = self.dev_off(tw.scale_off);
+        tw.rbs_off = self.dev_off(tw.rbs_off);
+        tw.io_off = self.dev_off(tw.io_off);
+    }
+
+    fn remap_trellis_embed(&self, em: &mut TrellisEmbed) {
+        em.codes_off = self.dev_off(em.codes_off);
+        em.rows_off = self.dev_off(em.rows_off);
+        em.desc_off = self.dev_off(em.desc_off);
+        em.scale_off = self.dev_off(em.scale_off);
+        em.signs_off = self.dev_off(em.signs_off);
+        em.lut_off = self.dev_off(em.lut_off);
+    }
+
+    fn remap_trellis_head(&self, h: &mut TrellisHead) {
+        for g in &mut h.groups {
+            self.remap_trellis_weight(g);
+        }
+        h.rs_off = self.dev_off(h.rs_off);
+        h.idx_off = self.dev_off(h.idx_off);
+        h.dense_off = self.dev_off(h.dense_off);
+    }
 }
 
 struct TrellisModel {
@@ -1810,7 +2067,7 @@ struct TrellisModel {
     embed: TrellisEmbed,
     head: TrellisHead,
     layers: Vec<TrellisLayer>,
-    scratch: TrellisScratch,
+    scratch: RefCell<TrellisScratch>,
 }
 
 fn load_trellis_weight(
@@ -2221,6 +2478,7 @@ struct GraphKey {
     ikvc2_sparse: bool,
     ikvc2_edit_gen: u64,
     active_passes: usize,
+    tr_scratch_ptr: u64,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -2232,6 +2490,7 @@ struct BatchGraphKey {
     any_sampled: bool,
     prefix_ptr: u64,
     active_passes: usize,
+    tr_scratch_ptr: u64,
 }
 
 /// Isolated per-lane GPU sequence state (KV caches, sparse page cards, short-conv history, token tape, CUDA Graph).
@@ -2558,7 +2817,7 @@ impl Engine {
         let output_norm = pb.f32(&g, "output_norm.weight");
         let output_res_query = pb.f32(&g, "output_res_query.weight");
         let n_vocab = g.u(&a("vocab_size_unpadded")) as usize;
-        let (tok_embd, output, n_vocab_pad, tr_meta) = if is_trellis {
+        let (mut tok_embd, mut output, n_vocab_pad, mut tr_meta) = if is_trellis {
             let lut_t = g.tensor("output.trellis_lut");
             assert_eq!(lut_t.ty, T_F16);
             let embed = TrellisEmbed {
@@ -2615,18 +2874,69 @@ impl Engine {
             (te, out, nvp, None)
         };
 
+        // Build compacted VRAM weight layout: strips GGUF header/metadata/vocab prefix
+        // and all F32/BF16 control tensors already copied into `pb.spans`.
+        let w_layout = WeightLayout::build(&g, &pb.spans);
+        if is_trellis {
+            for tl in &mut tr_layers {
+                w_layout.remap_trellis_weight(&mut tl.wq);
+                w_layout.remap_trellis_weight(&mut tl.wgate);
+                w_layout.remap_trellis_weight(&mut tl.wk);
+                w_layout.remap_trellis_weight(&mut tl.wv);
+                w_layout.remap_trellis_weight(&mut tl.wo);
+                w_layout.remap_trellis_weight(&mut tl.wrel);
+                if let Some(ref mut kp) = tl.kconvp {
+                    w_layout.remap_trellis_weight(kp);
+                }
+                if let Some(ref mut vp) = tl.vconvp {
+                    w_layout.remap_trellis_weight(vp);
+                }
+                w_layout.remap_trellis_weight(&mut tl.gu);
+                w_layout.remap_trellis_weight(&mut tl.dn);
+            }
+            if let Some((ref mut lut_off, ref mut embed, ref mut head)) = tr_meta {
+                *lut_off = w_layout.dev_off(*lut_off);
+                w_layout.remap_trellis_embed(embed);
+                w_layout.remap_trellis_head(head);
+            }
+        } else {
+            for l in &mut layers {
+                w_layout.remap_qw(&mut l.wq);
+                w_layout.remap_qw(&mut l.wgate);
+                w_layout.remap_qw(&mut l.wk);
+                w_layout.remap_qw(&mut l.wv);
+                w_layout.remap_qw(&mut l.wo);
+                w_layout.remap_qw(&mut l.wrel);
+                w_layout.remap_qw(&mut l.wsink);
+                if let Some(ref mut kp) = l.kconvp {
+                    w_layout.remap_qw(kp);
+                }
+                if let Some(ref mut vp) = l.vconvp {
+                    w_layout.remap_qw(vp);
+                }
+                w_layout.remap_qw(&mut l.gu);
+                w_layout.remap_qw(&mut l.dn);
+            }
+            w_layout.remap_qw(&mut tok_embd);
+            w_layout.remap_qw(&mut output);
+        }
+
         let fatbin = match kv_mode {
             KvMode::Fp16 => FATBIN_FP16,
             KvMode::Kv8 => FATBIN_KV8,
             KvMode::Kv4 => FATBIN_KV4,
         };
-        let mut klist: Vec<&str> = KERNELS.to_vec();
-        if kv_mode == KvMode::Kv4 {
-            klist.extend_from_slice(SPARSE_KERNELS);
-            klist.extend_from_slice(EMEANS_KERNELS);
-        }
+        // Preload ONLY the active model's core B=1 decode kernels before measuring
+        // `ctx_overhead` and pinning `--vram-cap-mib` ballast; unused Q4_K / EMEANS /
+        // prefill / multi-lane kernels remain unloaded under CUDA_MODULE_LOADING=LAZY.
+        let mut klist: Vec<&str> = CORE_DECODE_KERNELS.to_vec();
         if is_trellis {
-            klist.extend_from_slice(TRELLIS_KERNELS);
+            klist.extend_from_slice(TRELLIS_DECODE_KERNELS);
+        } else {
+            klist.extend_from_slice(Q4K_DECODE_KERNELS);
+        }
+        if kv_mode == KvMode::Kv4 {
+            klist.extend_from_slice(KV4_DECODE_KERNELS);
         }
         let gpu = Gpu::new(fatbin, &klist);
         let (free_vram, total_vram) = gpu.free_vram();
@@ -2639,7 +2949,7 @@ impl Engine {
             free_vram as f64 / (1u64 << 30) as f64,
             total_vram as f64 / (1u64 << 30) as f64
         );
-        let need_min = g.file_len + pb.data.len() + (256 << 20);
+        let need_min = w_layout.total_bytes + pb.data.len() + (64 << 20);
         if free_vram > 0 && free_vram < need_min {
             panic!(
                 "insufficient GPU VRAM: need at least {:.2} GiB for weights+overhead, only {:.2} GiB free on {}. \
@@ -2659,13 +2969,15 @@ impl Engine {
             .and_then(|s| s.trim().parse::<usize>().ok())
             .is_some_and(|lim| lim < g.file_len.saturating_add(4usize << 30));
         let drop_cache = std::env::var("INKY_DROP_PAGE_CACHE").is_ok() || tight_cgroup;
-        let w = gpu.buffer_streamed_fd(g.raw_fd(), g.file_len, drop_cache);
+        let w_spans = w_layout.span_tuples();
+        let w = gpu.buffer_streamed_spans_fd(g.raw_fd(), &w_spans, w_layout.total_bytes, drop_cache);
         if let Some(patch) = wsp_patch {
             let (w_overlays, rep) = patch
                 .apply_all(&g, &swa_pat, &mut pb.data, &pb.spans)
                 .unwrap_or_else(|e| panic!("failed to apply WSP patch: {e}"));
-            for (off, bytes) in &w_overlays {
-                gpu.upload_at(&w, *off, bytes);
+            for (file_off, bytes) in &w_overlays {
+                let dev_off = w_layout.dev_off(*file_off as u64) as usize;
+                gpu.upload_at(&w, dev_off, bytes);
             }
             if !w_overlays.is_empty() {
                 gpu.sync();
@@ -2704,40 +3016,21 @@ impl Engine {
         assert!(chunk >= 32 && chunk % 32 == 0 && chunk <= 4096);
 
         let trellis = tr_meta.map(|(lut_off, embed, head)| {
-            let align256 = |x: usize| (x + 255) & !255;
-            let max_t = chunk.max(MAX_BATCH_LANES);
             let max_head_m = head.groups.iter().map(|gr| gr.m as usize).max().unwrap_or(0);
-            let xr_bytes = align256(((max_t * TOPK * 2 * E).max(max_t * NH * HD)) * 4);
-            let z_bytes = align256(
-                ((max_t * TOPK * 2 * FF)
-                    .max(max_t * TOPK * E)
-                    .max(max_t * NH * HD)
-                    .max(MAX_BATCH_LANES * max_head_m))
-                    * 4,
-            );
-            let wd_bytes = align256((NH * HD) * E * 2);
-            let htmp_bytes = align256(MAX_BATCH_LANES * 200_064 * 4);
-            let total_s = xr_bytes + z_bytes + wd_bytes + htmp_bytes;
-            let sbuf = gpu.buffer_zeroed(total_s);
-            let base = sbuf.ptr;
-            let scratch = TrellisScratch {
-                _buf: sbuf,
-                xr_ptr: base,
-                z_ptr: base + xr_bytes as u64,
-                wd_ptr: base + (xr_bytes + z_bytes) as u64,
-                head_tmp_ptr: base + (xr_bytes + z_bytes + wd_bytes) as u64,
-            };
+            // Right-size TrellisScratch for B=1 decode initially (~1.7 MiB vs 42-80 MiB);
+            // lazily grows for multi-lane or WMMA prefill and shrinks back via shrink_to_decode_arena().
+            let scratch = TrellisScratch::alloc(&gpu, 1, 1, false, max_head_m);
             eprintln!(
-                "[inky-lambda] trellis mode enabled (Majorana/bitshift-trellis, {} head groups, {:.1} MiB scratch)",
+                "[inky-lambda] trellis mode enabled (Majorana/bitshift-trellis, {} head groups, {:.2} MiB B=1 scratch)",
                 head.groups.len(),
-                total_s as f64 / (1 << 20) as f64
+                scratch.total_bytes() as f64 / (1 << 20) as f64
             );
             TrellisModel {
                 lut_off,
                 embed,
                 head,
                 layers: tr_layers,
-                scratch,
+                scratch: RefCell::new(scratch),
             }
         });
 
@@ -2771,11 +3064,16 @@ impl Engine {
         let tok_readback = gpu.pinned(16);
         let batch_readback = gpu.pinned(64 * 4);
 
+        let saved_w_bytes = g.file_len.saturating_sub(w_layout.total_bytes);
         eprintln!(
-            "[inky-lambda] loaded {} ({:.2} GiB -> VRAM @ {:.1} GiB/s, {:.1} MiB params, kv={}) in {:.2?}",
+            "[inky-lambda] loaded {} ({:.2} GiB compacted -> VRAM @ {:.1} GiB/s, saved {:.1} MiB [hdr {:.1} MiB + {} pb dup {:.1} MiB], {:.1} MiB params, kv={}) in {:.2?}",
             path.rsplit('/').next().unwrap_or(path),
-            g.file_len as f64 / (1u64 << 30) as f64,
-            (g.file_len as f64 / (1u64 << 30) as f64) / up_s,
+            w_layout.total_bytes as f64 / (1u64 << 30) as f64,
+            (w_layout.total_bytes as f64 / (1u64 << 30) as f64) / up_s,
+            saved_w_bytes as f64 / (1 << 20) as f64,
+            w_layout.stripped_header_bytes as f64 / (1 << 20) as f64,
+            w_layout.excluded_pb_tensors,
+            w_layout.excluded_pb_bytes as f64 / (1 << 20) as f64,
             pb.data.len() as f64 / (1 << 20) as f64,
             kv_mode.name(),
             t0.elapsed()
@@ -3704,6 +4002,7 @@ impl Engine {
             self.ensure_batch(hdr_toks.len().min(self.chunk));
             self.encode_prefill(0, hdr_toks.len(), false, false);
             self.gpu.sync();
+            self.shrink_to_decode_arena();
             *self.host_paged.borrow_mut() = saved_hp;
         }
 
@@ -4610,7 +4909,7 @@ impl Engine {
     }
 
     pub fn ensure_batch(&self, t: usize) {
-        let t = t.div_ceil(64) * 64;
+        let t = t.max(1).div_ceil(32) * 32;
         if t <= self.ba.get().cap {
             return;
         }
@@ -4619,20 +4918,78 @@ impl Engine {
         self.ba.set(nb);
     }
 
-    pub fn release_batch(&self) {
-        if self.ba.get().cap == 0 {
-            return;
-        }
-        self.realloc_act(self.ar.total as usize * 4);
-        self.ba.set(BArena::default());
-    }
-
-    fn realloc_act(&self, bytes: usize) {
+    fn invalidate_graphs(&self) {
         if self.decode_graph.borrow().is_some() || !self.batch_graphs.borrow().is_empty() {
             self.gpu.sync();
             self.decode_graph.borrow_mut().take();
             self.batch_graphs.borrow_mut().clear();
         }
+    }
+
+    fn ensure_trellis_scratch(&self, min_t: usize, min_head_lanes: usize, need_wd: bool) {
+        let Some(tr) = &self.trellis else {
+            return;
+        };
+        let (cur_t, cur_hl, cur_wd, max_head_m) = {
+            let sc = tr.scratch.borrow();
+            (sc.max_t, sc.head_lanes, sc.has_wd, sc.max_head_m)
+        };
+        if cur_t >= min_t && cur_hl >= min_head_lanes && (!need_wd || cur_wd) {
+            return;
+        }
+        let next_t = cur_t.max(min_t);
+        let next_hl = cur_hl.max(min_head_lanes);
+        let next_wd = cur_wd || need_wd;
+        self.gpu.sync();
+        self.invalidate_graphs();
+        let mut sc = tr.scratch.borrow_mut();
+        // Drop previous scratch buffer BEFORE allocating the replacement to avoid a 2x peak.
+        sc.buf = None;
+        *sc = TrellisScratch::alloc(&self.gpu, next_t, next_hl, next_wd, max_head_m);
+    }
+
+    fn shrink_trellis_scratch_to_decode(&self) {
+        let Some(tr) = &self.trellis else {
+            return;
+        };
+        let (needs_shrink, max_head_m) = {
+            let sc = tr.scratch.borrow();
+            (sc.max_t > 1 || sc.head_lanes > 1 || sc.has_wd, sc.max_head_m)
+        };
+        if !needs_shrink {
+            return;
+        }
+        self.gpu.sync();
+        self.invalidate_graphs();
+        let mut sc = tr.scratch.borrow_mut();
+        sc.buf = None;
+        *sc = TrellisScratch::alloc(&self.gpu, 1, 1, false, max_head_m);
+    }
+
+    /// Reclaim prefill / multi-lane scratch (`BArena` tail in `act`, multi-lane/WMMA
+    /// `TrellisScratch`, and `batch_logits`) back to minimal `B=1` decode footprint.
+    /// Subsequent prefill or multi-lane calls re-grow lazily without breaking state.
+    pub fn shrink_to_decode_arena(&self) {
+        if self.ba.get().cap > 0 {
+            self.realloc_act(self.ar.total as usize * 4);
+            self.ba.set(BArena::default());
+        }
+        self.shrink_trellis_scratch_to_decode();
+        if self.batch_logits.borrow().is_some() {
+            if !self.batch_graphs.borrow().is_empty() {
+                self.gpu.sync();
+                self.batch_graphs.borrow_mut().clear();
+            }
+            self.batch_logits.borrow_mut().take();
+        }
+    }
+
+    pub fn release_batch(&self) {
+        self.shrink_to_decode_arena();
+    }
+
+    fn realloc_act(&self, bytes: usize) {
+        self.invalidate_graphs();
         let nb = self.gpu.buffer(bytes);
         self.gpu
             .copy_d2d_async(&self.act.borrow(), 0, &nb, 0, self.ar.total as usize * 4);
@@ -4764,6 +5121,7 @@ impl Engine {
         self.clear_host_paged();
         self.sparse_sum.borrow_mut().take();
         self.sparse_ivf.borrow_mut().take();
+        self.shrink_to_decode_arena();
 
         let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
         let n_swa = N_SLOT - n_full;
@@ -5046,6 +5404,7 @@ impl Engine {
         self.clear_host_paged();
         self.sparse_sum.borrow_mut().take();
         self.sparse_ivf.borrow_mut().take();
+        self.shrink_to_decode_arena();
 
         let n_full = self.slot_kind.iter().filter(|k| !k.0).count();
         let n_swa = N_SLOT - n_full;
@@ -5140,6 +5499,12 @@ impl Engine {
         };
 
         let n_eval = n - 1; // positions 0..n-1 predict toks[1..n]
+        let max_t = n_eval.min(self.chunk);
+        self.ensure_trellis_scratch(
+            max_t,
+            max_t.min(MAX_BATCH_LANES),
+            max_t >= 8 && !self.det_simt_moe.get(),
+        );
         let mut p0 = 0usize;
         while p0 < n_eval {
             let t = (n_eval - p0).min(self.chunk);
@@ -5215,6 +5580,7 @@ impl Engine {
         out[0] = 8.0;
         self.set_active_passes(prev_passes);
         self.reset();
+        self.shrink_to_decode_arena();
         out
     }
 
@@ -5448,11 +5814,15 @@ impl Engine {
         convw_off: u32,
     ) {
         let kv_ptr = self.kv_swa.borrow().ptr;
+        let (xr_ptr, z_ptr) = {
+            let sc = tr.scratch.borrow();
+            (sc.xr_ptr, sc.z_ptr)
+        };
         let ri = TrellisRotInArgs {
             desc_off: tw.desc_off,
             signs_off: tw.signs_off,
             io_off: tw.io_off,
-            xr_ptr: tr.scratch.xr_ptr,
+            xr_ptr,
             x_off: in_off,
             m: tw.m,
             n: tw.n,
@@ -5473,8 +5843,8 @@ impl Engine {
             gamma_off: tw.gamma_off,
             lut_off: tr.lut_off,
             rbs_off: tw.rbs_off,
-            xr_ptr: tr.scratch.xr_ptr,
-            z_ptr: tr.scratch.z_ptr,
+            xr_ptr,
+            z_ptr,
             m: tw.m,
             n: tw.n,
             n_part: 1,
@@ -5492,7 +5862,7 @@ impl Engine {
             signs_off: tw.signs_off,
             scale_off: tw.scale_off,
             io_off: tw.io_off,
-            z_ptr: tr.scratch.z_ptr,
+            z_ptr,
             out_off,
             ldo: tw.m,
             m: tw.m,
@@ -5514,6 +5884,10 @@ impl Engine {
     fn trellis_qkv_dec_grp(&self, tr: &TrellisModel, ops: &[(&TrellisWeight, u32, u32)]) {
         assert!(!ops.is_empty() && ops.len() <= 8);
         let kv_ptr = self.kv_swa.borrow().ptr;
+        let (xr_base, z_base) = {
+            let sc = tr.scratch.borrow();
+            (sc.xr_ptr, sc.z_ptr)
+        };
         let mut ga = TrellisGrpArgs {
             lut_off: tr.lut_off,
             n_ops: ops.len() as u32,
@@ -5536,8 +5910,8 @@ impl Engine {
                 signs_off: tw.signs_off,
                 scale_off: tw.scale_off,
                 io_off: tw.io_off,
-                xr_ptr: tr.scratch.xr_ptr + xr_off,
-                z_ptr: tr.scratch.z_ptr + z_off,
+                xr_ptr: xr_base + xr_off,
+                z_ptr: z_base + z_off,
                 x_off: in_off,
                 out_off,
                 m: tw.m,
@@ -5570,11 +5944,27 @@ impl Engine {
         use_wmma: bool,
     ) {
         let kv_ptr = self.kv_swa.borrow().ptr;
+        let do_wmma = use_wmma && t >= 8 && !self.det_simt_moe.get();
+        let (xr_ptr, z_ptr, wd_ptr) = {
+            let sc = tr.scratch.borrow();
+            assert!(
+                sc.max_t >= t,
+                "TrellisScratch too small for trellis_dense_multi(t={t}, cap={})",
+                sc.max_t
+            );
+            if do_wmma {
+                assert!(
+                    sc.has_wd && sc.wd_ptr != 0,
+                    "TrellisScratch missing wd buffer for WMMA dense prefill(t={t})"
+                );
+            }
+            (sc.xr_ptr, sc.z_ptr, sc.wd_ptr)
+        };
         let ri = TrellisRotInArgs {
             desc_off: tw.desc_off,
             signs_off: tw.signs_off,
             io_off: tw.io_off,
-            xr_ptr: tr.scratch.xr_ptr,
+            xr_ptr,
             x_off: in_off,
             m: tw.m,
             n: tw.n,
@@ -5585,14 +5975,14 @@ impl Engine {
         };
         self.go(cls, "k_trellis_rot_in", kv_ptr, &ri, (t, 1, 1), 256);
 
-        if use_wmma && t >= 8 && !self.det_simt_moe.get() {
+        if do_wmma {
             let wd = TrellisWdecArgs {
                 codes_off: tw.codes_off,
                 desc_off: tw.desc_off,
                 gamma_off: tw.gamma_off,
                 lut_off: tr.lut_off,
                 rbs_off: tw.rbs_off,
-                wd_ptr: tr.scratch.wd_ptr,
+                wd_ptr,
                 m: tw.m,
                 n: tw.n,
                 rbs_g: tw.rbs_g,
@@ -5602,9 +5992,9 @@ impl Engine {
             self.go(cls, "k_trellis_wdec_fp16", kv_ptr, &wd, (total_rows.div_ceil(256), 1, 1), 256);
 
             let gm = TrellisGemmF16Args {
-                wd_ptr: tr.scratch.wd_ptr,
-                xr_ptr: tr.scratch.xr_ptr,
-                z_ptr: tr.scratch.z_ptr,
+                wd_ptr,
+                xr_ptr,
+                z_ptr,
                 m: tw.m,
                 n: tw.n,
                 t: t as u32,
@@ -5625,8 +6015,8 @@ impl Engine {
                 gamma_off: tw.gamma_off,
                 lut_off: tr.lut_off,
                 rbs_off: tw.rbs_off,
-                xr_ptr: tr.scratch.xr_ptr,
-                z_ptr: tr.scratch.z_ptr,
+                xr_ptr,
+                z_ptr,
                 m: tw.m,
                 n: tw.n,
                 n_part: 1,
@@ -5645,7 +6035,7 @@ impl Engine {
             signs_off: tw.signs_off,
             scale_off: tw.scale_off,
             io_off: tw.io_off,
-            z_ptr: tr.scratch.z_ptr,
+            z_ptr,
             out_off,
             ldo: tw.m,
             m: tw.m,
@@ -5674,13 +6064,17 @@ impl Engine {
         cs_off: u32,
         ro_state: bool,
     ) {
+        let (xr_ptr, z_ptr) = {
+            let sc = tr.scratch.borrow();
+            (sc.xr_ptr, sc.z_ptr)
+        };
         // Gate + Up (n_part=2, m=FF, n=E)
         let gu = &tl.gu;
         let ri_gu = TrellisRotInArgs {
             desc_off: gu.desc_off,
             signs_off: gu.signs_off,
             io_off: gu.io_off,
-            xr_ptr: tr.scratch.xr_ptr,
+            xr_ptr,
             x_off,
             sel_off,
             m: gu.m,
@@ -5700,8 +6094,8 @@ impl Engine {
             gamma_off: gu.gamma_off,
             lut_off: tr.lut_off,
             rbs_off: u64::MAX,
-            xr_ptr: tr.scratch.xr_ptr,
-            z_ptr: tr.scratch.z_ptr,
+            xr_ptr,
+            z_ptr,
             sel_off,
             m: gu.m,
             n: gu.n,
@@ -5718,7 +6112,7 @@ impl Engine {
             signs_off: gu.signs_off,
             scale_off: gu.scale_off,
             io_off: gu.io_off,
-            z_ptr: tr.scratch.z_ptr,
+            z_ptr,
             out_off: act_off,
             ldo: gu.m,
             sel_off,
@@ -5739,7 +6133,7 @@ impl Engine {
             desc_off: dn.desc_off,
             signs_off: dn.signs_off,
             io_off: dn.io_off,
-            xr_ptr: tr.scratch.xr_ptr,
+            xr_ptr,
             x_off: act_off,
             sel_off,
             m: dn.m,
@@ -5759,8 +6153,8 @@ impl Engine {
             gamma_off: dn.gamma_off,
             lut_off: tr.lut_off,
             rbs_off: u64::MAX,
-            xr_ptr: tr.scratch.xr_ptr,
-            z_ptr: tr.scratch.z_ptr,
+            xr_ptr,
+            z_ptr,
             sel_off,
             m: dn.m,
             n: dn.n,
@@ -5777,7 +6171,7 @@ impl Engine {
             signs_off: dn.signs_off,
             scale_off: dn.scale_off,
             io_off: dn.io_off,
-            z_ptr: tr.scratch.z_ptr,
+            z_ptr,
             sel_off,
             m: dn.m,
             n: dn.n,
@@ -5790,7 +6184,7 @@ impl Engine {
         self.go(C_DOWN, "k_trellis_rot_out", kv_ptr, &ro_dn, (TOPK, dn_ro_gy, 1), 256);
 
         let comb = TrellisCombArgs {
-            z_ptr: tr.scratch.z_ptr,
+            z_ptr,
             sel_off,
             out_off,
             res_off,
@@ -5819,13 +6213,17 @@ impl Engine {
         max_tiles: usize,
     ) {
         assert!(tile <= 64, "k_trellis_mm_moe_prefill requires tile <= 64");
+        let (xr_ptr, z_ptr) = {
+            let sc = tr.scratch.borrow();
+            (sc.xr_ptr, sc.z_ptr)
+        };
         // Gate + Up (n_part=2, m=FF, n=E)
         let gu = &tl.gu;
         let ri_gu = TrellisRotInArgs {
             desc_off: gu.desc_off,
             signs_off: gu.signs_off,
             io_off: gu.io_off,
-            xr_ptr: tr.scratch.xr_ptr,
+            xr_ptr,
             x_off,
             perm_off,
             tiles_off,
@@ -5846,8 +6244,8 @@ impl Engine {
             gamma_off: gu.gamma_off,
             lut_off: tr.lut_off,
             rbs_off: u64::MAX,
-            xr_ptr: tr.scratch.xr_ptr,
-            z_ptr: tr.scratch.z_ptr,
+            xr_ptr,
+            z_ptr,
             tiles_off,
             ntiles_off,
             m: gu.m,
@@ -5866,7 +6264,7 @@ impl Engine {
             signs_off: gu.signs_off,
             scale_off: gu.scale_off,
             io_off: gu.io_off,
-            z_ptr: tr.scratch.z_ptr,
+            z_ptr,
             out_off: act_off,
             ldo: gu.m,
             tiles_off,
@@ -5888,7 +6286,7 @@ impl Engine {
             desc_off: dn.desc_off,
             signs_off: dn.signs_off,
             io_off: dn.io_off,
-            xr_ptr: tr.scratch.xr_ptr,
+            xr_ptr,
             x_off: act_off,
             perm_off,
             tiles_off,
@@ -5909,8 +6307,8 @@ impl Engine {
             gamma_off: dn.gamma_off,
             lut_off: tr.lut_off,
             rbs_off: u64::MAX,
-            xr_ptr: tr.scratch.xr_ptr,
-            z_ptr: tr.scratch.z_ptr,
+            xr_ptr,
+            z_ptr,
             tiles_off,
             ntiles_off,
             m: dn.m,
@@ -5929,7 +6327,7 @@ impl Engine {
             signs_off: dn.signs_off,
             scale_off: dn.scale_off,
             io_off: dn.io_off,
-            z_ptr: tr.scratch.z_ptr,
+            z_ptr,
             out_off: yd_off,
             ldo: dn.m,
             tiles_off,
@@ -5946,13 +6344,23 @@ impl Engine {
 
     fn trellis_head(&self, tr: &TrellisModel, x_off: u32, out_off: u32, ldo: u32, t: usize, out_to_kv: Option<u64>) {
         let kv_ptr = out_to_kv.unwrap_or_else(|| self.kv_swa.borrow().ptr);
+        let (xr_ptr, z_ptr, head_tmp_ptr) = {
+            let sc = tr.scratch.borrow();
+            assert!(
+                sc.max_t >= t && sc.head_lanes >= t,
+                "TrellisScratch too small for trellis_head(t={t}, max_t={}, head_lanes={})",
+                sc.max_t,
+                sc.head_lanes
+            );
+            (sc.xr_ptr, sc.z_ptr, sc.head_tmp_ptr)
+        };
         let mut row_base = 0u32;
         for g in &tr.head.groups {
             let ri = TrellisRotInArgs {
                 desc_off: g.desc_off,
                 signs_off: g.signs_off,
                 io_off: u64::MAX,
-                xr_ptr: tr.scratch.xr_ptr,
+                xr_ptr,
                 x_off,
                 m: g.m,
                 n: g.n,
@@ -5969,8 +6377,8 @@ impl Engine {
                 gamma_off: g.gamma_off,
                 lut_off: tr.lut_off,
                 rbs_off: g.rbs_off,
-                xr_ptr: tr.scratch.xr_ptr,
-                z_ptr: tr.scratch.z_ptr,
+                xr_ptr,
+                z_ptr,
                 m: g.m,
                 n: g.n,
                 n_part: 1,
@@ -5994,8 +6402,8 @@ impl Engine {
                 scale_off: g.scale_off,
                 io_off: u64::MAX,
                 head_rs_off: tr.head.rs_off,
-                z_ptr: tr.scratch.z_ptr,
-                dst_ptr: tr.scratch.head_tmp_ptr,
+                z_ptr,
+                dst_ptr: head_tmp_ptr,
                 m: g.m,
                 n: g.n,
                 n_part: 1,
@@ -6011,7 +6419,7 @@ impl Engine {
         let ha = TrellisHeadArgs {
             dense_off: tr.head.dense_off,
             idx_off: tr.head.idx_off,
-            head_tmp_ptr: tr.scratch.head_tmp_ptr,
+            head_tmp_ptr,
             x_off,
             out_off,
             ldo,
@@ -6321,6 +6729,11 @@ impl Engine {
                 ikvc2_sparse,
                 ikvc2_edit_gen,
                 active_passes: self.active_passes.get(),
+                tr_scratch_ptr: self
+                    .trellis
+                    .as_ref()
+                    .map(|tr| tr.scratch.borrow().base_ptr())
+                    .unwrap_or(0),
             };
             let mut slot = self.decode_graph.borrow_mut();
             let hit = slot.as_ref().is_some_and(|(k, _)| *k == key);
@@ -6328,6 +6741,29 @@ impl Engine {
                 if slot.is_some() {
                     self.gpu.sync();
                     *slot = None;
+                }
+                // Preload any optional mode-specific kernels BEFORE cuStreamBeginCapture
+                // so CUDA_MODULE_LOADING=LAZY never faults a module function mid-capture.
+                if lcd.enabled() {
+                    self.gpu.preload(&["k_loopcd_blend"]);
+                }
+                if self.det_simt_moe.get() && self.trellis.is_some() {
+                    self.gpu.preload(&["k_trellis_mm_dec"]);
+                }
+                if ikvc_ptr != 0 {
+                    self.gpu.preload(&["k_attn_ikvc"]);
+                }
+                if hp_active {
+                    self.gpu.preload(&[
+                        "k_slab_plan",
+                        "k_slab_gather_wht4",
+                        "k_attn_sparse_wht2_paged",
+                    ]);
+                } else if sp_nfar > 0 && ikvc2_ptr == 0 {
+                    self.gpu.preload(&["k_attn_sparse_wht2"]);
+                    if ivf_cl_ptr != 0 {
+                        self.gpu.preload(EMEANS_KERNELS);
+                    }
                 }
                 let g = self.gpu.capture_graph(|| {
                     self.encode_step_inner(pos, logits, argmax, Some((swa_nsplit, full_nsplit)));
@@ -7494,6 +7930,11 @@ impl Engine {
         };
         let _ = pfx_len;
         self.ensure_batch(t);
+        self.ensure_trellis_scratch(
+            t,
+            t.min(MAX_BATCH_LANES),
+            t >= 8 && !self.det_simt_moe.get(),
+        );
         let b = self.ba.get();
         if let Some(tr) = &self.trellis {
             self.trellis_embed(tr, b.vec(0), b.vec(0), p0 as u32, 0, t);
@@ -7618,6 +8059,7 @@ impl Engine {
         };
         let _ = pfx_len;
         assert!(t <= self.ba.get().cap, "batch arena not allocated");
+        self.ensure_trellis_scratch(t, 1, t >= 8 && !self.det_simt_moe.get());
         let b = self.ba.get();
         if let Some(tr) = &self.trellis {
             self.trellis_embed(tr, b.vec(0), b.vec(0), p0 as u32, 0, t);
@@ -8454,6 +8896,7 @@ impl Engine {
             self.reserve_lane(item.lane, need, true);
         }
         self.ensure_batch(b);
+        self.ensure_trellis_scratch(b, b, false);
         let blogits_ptr = {
             let mut slot = self.batch_logits.borrow_mut();
             if slot.is_none() {
@@ -8615,8 +9058,53 @@ impl Engine {
                 any_sampled,
                 prefix_ptr,
                 active_passes: self.active_passes.get(),
+                tr_scratch_ptr: self
+                    .trellis
+                    .as_ref()
+                    .map(|tr| tr.scratch.borrow().base_ptr())
+                    .unwrap_or(0),
             };
             let mut map = self.batch_graphs.borrow_mut();
+            if !map.contains_key(&key) {
+                // Preload multi-lane kernels BEFORE cuStreamBeginCapture.
+                self.gpu.preload(&[
+                    "k_mix",
+                    "k_mix_b",
+                    "k_mv_b4",
+                    "k_mv_b8",
+                    "k_mv_b16",
+                    "k_ctrl_apply_b",
+                    "k_attn_lanes",
+                    "k_attn_combine_lanes",
+                    "k_postconv_lanes",
+                    "k_topk_b",
+                    "k_moe_route",
+                    "k_moe_comb_b",
+                    "k_argmax1_b",
+                    "k_argmax2_b",
+                    "k_sample_filter",
+                ]);
+                if self.trellis.is_some() {
+                    self.gpu.preload(&[
+                        "k_trellis_embed",
+                        "k_trellis_rot_in",
+                        "k_trellis_mm_dec",
+                        "k_trellis_mm_moe_simt",
+                        "k_trellis_rot_out",
+                        "k_trellis_head_dense",
+                        "k_trellis_head_gather",
+                    ]);
+                } else {
+                    self.gpu.preload(&[
+                        "k_embed_lanes",
+                        "k_moe_dir_gu_b",
+                        "k_moe_dir_dn_b",
+                    ]);
+                }
+                if self.kv_mode == KvMode::Kv4 {
+                    self.gpu.preload(&["k_attn_ikvc_v2_lanes"]);
+                }
+            }
             let g = map
                 .entry(key)
                 .or_insert_with(|| self.gpu.capture_graph(encode_batch_body));
@@ -9142,5 +9630,248 @@ mod tests {
         assert_eq!(slot_of(2, 6), 36);
         assert_eq!(slot_of(2, 17), 47);
         assert_eq!(slot_of(0, 23), 23);
+    }
+
+    #[test]
+    fn test_weight_layout_compaction_and_wsp_overlay_remap() {
+        use std::io::Write;
+
+        // Build a valid synthetic GGUF v3 file with a header+metadata prefix,
+        // two pb-only F32/BF16 control tensors, a Trellis weight tensor, and a Q4_K weight tensor.
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"GGUF");
+        hdr.extend_from_slice(&3u32.to_le_bytes()); // version
+        hdr.extend_from_slice(&4u64.to_le_bytes()); // n_tensors
+        hdr.extend_from_slice(&1u64.to_le_bytes()); // n_kv
+        // 1 KV entry: general.architecture = "inkling2_loop" (pad header/vocab space)
+        let k = b"general.architecture";
+        hdr.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(k);
+        hdr.extend_from_slice(&8u32.to_le_bytes()); // string
+        let v = "inkling2_loop".repeat(256); // ~3.3 KiB header payload
+        hdr.extend_from_slice(&(v.len() as u64).to_le_bytes());
+        hdr.extend_from_slice(v.as_bytes());
+
+        // Tensor payloads:
+        //   0: blk.11.attn_norm.weight       (F32, [64], 256 B)       -> pb only (EXCLUDED from w)
+        //   1: blk.11.attn_q.trellis_scale   (F32, [16], 64 B)        -> w (INCLUDED)
+        //   2: blk.11.ffn_gate_inp.weight    (BF16, [64, 16], 2048 B) -> pb only (EXCLUDED from w)
+        //   3: blk.11.attn_q.weight          (Q4_K, [256, 2], 288 B)  -> w (INCLUDED)
+        let tspecs: &[(&str, &[u64], u32, u64)] = &[
+            ("blk.11.attn_norm.weight", &[64], T_F32, 256),
+            ("blk.11.attn_q.trellis_scale", &[16], T_F32, 64),
+            ("blk.11.ffn_gate_inp.weight", &[64, 16], T_BF16, 2048),
+            ("blk.11.attn_q.weight", &[256, 2], T_Q4_K, 288),
+        ];
+        let mut rel_off = 0u64;
+        let mut rel_offs = Vec::new();
+        for &(name, dims, ty, nbytes) in tspecs {
+            rel_off = (rel_off + 31) & !31;
+            rel_offs.push(rel_off);
+            hdr.extend_from_slice(&(name.len() as u64).to_le_bytes());
+            hdr.extend_from_slice(name.as_bytes());
+            hdr.extend_from_slice(&(dims.len() as u32).to_le_bytes());
+            for &d in dims {
+                hdr.extend_from_slice(&d.to_le_bytes());
+            }
+            hdr.extend_from_slice(&ty.to_le_bytes());
+            hdr.extend_from_slice(&rel_off.to_le_bytes());
+            rel_off += nbytes;
+        }
+        while hdr.len() % 32 != 0 {
+            hdr.push(0);
+        }
+        let data_off = hdr.len();
+        let mut file_bytes = hdr;
+        file_bytes.resize(data_off + rel_off as usize, 0);
+
+        // Fill distinct deterministic bytes for every tensor
+        let norm_bytes: Vec<u8> = (0..64u32).flat_map(|i| (1.0f32 + i as f32 * 0.1).to_le_bytes()).collect();
+        let scale_bytes: Vec<u8> = (0..16u32).flat_map(|i| (2.0f32 + i as f32 * 0.25).to_le_bytes()).collect();
+        let router_bytes: Vec<u8> = (0..1024u16).flat_map(|i| i.to_le_bytes()).collect();
+        let mut q4_bytes = vec![0u8; 288];
+        for (i, b) in q4_bytes.iter_mut().enumerate() {
+            *b = ((i * 37 + 13) & 0xFF) as u8;
+        }
+        let payloads: [&[u8]; 4] = [&norm_bytes, &scale_bytes, &router_bytes, &q4_bytes];
+        for (idx, p) in payloads.iter().enumerate() {
+            let s = data_off + rel_offs[idx] as usize;
+            file_bytes[s..s + p.len()].copy_from_slice(p);
+        }
+
+        let tmp = format!("/tmp/inky_test_wlayout_{}.gguf", std::process::id());
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            f.write_all(&file_bytes).unwrap();
+        }
+        let g = Gguf::open(&tmp).unwrap();
+        let mut pb = Pb::new();
+        let _ = pb.f32(&g, "blk.11.attn_norm.weight");
+        let _ = pb.bf16(&g, "blk.11.ffn_gate_inp.weight");
+
+        let layout = WeightLayout::build(&g, &pb.spans);
+        assert_eq!(layout.excluded_pb_tensors, 2);
+        assert_eq!(layout.excluded_pb_bytes, 256 + 2048);
+        assert_eq!(layout.stripped_header_bytes, data_off as u64);
+        assert_eq!(layout.spans.len(), 2);
+        assert!(layout.total_bytes < g.file_len);
+        // Optional sentinel u64::MAX must map to u64::MAX
+        assert_eq!(layout.dev_off(u64::MAX), u64::MAX);
+
+        let scale_t = g.tensor("blk.11.attn_q.trellis_scale");
+        let q4_t = g.tensor("blk.11.attn_q.weight");
+        let norm_t = g.tensor("blk.11.attn_norm.weight");
+        assert!(layout.try_dev_off(norm_t.file_off).is_none());
+
+        let scale_dev = layout.dev_off(scale_t.file_off);
+        let q4_dev = layout.dev_off(q4_t.file_off);
+        assert_eq!(scale_dev % 256, 0);
+        assert_eq!(q4_dev % 256, 0);
+        assert_eq!(scale_dev, 0);
+        assert_eq!(q4_dev, 256); // 64 B rounded up to 256 B alignment
+
+        // Verify span-streamed pread packs exact bytes & zeros alignment gaps
+        let span_tuples = layout.span_tuples();
+        let mut packed = vec![0xAAu8; layout.total_bytes];
+        let mut cursor = 0usize;
+        let fr = fill_span_window_from_fd(
+            g.raw_fd(),
+            &mut packed,
+            0,
+            &span_tuples,
+            &mut cursor,
+        );
+        assert!(fr.is_some());
+        assert_eq!(&packed[scale_dev as usize..scale_dev as usize + 64], &scale_bytes[..]);
+        assert!(packed[64..256].iter().all(|&b| b == 0), "inter-span padding must be zeroed");
+        assert_eq!(&packed[q4_dev as usize..q4_dev as usize + 288], &q4_bytes[..]);
+        assert!(packed[256 + 288..].iter().all(|&b| b == 0), "trailing padding must be zeroed");
+
+        // Verify WSP patch w_overlays remap cleanly through WeightLayout::dev_off
+        let patch_json = r#"{
+            "name": "test_layout_wsp",
+            "ops": [
+                { "tensor": "blk.11.attn_q.trellis_scale", "op": "scale", "value": 2.0 },
+                { "tensor": "blk.11.attn_norm.weight", "op": "scale", "value": 1.5 }
+            ]
+        }"#;
+        let patch = crate::wsp::WspPatch::parse_json(patch_json).unwrap();
+        let swa = vec![true; N_PHYS];
+        let (w_overlays, rep) = patch.apply_all(&g, &swa, &mut pb.data, &pb.spans).unwrap();
+        assert_eq!(rep.pb_tensors_edited, 1);
+        assert_eq!(rep.w_tensors_edited, 1);
+        assert_eq!(w_overlays.len(), 1);
+        let (ov_file_off, ov_bytes) = &w_overlays[0];
+        assert_eq!(*ov_file_off as u64, scale_t.file_off);
+        let ov_dev = layout.dev_off(*ov_file_off as u64) as usize;
+        assert_eq!(ov_dev, scale_dev as usize);
+        assert_eq!(ov_bytes.len(), 64);
+        let first_val = f32::from_le_bytes(ov_bytes[0..4].try_into().unwrap());
+        assert!((first_val - 4.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_fill_span_window_multi_chunk_and_parallel_stripes() {
+        use std::io::Write;
+        use std::os::unix::io::AsRawFd;
+
+        // 6 MiB synthetic file (> 4 MiB threshold) to exercise 4-thread parallel stripe path
+        // plus multi-window spanning across a 2 MiB window boundary!
+        let mut src = vec![0u8; 6 << 20];
+        for (i, b) in src.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(131) ^ (i >> 8)) & 0xFF) as u8;
+        }
+        let tmp = format!("/tmp/inky_test_span_win_{}.bin", std::process::id());
+        {
+            let mut f = std::fs::File::create(&tmp).unwrap();
+            f.write_all(&src).unwrap();
+        }
+        let file = std::fs::File::open(&tmp).unwrap();
+        // Skip first 4096 bytes (header) and a middle 1 MiB excluded pb hole
+        let s0 = (4096u64, 0u64, (2 << 20) + 137);
+        let dev1 = (s0.1 + s0.2 + 255) & !255;
+        let s1 = ((3 << 20) + 512, dev1, (2 << 20) + 777);
+        let total = ((s1.1 + s1.2 + 255) & !255) as usize;
+        let spans = [s0, s1];
+
+        // Pass 1: single >4 MiB window (exercises 4-thread parallel scope)
+        let mut out_par = vec![0x55u8; total];
+        let mut cur = 0usize;
+        fill_span_window_from_fd(file.as_raw_fd(), &mut out_par, 0, &spans, &mut cur);
+
+        // Pass 2: chunked across 1 MiB windows (exercises span clipping across boundaries)
+        let mut out_win = vec![0x77u8; total];
+        let mut cur2 = 0usize;
+        let win_sz = 1 << 20;
+        let mut pos = 0usize;
+        while pos < total {
+            let n = win_sz.min(total - pos);
+            fill_span_window_from_fd(
+                file.as_raw_fd(),
+                &mut out_win[pos..pos + n],
+                pos as u64,
+                &spans,
+                &mut cur2,
+            );
+            pos += n;
+        }
+
+        assert_eq!(out_par, out_win);
+        assert_eq!(
+            &out_par[s0.1 as usize..(s0.1 + s0.2) as usize],
+            &src[s0.0 as usize..(s0.0 + s0.2) as usize]
+        );
+        assert_eq!(
+            &out_par[s1.1 as usize..(s1.1 + s1.2) as usize],
+            &src[s1.0 as usize..(s1.0 + s1.2) as usize]
+        );
+        // Padding gap between s0 and s1 must be zero
+        assert!(out_par[(s0.1 + s0.2) as usize..s1.1 as usize].iter().all(|&b| b == 0));
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_trellis_scratch_and_barena_vram_sizing() {
+        let max_head_m = 200_064usize;
+        let (xr1, z1, wd1, ht1, tot1) = trellis_scratch_sizes(1, 1, false, max_head_m);
+        let (_, _, wd_pf, ht_16, tot_legacy32) = trellis_scratch_sizes(32, MAX_BATCH_LANES, true, max_head_m);
+
+        // B=1 decode scratch omits 13.50 MiB wd and stays < 2.0 MiB total
+        assert_eq!(wd1, 0);
+        assert_eq!(wd_pf, (NH * HD) * E * 2); // 13.50 MiB
+        assert!(tot1 < (2 << 20), "B=1 scratch expected <2 MiB, got {tot1}");
+        assert!(ht_16 >= 16 * ht1 - 256);
+        assert!(
+            tot_legacy32 - tot1 > (35 << 20),
+            "expected >35 MiB saved vs legacy B=16+wd scratch, got {}",
+            tot_legacy32 - tot1
+        );
+        // Verify grouped QKV decode (up to 8 ops) fits comfortably in xr1 and z1
+        assert!(xr1 >= 8 * (((NH * HD * 4) + 255) & !255));
+        assert!(z1 >= 8 * (((NH * HD * 4) + 255) & !255));
+
+        // Verify BArena(32) and legacy BArena(64) vs decode Arena savings
+        let ar = Arena::new(MAX_SPLIT, 200_064);
+        let ba32 = BArena::new(ar.total, 32, KvMode::Kv4.row_bytes());
+        let ba64 = BArena::new(ar.total, 64, KvMode::Kv4.row_bytes());
+        let ar_bytes = ar.total as usize * 4;
+        let ba32_bytes = ba32.end as usize * 4;
+        let ba64_bytes = ba64.end as usize * 4;
+        assert!(
+            ba32_bytes - ar_bytes > (16 << 20),
+            "expected >16 MiB BArena(32) delta, got {}",
+            ba32_bytes - ar_bytes
+        );
+        assert!(
+            ba64_bytes - ar_bytes > (30 << 20),
+            "expected >30 MiB BArena(64) delta, got {}",
+            ba64_bytes - ar_bytes
+        );
+        assert!(
+            ba64_bytes - ba32_bytes > (15 << 20),
+            "expected >15 MiB saved by 32-aligned BArena vs 64-aligned"
+        );
     }
 }

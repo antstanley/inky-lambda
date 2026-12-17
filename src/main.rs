@@ -717,6 +717,7 @@ fn pack(o: &Opts) {
         p0 += t;
     }
     eng.gpu.sync();
+    eng.shrink_to_decode_arena();
     let pf_s = t_pf.elapsed().as_secs_f64();
 
     let t_ex = Instant::now();
