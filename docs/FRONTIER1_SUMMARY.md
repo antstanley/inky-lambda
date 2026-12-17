@@ -101,12 +101,27 @@ While `7.81%` unmerged (`--hi-max-per-page 10`) scores **`5/5`** on repetitive `
 
 ---
 
-## 3. Practical Regime Boundary & Concrete Next Steps
+## 3. Practical Regime Boundary, Consolidated Retrieval/VRAM Matrix & Concrete Next Steps
+
+### Consolidated Retrieval, Accuracy & Sub-6 GiB T4 VRAM Matrix (`Majorana-1-1.5bpw`, `4.67 GiB`)
+
+| Mode (`7.81%` `hi` + `8:1` `bg` for `IKVC2`) | `1M` T4 Min VRAM Cap (`<= 6.0 GiB`?) | `1M` T4 Decode (`tok/s`) | `262K` T4 Mean KL / Top-1 (`n=240`) | `1M` L40S Mean KL / Top-1 (`n=240`) | `10K` Telemetry NIAH | `1M` Real-Paper NIAH (`8`-char / `11`-char) | `49`-Q Macro-RAG (`REG-20` + `Complex-30`) | Recommended Workload |
+| :--- | :--- | ---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`WHT-KV4`** *(full GPU `M=1`)* | `> 13.5 GiB` (**OOM**) | OOM (`26.1` L40S) | `0.0000` / `100.0%` | `0.0000` / `100.0%` | `5/5` | `10/15` / `10/15` | **`37/49` (`75.5%`)** | Uncompressed full-GPU reference (`16+ GiB` VRAM) |
+| **`WHT-KV4` + Host-Paged MFlashKV** | **`~5.3 GiB`** (`454.5 MiB` KV + RAM) | `43.0` L4 / `84.4` L40S* | `0.0000` / `100.0%` | `0.0000` / `100.0%` | `5/5` | `10/15` *(unmerged ref)* | **`20/20` + `28/30`*** | Dense multi-fact scientific Q&A on `6–8 GiB` GPUs + Host RAM |
+| **`IKVC2-KV4 + Sparse4L`** (`1,332 B/t`) | `6,272 MiB` (`6.13 GiB`, OOM `6.0`) | **`28.47`** (`75.2` L40S) | `0.2664` / `78.3%` *(dense)* | `0.2554` / `72.9%` *(dense)* | `5/5` *(dense)* | **`13/15` (`86.7%`)** / `4/15` | *(8:1 bg collapse)* | Fastest `1M` verbatim-prefix retrieval on `8 GiB` GPUs |
+| **`IKVC2-KV4` Dense** (`1,192 B/t`) | **`6,144 MiB` (`6.00 GiB`, PASS)** | `12.24` (`47.0` L40S) | **`0.2664` / `78.3%`** | **`0.2554` / `72.9%`** | **`5/5`** | **`12/15` (`80.0%`)** / **`5/15`** | *(8:1 bg collapse)* | Highest-accuracy GPU-only `1M` preset fitting strict `6.00 GiB` |
+| **`IKVC2-KV2 + Sparse4L`** (`992 B/t`) | **`5,952 MiB` (`5.81 GiB`, PASS)** | **`28.53`** (`75.0` L40S) | `0.4733` / `71.7%` | `0.5925` / `67.5%` | `5/5` *(dense)* | `4/15` / `1/15` (`3/15` @ `262K`) | `2/49` (`4.1%`) | Fast (`28.5 tok/s`) `<6.0 GiB` `1M` logs, overview Q&A & `SharedPrefix` |
+| **`IKVC2-KV2` Dense** (`852 B/t`) | **`5,792 MiB` (`5.66 GiB`, PASS)** | `12.36` (`46.2` L40S) | `0.3726` / `75.0%` | `0.3729` / `72.5%` | **`5/5`** | `4/15` / `1/15` (`3/15` @ `262K`) | `2/20` (`REG-20`) | Balanced `<5.7 GiB` `1M` dense serving & `262K` telemetry |
+| **`IKVC2-PCA64`** (`Sparse4L` / Dense) | **`5,792` / `5,632 MiB` (`5.66` / `5.50 GiB`, PASS)** | **`28.32`** / `13.71` | `0.5701` / `70.8%` | — | `5/5` L40S / `3/5` L4 | `0/15` *(262K)* | *(8:1 bg + PCA blur)* | Minimum-VRAM (`5.50–5.66 GiB`) `1M` coarse overview conditioning |
+| **`IKVC1 16x`** / **`random` sham** | `< 5.6` / `~5.8 GiB` | `54.8` / `46.2` (L40S) | `0.5988` (`69.6%`) · `0.3855` (`75.4%`) | `0.4484` (`72.9%`) · `0.3296` (`71.3%`) | `0/5` · `0/5` | `0/15` · `0/15` (`0/45` pooled) | `2/49` · `0/49` | Uniform-merge & random-salience negative controls |
+
+*(\*Host-Paged MFlashKV decode speed and `20/20` `REG-20` + `28/30` `Complex-30` scores are from the routed `16.74M` pool benchmarks. Full cross-track context and detailed breakdown appear in [`WSP_ILOGS_SYNTHESIS.md` §2.4](WSP_ILOGS_SYNTHESIS.md#24-frontier-1-ikvc2-sub-6-gib-tesla-t4-validation-and-retrieval--accuracy-profile).)*
 
 | Workload Regime | Recommended KV Architecture | Empirical Basis |
 | :--- | :--- | :--- |
-| **Repetitive logs/telemetry, sparse isolated needles, broad overview Q&A, high-concurrency `SharedPrefix` under tight VRAM** | **`IKVC2-KV2` / `IKVC2-KV4` + `Basin4 Sparse4L`** (`850–1,332 B/tok`, `1M` fits `8 GB` GPU) | `5/5` telemetry NIAH (`0/5` `IKVC1`/sham), `3/3` overview Q&A, `13/15` `1M` 8-char prefix at `75.2 tok/s` (`2.88×` vs `WHT-KV4`), `34.8×` less `B=8` prefix KV. |
-| **Dense multi-token factual Q&A over research papers / `16.74M` Macro-RAG (`REG-20`, `Complex-30`)** | **Unmerged `M = 1` KV:** `WHT-KV4` + Tier-2 Host-RAM Paged MFlashKV (`454.5 MiB` GPU VRAM, `84.4 tok/s` L40S / `43.0 tok/s` L4) — or unmerged `M = 1` `WHT-KV2` (`4.25 KiB/tok`) | Dense research prose cannot discard `92.2%` of token resolution into `8:1` averages (`2/49` vs `37/49` `WHT-KV4`, $p < 10^{-10}$); Host-Paged MFlashKV retains `28/30` `Complex-30` & `20/20` `REG-20` in `454.5 MiB` active VRAM. |
+| **Repetitive logs/telemetry, sparse isolated needles, broad overview Q&A, high-concurrency `SharedPrefix` under tight VRAM** | **`IKVC2-KV4` Dense** (`6.00 GiB` T4) / **`IKVC2-KV2 + Sparse4L`** (`5.81 GiB` T4) / **`IKVC2-KV4 + Sparse4L`** (`6.13 GiB` T4, `8 GB` GPU) | `5/5` telemetry NIAH (`0/5` `IKVC1`/sham), `3/3` overview Q&A, `12/15–13/15` `1M` 8-char prefix (`75.2 tok/s` L40S / `28.5 tok/s` T4), `34.8×` less `B=8` prefix KV. |
+| **Dense multi-token factual Q&A over research papers / `16.74M` Macro-RAG (`REG-20`, `Complex-30`)** | **Unmerged `M = 1` KV:** `WHT-KV4` + Tier-2 Host-RAM Paged MFlashKV (`454.5 MiB` GPU VRAM, `~5.3 GiB` total VRAM, `84.4 tok/s` L40S / `43.0 tok/s` L4) — or unmerged `M = 1` `WHT-KV2` (`4.25 KiB/tok`) | Dense research prose cannot discard `92.2%` of token resolution into `8:1` averages (`2/49` vs `37/49` `WHT-KV4`, $p < 10^{-10}$); Host-Paged MFlashKV retains `28/30` `Complex-30` & `20/20` `REG-20` in `454.5 MiB` active VRAM. |
 
 **Concrete Post-Freeze Follow-Ups (not run during Frontier 1 to keep held-out sets uncontaminated):**
 1. **Compound Identifier Guard:** Extend `is_verbatim_guard` to protect contiguous hyphenated alphanumeric runs (`[A-Z0-9]+(-[A-Z0-9]+)+`) rather than single BPE pieces, targeting the `13/15` 8-char prefix → `4/15` exact 11-char gap on `IKVC2-KV4`.

@@ -1,24 +1,27 @@
 # Master Synthesis: Weight-Space Programming, `ilogs` Lossless Compression & Four-Tier Memory Architecture on `inky-lambda`
 
-> **Executive TL;DR:** Across three parallel experimental tracks merged into `main`—spanning **`1,000` live empirical benchmark rows** on AWS EC2 **NVIDIA L4 (`24 GB`)** and **NVIDIA L40S (`48 GB`)** Spot GPUs while strictly preserving **`Cargo.toml` = `libc = "0.2"` ONLY** (`75/75` unit tests passing, `0` compiler warnings)—we unified MIT CSAIL's zero-SGD *Weight-Space Programming* (`<0.05%` direct weight editing), Voyage AI's *`ilogs`* lossless LLM compression, and `inky-lambda`'s `inkling2_loop` (`26.07B` total / `3.4B` active) + `Majorana-1` (`1.5–1.7 bpw`) `.ikv` architecture into a single closed **Four-Tier Memory Hierarchy**:
+> **Executive TL;DR:** Across three Wave 1 experimental tracks plus the merged **Frontier 1 (`IKVC2`)** and **Sub-6 GiB Physical Tesla T4 (`sm_75`)** validation waves on `main`—backed by **`51` canonical CSV datasets** under `data/` (`1,000` Wave 1 rows + `217` Frontier 1 rows + `114` Tesla T4 rows) across AWS EC2 **NVIDIA Tesla T4 (`16 GB`, `sm_75`, `70W`)**, **NVIDIA L4 (`24 GB`, `sm_89`, `72W`)**, and **NVIDIA L40S (`48 GB`, `sm_89`)** GPUs while strictly preserving **`Cargo.toml` = `libc = "0.2"` ONLY** (**`83/83`** unit tests passing, `0` compiler warnings)—we unified zero-SGD *Weight-Space Programming* (`<0.05%` direct weight editing), *`ilogs`*-style lossless LLM compression, and `inky-lambda`'s `inkling2_loop` (`26.07B` total / `3.4B` active) + `Majorana-1` (`1.5–1.7 bpw`) `.ikv` / `.ikvc2` architecture into a single closed **Four-Tier Memory Hierarchy**:
 > - **Track 1 (Zero-SGD Weight-Space Programming — `src/wsp.rs`):** Disproved the bit-identical control-plane assumption (`120/502` frozen vs. **`382/502` QAT-calibrated** in `Majorana-1`), healed cross-quant `.ikv` drift by **`+6.7 pp`** on Bulk `Complex-30` (`24/30 → 26/30`, `0` regressions) and **`-5.5%` PCIe fault DMA** on HERO `REG-20` with **1 scalar (`log_alpha = 0.085`)**, **tripled `725.4K` blind-`k=4` `Basin4` recall (`2/12 → 6/12`, `+33.3 pp`, orthogonal union `9/12`)** via `1` scalar or `432` scales on `blk.11` with **zero NIAH selectivity loss down to `K = 4` (`0.20%` of `256K` context)**, and explained why unedited `Majorana-1` naturally hits `6/12` (`3.0×` `Q4_K_M`).
 > - **Track 2 (`ilogs` Lossless Compression & Direct-Compressed `.ikvc` Potato-KV — `src/compress.rs` + `k_attn_ikvc`):** Eliminated `64/64` FP16/FP32 token-0 drift (`0.000000e0` unified `det_simt_moe`), achieved **`21.36×` (`0.375 bpb` / `0.024 bpb` Shannon, `10.84×` smaller than `zstd -19`)** via zero-prefill `.ikv` dictionary conditioning (`102/102` BLAKE3 exact), accelerated unzip **`3.31×`** via `--spec-unzip` (`82.7 tok/s`, `22.57 tok/call`) and **`159–173 tok/s`** via 8-lane `SharedPrefix`, and ran **`1,048,576` (`1M`) tokens directly in `5.84 GiB` total `nvidia-smi` VRAM @ `55.0 tok/s`** (`ikvc_16x_kv2_m8`, `60.2×` vs. FP16) while zero-SGD NoPE weight editing cut KL **`-66%`** and rescued 5-depth PCA `r=64` NIAH (**`0/5 → 3/5`** on `Majorana-1`, **`1/5 → 4/5`** on `Q4_K_M`).
 > - **Track 3 (Loop Pruning/Healing, `.ikvz` Entropy Ceiling & 3-Tier Law — `src/tier3.rs`):** Discovered a **non-monotonic LoopCD pruning manifold** where **`1-pass` (`24` slots, `-50%` depth) beats unhealed `2-pass` (`36` slots) in `4/6` suites at `2.02–2.13×` speedup** (`240 tok/s` decode / `6,870 tok/s` prefill; `18/18` 64-bit AC BLAKE3 exact), pinned the hard lossless ceiling of `WHT-KV4` `.ikv` at **`1.186×–1.247×`** across `2.51 GiB` of real cartridges (zero-dep `.ikvz` rANS at `125–163 MiB/s`; split-stream `zstd -3` beating `zstd -19` raw **`104×–110×` faster**), and proved a closed **`0.87` hydrations/month (`~1` per `35` days)** Tier-1/2 vs. Tier-3 break-even cutting `1B`-token S3 cost from **`$200.28/mo → $0.0049–$0.0133/mo`**.
+> - **Frontier 1 (`IKVC2`) & Sub-6 GiB Physical Tesla T4 (`sm_75`) Validation (`src/ikvc2.rs`, `src/cuda.rs`, `src/engine.rs`):** Implemented Adaptive Salience-Split `.ikvc v2` (`695–1,332 B/tok`, `7.81%` unmerged + `8:1` background + embedded `Basin4 Sparse4L`) and four mathematically lossless VRAM trims (`-236.0 MiB` `cu_used`, `32/32` & `64/64` greedy bit-exact parity, `3/3` determinism). On physical **Tesla T4 (`sm_75`, `70W`)**, **5 of 6 `1,048,576`-token real non-repeating profiles pass hard `--vram-cap-mib 6144` (`6.00 GiB`) `cuMemAlloc` ballast** (`5,632–6,144 MiB`, up to `28.53 tok/s` `Sparse4L`). At `1M` real ML papers, `IKVC2-KV4` reaches `0.2554` mean KL (`-43.0%` vs `IKVC1 16x`), **`12/15` (`80.0%`, $p = 0.00049$)** 8-char prefix recall dense at `6.00 GiB`, and **`13/15` (`86.7%`, $p = 0.00024$)** with `Sparse4L` at `6.13 GiB` (`75.2 tok/s` L40S), while pinning two honest accuracy boundaries: single-letter `-V4` suffix drops (`4/15–5/15` exact 11-char vs `10/15` `WHT-KV4`) and dense scientific Macro-RAG collapse (`2/49` = `4.1%` vs `37/49` = `75.5%` `WHT-KV4`, $p = 5.8 \times 10^{-11}$, where Host-RAM Paged `M=1` MFlashKV retains `20/20` `REG-20` and `28/30` `Complex-30` in `454.5 MiB` active KV VRAM).
 
 ---
 
-> **Review status:** the claims in this document have had a read-only adversarial review. Several headline results are disputed and none of the proposed re-checks has been run yet. Read [ADVERSARIAL_REVIEW_2026_12_16.md](ADVERSARIAL_REVIEW_2026_12_16.md) alongside this synthesis.
+> **Review status:** Adversarial **Check 1** (`3×` byte-identical greedy determinism), **Check 2 / Check 3b** held-out 15-trial single-needle manifest ([`eval/frontier1_heldout_niah_manifest.json`](../eval/frontier1_heldout_niah_manifest.json)), **Check 3 Part B** real non-repeating `262K`/`1M` corpora + 50-query Macro-RAG (`REG-20` + `Complex-30`), and hard physical `--vram-cap-mib 6144` CUDA ballast have been executed in Frontier 1 ([`FRONTIER1_SUMMARY.md`](FRONTIER1_SUMMARY.md)) and the physical Tesla T4 follow-up ([`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md); summarized in [§2.4](#24-frontier-1-ikvc2-sub-6-gib-tesla-t4-validation-and-retrieval--accuracy-profile)). Earlier Wave 1 claims in Tracks 1–3 (§§2.1–2.3 and §3) remain largely as originally written and should still be read alongside [ADVERSARIAL_REVIEW_2026_12_16.md](ADVERSARIAL_REVIEW_2026_12_16.md).
 
 ## Navigation Directory: Reports, Code, Patches & Canonical Datasets
 
-| Track & Focus | Individual Experiment Report | Core Code Modules | Canonical CSV Datasets (`1,000` Rows) & Artifacts |
+| Track & Focus | Individual Experiment Report | Core Code Modules | Canonical CSV Datasets (`51` CSVs Total) & Artifacts |
 | :--- | :--- | :--- | :--- |
 | **Track 1** · Zero-SGD Weight-Space Programming (`wsp-inspect`, `--wsp-patch`) | [WEIGHT_SPACE_PROGRAMMING_EXPERIMENTS.md](WEIGHT_SPACE_PROGRAMMING_EXPERIMENTS.md) | [`src/wsp.rs`](../src/wsp.rs), [`src/engine.rs`](../src/engine.rs), [`src/main.rs`](../src/main.rs) | [`wsp_inspect_q4_vs_m1.csv`](../data/wsp_inspect_q4_vs_m1.csv) (`502` rows) · [`wsp_inkling_experiments.csv`](../data/wsp_inkling_experiments.csv) (`51` rows) · [`data/wsp_patches/`](../data/wsp_patches/) (`17` JSON patches) |
 | **Track 2** · `ilogs` Lossless Compression (`IZP1`) & Potato Direct-KV (`.ikvc`) | [ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md](ILOGS_LOSSLESS_COMPRESSION_EXPERIMENTS.md) | [`src/compress.rs`](../src/compress.rs), [`src/sparse.cu`](../src/sparse.cu) (`k_attn_ikvc`), [`src/prefill.cu`](../src/prefill.cu), [`src/tokenizer.rs`](../src/tokenizer.rs) | [`ilogs_inky_compression.csv`](../data/ilogs_inky_compression.csv) (`102` rows, Phase A) · [`direct_compressed_ikv_potato.csv`](../data/direct_compressed_ikv_potato.csv) (`190` rows, Phase B) |
 | **Track 3** · Loop Pruning/Healing, `.ikvz` Shannon Ceiling & 3-Tier Law | [WSP_ILOGS_THREE_TIER_EXPERIMENTS.md](WSP_ILOGS_THREE_TIER_EXPERIMENTS.md) | [`src/tier3.rs`](../src/tier3.rs), [`src/engine.rs`](../src/engine.rs), [`src/main.rs`](../src/main.rs) | [`wsp_ilogs_3tier_experiments.csv`](../data/wsp_ilogs_3tier_experiments.csv) (`155` rows, Pillars 1 & 2) |
-| **Next Frontiers** · 4-Milestone Engineering & Research Roadmap (RFC) | [NEXT_FRONTIERS_ROADMAP.md](NEXT_FRONTIERS_ROADMAP.md) | `.ikvc v2`, `wsp-tune`, `--self-spec K`, `IZP2` (`k_sparse_cdf_u24`) | Prioritization matrix, byte budgets, speedup proofs, risk register & acceptance gates |
+| **Frontier 1** · Adaptive Salience-Split `.ikvc v2` (`IKVC2`) & `16.74M` Macro-RAG | [FRONTIER1_SUMMARY.md](FRONTIER1_SUMMARY.md) · [FRONTIER1_IKVC2_EXPERIMENTS.md](FRONTIER1_IKVC2_EXPERIMENTS.md) · [FRONTIER1_POTATO_MACRORAG_VALIDATION.md](FRONTIER1_POTATO_MACRORAG_VALIDATION.md) | [`src/ikvc2.rs`](../src/ikvc2.rs), [`src/sparse.cu`](../src/sparse.cu) (`k_attn_ikvc_v2*`), [`src/cuda.rs`](../src/cuda.rs), [`src/lanes.rs`](../src/lanes.rs) | [`frontier1_ikvc2_scaling.csv`](../data/frontier1_ikvc2_scaling.csv) (`151` rows, L40S) · [`frontier1_ikvc2_potato_macrorag.csv`](../data/frontier1_ikvc2_potato_macrorag.csv) (`66` rows, L4) · [`eval/frontier1_heldout_niah_manifest.json`](../eval/frontier1_heldout_niah_manifest.json) (`217` rows total) |
+| **Sub-6 GiB T4** · Lossless VRAM Trim & Physical Tesla T4 (`sm_75`) Validation | [SUB_6GB_T4_VRAM_OPTIMIZATION.md](SUB_6GB_T4_VRAM_OPTIMIZATION.md) | [`src/cuda.rs`](../src/cuda.rs), [`src/engine.rs`](../src/engine.rs) (`WeightLayout`, `TrellisScratch`, `shrink_to_decode_arena`), [`src/ikvc2.rs`](../src/ikvc2.rs), [`src/main.rs`](../src/main.rs) | [`sub6gb_t4_vram_trim.csv`](../data/sub6gb_t4_vram_trim.csv) (`95` rows, T4 ballast & ablation) · [`t4_check3b_262k.csv`](../data/t4_check3b_262k.csv) (`19` rows, T4 `262K` `check3b`) (`114` rows total) |
+| **Next Frontiers** · 4-Milestone Engineering & Research Roadmap (RFC) | [NEXT_FRONTIERS_ROADMAP.md](NEXT_FRONTIERS_ROADMAP.md) | `.ikvc v2` *(merged)*, `wsp-tune`, `--self-spec K`, `IZP2` (`k_sparse_cdf_u24`) | Prioritization matrix, byte budgets, speedup targets, risk register & acceptance gates |
 | **Adversarial Review** · Claim-by-Claim Assessment & Proposed Checks | [ADVERSARIAL_REVIEW_2026_12_16.md](ADVERSARIAL_REVIEW_2026_12_16.md) | Read-only; no code changes | [Check 1: noise floor](ADVERSARIAL_CHECK_1_NOISE_FLOOR.md) · [Check 2: held-out queries](ADVERSARIAL_CHECK_2_HELD_OUT_QUERIES.md) · [Check 3: real inputs at real scale](ADVERSARIAL_CHECK_3_REAL_LONG_CONTEXT.md) |
-| **Repo Index** · Master Catalog & Prior Context | [../EXECUTIVE_SUMMARY.md](../EXECUTIVE_SUMMARY.md) · [MAJORANA_1_EXPERIMENTS.md](MAJORANA_1_EXPERIMENTS.md) | Zero external crates beyond `libc = "0.2"` | [`data/README.md`](../data/README.md) (all canonical CSVs) |
+| **Repo Index** · Master Catalog & Prior Context | [../EXECUTIVE_SUMMARY.md](../EXECUTIVE_SUMMARY.md) · [MAJORANA_1_EXPERIMENTS.md](MAJORANA_1_EXPERIMENTS.md) | Zero external crates beyond `libc = "0.2"` (`83/83` tests) | [`data/README.md`](../data/README.md) (all `51` canonical CSVs) |
 
 ---
 
@@ -36,14 +39,14 @@ flowchart LR
     T3["Tier 3: Cold Archival Text\n(zstd -19 / IZP1 1-pass or 3-pass\n0.04-0.58 B/tok, $0.005-$0.013/mo per 1B tok)"]
     T2["Tier 2: Warm Lossless KV\n(.ikvz 4-way rANS / split-zstd\n6,986-7,330 B/tok, 1.19x-1.25x ceiling)"]
     T1A["Tier 1A: Hot Exact KV\n(.ikv WHT-KV4 + MFlashKV LRU\n8,708 B/tok, 454.5 MiB VRAM, 190 ms TTFT)"]
-    T1B["Tier 1B: Potato Direct KV\n(.ikvc k_attn_ikvc + NoPE Edit\n544-2,304 B/tok, 1M tok in 5.84 GiB @ 55 tok/s)"]
+    T1B["Tier 1B: Potato Direct KV\n(.ikvc v1 & .ikvc v2 IKVC2, 695-1,332 B/tok,\n1M real tok in 5.50-6.00 GiB T4 cap @ 28.5 tok/s)"]
     ENG["inky-lambda Inference & Codec Engine\n(Inkling-2-Mini Q4_K_M 16.28 GiB /\nMajorana-1 4.67-5.32 GiB, zero-dep Rust+CUDA)"]
 
     T0 -->|"Load-time control-plane\n& NoPE head calibration"| ENG
     T3 -->|"Decompress + 88s L40S pack\n(break-even: 0.87x/mo = ~35d)"| T1A
     T3 -.->|"Zero-prefill .ikv dict\n(21.36x / 0.024 bpb)"| T1A
     T1A <-->|"125-462 MiB/s BLAKE3 exact"| T2
-    T1A -->|"pack-ikvc (2x-16x KV4,\nPCA r=64 or M:1 merge)"| T1B
+    T1A -->|"pack-ikvc / pack-ikvc2\n(salience-split + Sparse4L)"| T1B
     T1A -->|"24-48 GB GPU\nMacro-RAG / Sparse"| ENG
     T1B -->|"6-8 GB Potato GPU\nDirect VRAM Attention"| ENG
 ```
@@ -54,7 +57,7 @@ flowchart LR
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- |
 | **Tier 0 · Control Patch** | `.wsp` JSON ([`src/wsp.rs`](../src/wsp.rs)) | `0.00` (`1`–`242K` params) | `0.1–28 KB` | `$0.000001` | Applied once at VRAM upload (`0` latency overhead) | Cross-quant `.ikv` repair, `Basin4` recovery, `.ikvc` head calibration, loop healing |
 | **Tier 1A · Hot Exact KV** | `IKV1` `WHT-KV4` + HERO MFlashKV ([`src/ikv.rs`](../src/ikv.rs)) | `8,708` | `8.30 GiB` | `$200.28/mo` (`8.11 TiB`) | Direct VRAM / Host-RAM Paged-KV (`190 ms` TTFT, `454.5 MiB` active VRAM) | Hot RAG corpora accessed `>0.87×/mo` on `24–48 GB` GPUs |
-| **Tier 1B · Potato Direct KV** | `IKVC` `k_attn_ikvc` ([`src/compress.rs`](../src/compress.rs), [`src/sparse.cu`](../src/sparse.cu)) | `544–2,304` (`14×–60×` < FP16) | **`0.52–2.20 GiB`** | `$12.5–$53.0/mo` | **Direct VRAM attention — `1M` tok in `5.84 GiB` total @ `55.0 tok/s`!** | `6–8 GB` potato GPUs (`M=1, r=64` PCA for exact digits/NIAH; `M=4..8` for macro Q&A) |
+| **Tier 1B · Potato Direct KV** | `IKVC` / `.ikvc v2` (`IKVC2`, [`src/ikvc2.rs`](../src/ikvc2.rs), [`src/compress.rs`](../src/compress.rs), [`src/sparse.cu`](../src/sparse.cu)) | **`695–1,332`** (`IKVC2`; `544–2,304` `IKVC1`) | **`0.66–1.27 GiB`** (`IKVC2`) | `$16.0–$30.6/mo` | **Direct VRAM attention — `1,048,576` real non-repeating tok passing hard `--vram-cap-mib 6144` (`5.50–6.00 GiB`) on physical Tesla T4 (`sm_75`, `70W`)** | `6–8 GB` GPUs for telemetry, sparse isolated needles, overview Q&A & `SharedPrefix` (use Tier 1A Host-Paged MFlashKV for dense multi-fact scientific Q&A) |
 | **Tier 2 · Warm Lossless KV** | `IKVZ1` 4-way rANS ([`src/tier3.rs`](../src/tier3.rs)) / split-`zstd` | `6,986–7,330` (`1.19×–1.25×`) | `6.66–6.99 GiB` | `$160.7–$168.6/mo` | CPU unpack (`163–462 MiB/s`, BLAKE3 + `cmp -s` bit-exact) → Tier 1A | Exact `.ikv` wire/cache transfer (`-15.8%` to `-19.8%` lossless savings) |
 | **Tier 3 · Cold Archival Text** | `zstd -19` / `IZP1` 1-Pass (`2.1×` faster) / `IZP1` 3-Pass / `.ikv`-dict `IZP1` | **`0.04–0.58`** (`15,627×–42,097×` < `.ikv`) | **`40–580 KB`** | **`$0.0049–$0.0133/mo`** (`0.21–0.58 GB`) | Decompress (`3 ms` `zstd`; `80–240 tok/s` `IZP1`) + `88 s` (`$0.0367`) L40S `pack` | Cold archives accessed `<0.87×/mo` (`<1×` per `~35` days) & ultra-compact wire transfer |
 
@@ -222,6 +225,118 @@ All Track 3 runs executed on AWS EC2 **`g6e.xlarge`** (`NVIDIA L40S`, `46,068 Mi
 
 ---
 
+### 2.4 Frontier 1 (`IKVC2`), Sub-6 GiB Tesla T4 Validation, and Retrieval & Accuracy Profile
+
+To evaluate the Wave 1 potato-VRAM claims under [`ADVERSARIAL_REVIEW_2026_12_16.md`](ADVERSARIAL_REVIEW_2026_12_16.md) §§5–6 and [`ADVERSARIAL_CHECK_3_REAL_LONG_CONTEXT.md`](ADVERSARIAL_CHECK_3_REAL_LONG_CONTEXT.md) Part B, Frontier 1 implemented **Adaptive Salience-Split `.ikvc v2` (`IKVC2`, [`src/ikvc2.rs`](../src/ikvc2.rs))**—retaining the top `7.81%` (`--hi-max-per-page 10`, `hi_hard_max = 48`) high-salience tokens unmerged (`M = 1`, with `±2`-token halo) and merging the remaining `92.19%` background `8:1` with exact per-cluster multiplicity `bg_mult`, dual zero-SGD NoPE calibration (frozen `--q-damp 0.65`), embedded `KvPageWht2` sparse cards (`Basin4 Sparse4L`), and zero-copy multi-lane `SharedPrefix` (`k_attn_ikvc_v2_lanes`)—followed by a lossless sub-6 GiB VRAM trim validated on physical **NVIDIA Tesla T4 (`sm_75`, `70W`)**.
+
+- **Deep Links & Canonical Datasets:** [`FRONTIER1_SUMMARY.md`](FRONTIER1_SUMMARY.md) · [`FRONTIER1_IKVC2_EXPERIMENTS.md`](FRONTIER1_IKVC2_EXPERIMENTS.md) (`151` L40S rows, [`data/frontier1_ikvc2_scaling.csv`](../data/frontier1_ikvc2_scaling.csv)) · [`FRONTIER1_POTATO_MACRORAG_VALIDATION.md`](FRONTIER1_POTATO_MACRORAG_VALIDATION.md) (`66` L4 rows, [`data/frontier1_ikvc2_potato_macrorag.csv`](../data/frontier1_ikvc2_potato_macrorag.csv)) · [`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md) (`95` + `19` T4 rows, [`data/sub6gb_t4_vram_trim.csv`](../data/sub6gb_t4_vram_trim.csv), [`data/t4_check3b_262k.csv`](../data/t4_check3b_262k.csv)).
+
+#### 2.4.1 Zero-Degradation Sub-6 GiB VRAM Trim on Physical Tesla T4 (`sm_75`, `70W`)
+
+In Frontier 1 on L40S (`142` SMs, `436.2 MiB` driver context), `1,048,576` real non-repeating tokens on `Majorana-1-1.5bpw.gguf` (`4.67 GiB`) kept engine allocations below `6.00 GiB` (`5,829.6–5,985.6 MiB`) but failed a strict `--vram-cap-mib 6144` physical `cuMemAlloc` ballast (`6,248.7–6,404.7 MiB` total `cu_used`, passing at `6,400–6,528 MiB`). The follow-up VRAM trim ([`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md)) introduced four mathematically lossless memory reductions across [`src/cuda.rs`](../src/cuda.rs), [`src/engine.rs`](../src/engine.rs), [`src/ikvc2.rs`](../src/ikvc2.rs), and [`src/main.rs`](../src/main.rs):
+
+1. **`WeightLayout` Device-Weight Compaction (`-154.6 MiB`):** Strips the `11.5 MiB` GGUF header/200K vocab prefix and `143.2 MiB` of `502` `F32`/`BF16` control tensors already resident in `pb`, streaming remaining device tensors contiguously at `5.3 GiB/s` (`256`-byte aligned) with remapped offsets (`WeightLayout::dev_off()`).
+2. **`B = 1` `TrellisScratch` Right-Sizing (`-78.3 MiB` at default `INK_CHUNK=256`, `-37.2 MiB` at `c=32`):** Starts decode at `1.43 MiB` (vs `79.7 MiB` at `c=256`) by omitting the `13.50 MiB` FP16 `wd` prefill weight buffer and `16`-lane `head_tmp`/`z` allocations, growing lazily before prefill or multi-lane batches.
+3. **Post-Prefill `shrink_to_decode_arena()` (`196 MiB` reclaimed at `c=256`):** Reclaims the `BArena` tail, multi-lane/WMMA `TrellisScratch`, and `batch_logits` (`12.21 MiB`) back to `B=1` footprint after prompt prefill, `pack`, `compute_token_surprisal_1pass`, and cartridge mount (`5,048 → 4,852 MiB` steady decode on T4).
+4. **`CUDA_MODULE_LOADING=LAZY` + Selective Core Decode Preload (`-2.0 MiB` vs `EAGER` on T4 `CUDA 13.2`, `1.18 s` vs `14.1 s` cold startup):** Resolves only the `29` active `B=1` Trellis+KV4 decode kernels before `ctx_overhead` accounting (`106.9 MiB` on T4 `40` SMs), cutting total `1M` `cu_used` by **`-236.0 MiB`** (`6,120.9 → 5,884.9 MiB` for `IKVC2-KV2 + Sparse4L` at default `c=256`).
+
+- **Bit-Exact Verification (`sm_75`, `CUDA 13.2`):** `83/83` `cargo test --release` passing (`0` warnings on macOS stub, multi-arch `sm_75,sm_86,sm_89`, and single-arch `sm_75`), **`32/32`** byte-identical greedy decode parity on both `Majorana-1-1.5bpw` and `Majorana-1` (`1.716 bpw`), **`64/64`** byte-identical `419`-token prefill→decode parity (`c=32` and `c=256`), **`3/3`** byte-identical greedy determinism on `WHT-KV4` and `IKVC2-KV2`, and **exact 15-for-15 NIAH bitstring parity** against L40S on `262,144` real non-repeating tokens.
+- **Physical Tesla T4 `1,048,576` (`1M`) Real Non-Repeating Token Hard-Ballast Sweep (`Majorana-1-1.5bpw`, `8` distinct research chunks, zero tiling, `32 MiB` cap resolution, identical across multi-arch and single-arch `sm_75`):**
+
+| `1,048,576` Real-Token Profile (`Majorana-1-1.5bpw`, T4 `sm_75`, `70W`) | `KV + Idx` (`MiB`) | `alloc_peak` (`MiB`) | `cu_used` (`MiB`) | Hard `--vram-cap-mib 6144` (`6.00 GiB`) | Pinned Min Physical Cap (`PASS / OOM`) | T4 Decode (`tok/s`) |
+| :--- | ---: | ---: | ---: | :---: | ---: | ---: |
+| `WHT-KV4` *(positive OOM control)* | — | OOM | — | **OOM (ballast verified)** | `> 13,500 MiB` | — |
+| `IKVC2-PCA64` Dense | `742.0` | `5,497.0` | `5,584.2` (`5.45 GiB`) | **PASS (`+512 MiB` margin)** | **`5,632 MiB` (`5.500 GiB`)** / `5,600` | `13.71` |
+| `IKVC2-PCA64 + Sparse4L` | `886.7` | `5,641.6` | `5,730.2` (`5.60 GiB`) | **PASS (`+352 MiB` margin)** | **`5,792 MiB` (`5.656 GiB`)** / `5,760` | **`28.32`** (`2.07×`) |
+| `IKVC2-KV2` Dense | `898.0` | `5,653.0` | `5,740.2` (`5.61 GiB`) | **PASS (`+352 MiB` margin)** | **`5,792 MiB` (`5.656 GiB`)** / `5,760` | `12.36` |
+| `IKVC2-KV2 + Sparse4L` | `1,042.7` | `5,797.6` | `5,886.2` (`5.75 GiB`) | **PASS (`+192 MiB` margin)** | **`5,952 MiB` (`5.812 GiB`)** / `5,920` | **`28.53`** (`2.31×`) |
+| `IKVC2-KV4` Dense | `1,238.0` | `5,993.0` | `6,080.2` (`5.94 GiB`) | **PASS (`6.000 GiB` exact)** | **`6,144 MiB` (`6.000 GiB`)** / `6,112` | `12.24` |
+| `IKVC2-KV4 + Sparse4L` | `1,382.7` | `6,137.6` | `6,226.2` (`6.08 GiB`) | **OOM** (`+82 MiB` over 6 GiB) | **`6,272 MiB` (`6.125 GiB`)** / `6,240` | **`28.47`** (`2.33×`) |
+
+*(5 of 6 `1M` real-corpus profiles pass hard `--vram-cap-mib 6144` on physical Tesla T4. `ballast_mib + cu_used` matches independently polled `nvidia-smi` within `≤ 3 MiB` on `43/45` passing ballast rows.)*
+
+#### 2.4.2 Next-Token Distribution Fidelity (`240`-Position Teacher-Forced KL & Top-1 vs. Unmerged `WHT-KV4`)
+
+Evaluated across `n = 240` teacher-forced answer positions (`5` prompts × `48` tokens) on strictly non-repeating stitched research corpora (`Majorana-1-1.5bpw`, frozen `--q-damp 0.65 --hi-max-per-page 10`): `262,144` tokens on physical Tesla T4 (`sm_75`, [`data/t4_check3b_262k.csv`](../data/t4_check3b_262k.csv)) alongside `1,048,576` tokens on L40S (`sm_89`, [`data/frontier1_ikvc2_scaling.csv`](../data/frontier1_ikvc2_scaling.csv)):
+
+| Arm (`Majorana-1-1.5bpw`, `n = 240` positions vs `WHT-KV4`) | `B/tok` (`1M`) | `262K` T4 Mean KL (nats) | `262K` T4 Median / p95 KL | `262K` T4 Top-1 | `1M` L40S Mean KL (nats) | `1M` L40S Median / p95 KL | `1M` L40S Top-1 |
+| :--- | ---: | ---: | :---: | ---: | ---: | :---: | ---: |
+| `WHT-KV4` *(unmerged reference)* | `8,704` | `0.0000` | `0.0000 / 0.0000` | `100.0%` | `0.0000` | `0.0000 / 0.0000` | `100.0%` |
+| **`IKVC2-KV4` edited** | `1,192` | **`0.2664`** | **`0.1458 / 1.0150`** | **`78.3%`** (`188/240`) | **`0.2554`** (`-43.0%` vs `IKVC1`) | **`0.1633 / 0.9668`** | **`72.9%`** (`175/240`) |
+| `IKVC2-KV2` edited | `852` | `0.3726` | `0.1852 / 1.4401` | `75.0%` (`180/240`) | `0.3729` | `0.2361 / 1.0971` | `72.5%` (`174/240`) |
+| `IKVC2-KV2` unedited | `852` | `0.4336` | `0.2474 / 1.7752` | `72.1%` (`173/240`) | `0.3513` | `0.2225 / 0.9900` | `72.5%` (`174/240`) |
+| `IKVC2-KV2 + Sparse4L` edited (`Basin4`) | `992` | `0.4733` | `0.2853 / 1.7087` | `71.7%` (`172/240`) | `0.5925` | `0.4119 / 2.1993` | `67.5%` (`162/240`) |
+| `IKVC2-PCA64` edited | `695` | `0.5701` | `0.3233 / 1.8698` | `70.8%` (`170/240`) | — | — | — |
+| `IKVC2-PCA64` unedited | `695` | `0.6760` | `0.4058 / 2.2722` | `67.9%` (`163/240`) | — | — | — |
+| `IKVC2-KV2` `random` sham *(control)* | `856` | `0.3855` | `0.1556 / 2.0573` | `75.4%` (`181/240`) | `0.3296` | `0.2107 / 1.0317` | `71.3%` (`171/240`) |
+| `IKVC1 16x` (`M=8` uniform, edited) | `544` | `0.5988` | `0.3318 / 2.5872` | `69.6%` (`167/240`) | `0.4484` | `0.2576 / 1.6244` | `72.9%` (`175/240`) |
+
+- **Dual-WSP Calibration Effect:** At `262K` real tokens, dual-WSP calibration reduces `240`-position KL by **`-12.2%` to `-21.5%`** on L40S (`Majorana-1`: `KV2` `0.4096 → 0.3595`, `PCA64` `0.6806 → 0.5346`; `Q4_K_M`: `-7.1%` / `-19.5%`) and **`-14.1%` to `-15.7%`** on T4 `sm_75` (`KV2` `0.4336 → 0.3726`, `PCA64` `0.6760 → 0.5701`). On `1M` prose-summary prompts, `IKVC2-KV4` edited achieves the lowest KL (`0.2554`, `-43.0%` vs `IKVC1 16x` `0.4484`, `-22.5%` vs `sham_random` `0.3296`), whereas for `2-bit` `IKVC2-KV2` on open-ended summaries `sham_random` (`0.3296`) slightly edges `KV2` edited (`0.3729`) on mean KL while `KV2` edited retains `+1.25 pp` higher Top-1 (`72.5%` vs `71.3%`).
+
+#### 2.4.3 Needle-in-a-Haystack (NIAH) Retrieval: Telemetry Logs vs. `1M` Real Non-Repeating ML Papers
+
+- **Repetitive Telemetry & Overview Q&A:** On `9,996`-token (`10K`) repetitive telemetry NIAH (`5` depths), `IKVC2-KV2` and `IKVC2-KV4` both score **`5/5` (`100%`)** vs **`0/5`** for `IKVC1 16x` and **`0/5`** for equal-budget `random` sham (`IKVC2-PCA64` edited reaches `5/5` on L40S and `3/5` on L4 vs `0/5` unedited). On `93K` `core_curated` overview Q&A, all `IKVC2` presets score **`3/3` (`100%`)**.
+- **`1,048,576`-Token (`1M`) Real Non-Repeating ML Papers — Held-Out 15-Trial Single-Needle Manifest ([`eval/frontier1_heldout_niah_manifest.json`](../eval/frontier1_heldout_niah_manifest.json), `Majorana-1-1.5bpw`, frozen `--q-damp 0.65 --hi-max-per-page 10`):**
+
+| Arm (`1,048,576` real ML paper tok, `Majorana-1-1.5bpw`) | `1M` T4 Min Cap | 8-Char Prefix (`XXX-NNNN`) | Exact 11-Char (`XXX-NNNN-V4`) | `262K` Exact (`T4` / `L40S`) | `1M` Decode (`T4` / `L40S`, `tok/s`) | Paired Exact McNemar vs. Sham (`1M`) |
+| :--- | ---: | :---: | :---: | :---: | :---: | :--- |
+| `no_cartridge` *(prior floor)* | `~4.9 GiB` | `0/15` (`0.0%`) | `0/15` (`0.0%`) | `0/15` / `0/15` | `35.7` / `91.6` | — |
+| `WHT-KV4` *(unmerged ceiling)* | `> 13.5 GiB` (`14.2 GiB` L40S) | `10/15` (`66.7%`) | **`10/15` (`66.7%`)** | `11/15` / `7/15`* | OOM / `26.1` | `+10/-0` ($p = 0.00195$) |
+| **`IKVC2-KV4 + Sparse4L`** (`Basin4`) | `6,272 MiB` (`6.13 GiB`) | **`13/15` (`86.7%`)** | `4/15` (`26.7%`) | `0/15` / `0/15` | **`28.47`** / **`75.2`** | **`+13/-0` ($p = 0.00024$ prefix)**; `+4/-0` ($p = 0.125$ exact) |
+| **`IKVC2-KV4` Dense** | **`6,144 MiB` (`6.00 GiB`)** | **`12/15` (`80.0%`)** | **`5/15` (`33.3%`)** | `2/15` / `2/15` | `12.24` / `47.0` | **`+12/-0` ($p = 0.00049$ prefix)**; `+5/-0` ($p = 0.0625$ exact) |
+| `IKVC2-KV2 + Sparse4L` (`Basin4`) | `5,952 MiB` (`5.81 GiB`) | `4/15` (`26.7%`) | `1/15` (`6.7%`) | `3/15` / `3/15` | **`28.53`** / **`75.0`** | `+4/-0` prefix; `+1/-0` exact |
+| `IKVC2-KV2` Dense | `5,792 MiB` (`5.66 GiB`) | `4/15` (`26.7%`) | `1/15` (`6.7%`) | `3/15` / `3/15` | `12.36` / `46.2` | `+4/-0` prefix; `+1/-0` exact |
+| `IKVC2-KV2` unedited | `5,792 MiB` (`5.66 GiB`) | `2/15` (`13.3%`) | `0/15` (`0.0%`) | `1/15` / `0/15` | — / `46.3` | — |
+| `IKVC2-PCA64` edited *(262K T4/L40S)* | `5,632 MiB` (`5.50 GiB`) | `0/15` *(262K)* | `0/15` *(262K)* | `0/15` / `0/15` | `13.71` / — | Rank-64 PCA blurs rare-token keys |
+| `IKVC1 16x` / `random` sham *(controls)* | `< 5.6` / `~5.8 GiB` | `0/15` (`0.0%`) | `0/15` (`0.0%`) | `0/15` / `0/15` | — / `54.8` · `46.2` | Baseline (`0/45` pooled) |
+
+*(\*On L40S `262K`, `WHT-KV4` scored `7/15` raw and `10/15` without `<|end_message|>` early-stop; on T4 `262K`, `WHT-KV4` scored `11/15`.)*
+
+- **Pooled `N = 45` Exact 11-Char McNemar (`262K Majorana-1` + `262K Q4_K_M` + `1M Majorana-1`):** `IKVC2-KV4` edited (`9/45`) beats `IKVC1 16x` (`0/45`) and `random` sham (`0/45`) at $+9/-0$ (**$p = 0.00391$**); `IKVC2-KV2` edited (`7/45`) beats both controls at $+7/-0$ (**$p = 0.01562$**) and beats unedited `IKVC2-KV2` (`1/45`) at $+6/-0$ (**$p = 0.03125$**). Unmerged `WHT-KV4` (`29/45`) still leads `IKVC2-KV4` ($+22/-2$, $p = 0.00004$) and `IKVC2-KV2` ($+25/-3$, $p = 0.00003$) on full 11-char exact tags.
+- **Exact BPE Root Cause of Prefix-vs-Exact Split & `PCA64` Failure:**
+  1. **Single-letter suffix drop:** On dense ML prose, the global top-`7.81%` salience cutoff rises to `12.15–12.38` bits (vs `~4.0` bits on repetitive telemetry). Because `is_verbatim_guard` checks `upper >= 2` per BPE token, `KST` and `4829` are protected at `M = 1`, while single-letter suffixes (`-V4`, `-Q9`, `-X2`) miss the guard and fall into `8:1` merged background on `8/13` retrieved `1M` needles.
+  2. **2-bit vs 4-bit key collision & PCA key blur:** At `1M` tokens (`81,920` `hi` tokens), 2-bit `hi` (`IKVC2-KV2`, `4/15` prefix) suffers key collision that 4-bit `hi` (`IKVC2-KV4`, `12/15–13/15` prefix) resolves. `IKVC2-PCA64` (`0/15` on `262K` real ML papers) projects rare needle keys onto the top-64 principal subspace dominated by bulk prose, blurring rare-token keys.
+
+#### 2.4.4 Dense Multi-Fact Scientific Q&A (`REG-20` + `Complex-30` Macro-RAG — The `8:1` Merging Boundary)
+
+Across `50` frozen real long-context queries (`93K–374K` non-repeating tokens stitched from `32` routed chunks of the `16.74M`-token `inkling-research-graph` corpus, [`FRONTIER1_POTATO_MACRORAG_VALIDATION.md` §3.3](FRONTIER1_POTATO_MACRORAG_VALIDATION.md#33-experiment-b2--full-50-query-matched-arm-evaluation-reg-20--complex-30-on-l4)), prior screening (`no_cartridge`) passes `1/50` (`C30` only), leaving **`49` strictly context-dependent queries**:
+
+| Arm (`Majorana-1-1.5bpw` on L4, `93K–374K` real tok) | `B/tok` | Active KV VRAM | `REG-20` (`/20`) | `Complex-30` (Screened `/29`) | Combined Screened (`/49`) | Exact McNemar vs. `WHT-KV4` |
+| :--- | ---: | ---: | :---: | :---: | :---: | :--- |
+| `no_cartridge` *(prior floor)* | `0` | `0 MiB` | `0/20` (`0.0%`) | `0/29` (`0.0%`) | `0/49` (`0.0%`) | `0/49` vs `37/49` ($p < 10^{-10}$) |
+| **`WHT-KV4` (`--sparse`, full GPU KV)** | `8,704` | `1,522.7 MiB` avg | **`19/20` (`95.0%`)** | **`18/29` (`62.1%`)** | **`37/49` (`75.5%`)** | Reference ceiling |
+| **Tier 1A `WHT-KV4` + Host-RAM Paged MFlashKV** *(routed pool)* | `8,704` (RAM) | **`454.5 MiB`** (`~5.3 GiB` total) | **`20/20` (`100%`)** | **`28/30` raw** | *(Full `16.74M` pool)* | Preserves `M = 1` resolution in `<6 GiB` VRAM + Host RAM |
+| `IKVC2-KV2 + Sparse4L` edited (`7.81%` `hi` + `8:1` `bg`) | `995` | `218.3 MiB` avg | `2/20` (`10.0%`) | `0/29` (`0.0%`) | **`2/49` (`4.1%`)** | **`-71.43 pp` ($p = 5.8 \times 10^{-11}$)**; vs prior $p = 0.50$ |
+| `IKVC2-KV2 + Sparse4L` unedited | `995` | `218.3 MiB` avg | `1/20` (`5.0%`) | `1/29` (`3.4%`) | `2/49` (`4.1%`) | `-71.43 pp` ($p = 5.8 \times 10^{-11}$); vs edited $p = 1.00$ |
+| `IKVC2-KV2` `random` sham (`Sparse4L`) | `996` | `218.4 MiB` avg | `0/20` (`0.0%`) | `0/29` (`0.0%`) | `0/49` (`0.0%`) | `-75.51 pp` ($p = 1.5 \times 10^{-11}$) |
+| `IKVC1 16x` (`M=8` uniform, edited) | `544` | `140.6 MiB` avg | `2/20` (`10.0%`) | `0/29` (`0.0%`) | `2/49` (`4.1%`) | `-71.43 pp` ($p = 5.8 \times 10^{-11}$) |
+
+*(Dense `IKVC2-KV2` (`2/20` `REG-20`), `Majorana-1` `1.716 bpw` (`2/20`), and GPU 1-pass `combined` surprisal (`1/10` on `Q01..Q10`) exhibit the same collapse.)*
+
+- **Root Cause (`8:1` Background Merging Boundary):** Dense research pages contain far more than `10` facts, numbers, and lowercase markdown lookup keys per `128`-token page. Averaging `92.2%` of tokens `8:1` induces **decimal blending** (`56.6% → 56.5%`, `88.50%` & `8.03× → 88.03%`, `38.0%`/`35.2% → 38%`/`35%`) and **second-clause / lowercase-path loss** (`notes/papers/cacheblend.md` falls outside `is_verbatim_guard`).
+
+#### 2.4.5 Consolidated Retrieval, Accuracy & Sub-6 GiB T4 VRAM Matrix & Next Accuracy Levers
+
+| Mode (`Majorana-1-1.5bpw`, `4.67 GiB`) | `1M` T4 Min Cap (`<= 6.0 GiB`?) | `1M` T4 Decode (`tok/s`) | `262K` T4 KL / Top-1 (`n=240`) | `1M` L40S KL / Top-1 (`n=240`) | `10K` Telemetry NIAH | `1M` Real-Paper NIAH (`8`-char / `11`-char) | `49`-Q Macro-RAG (`REG-20`+`C-30`) | Recommended Workload |
+| :--- | :--- | ---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **`WHT-KV4`** *(full GPU `M=1`)* | `> 13.5 GiB` (**OOM**) | OOM (`26.1` L40S) | `0.0000` / `100.0%` | `0.0000` / `100.0%` | `5/5` | `10/15` / `10/15` | **`37/49` (`75.5%`)** | Uncompressed reference (`16+ GiB` GPU) |
+| **`WHT-KV4` + Host-Paged MFlashKV** | **`~5.3 GiB`** (`454.5 MiB` KV + RAM) | `43.0` L4 / `84.4` L40S* | `0.0000` / `100.0%` | `0.0000` / `100.0%` | `5/5` | `10/15` *(unmerged ref)* | **`20/20` + `28/30`*** | **Dense multi-fact scientific Q&A on `6–8 GiB` GPUs + Host RAM** |
+| **`IKVC2-KV4 + Sparse4L`** (`1,332 B/t`) | `6,272 MiB` (`6.13 GiB`, OOM `6.0`) | **`28.47`** (`75.2` L40S) | `0.2664` / `78.3%` *(dense)* | `0.2554` / `72.9%` *(dense)* | `5/5` *(dense)* | **`13/15` (`86.7%`)** / `4/15` | *(8:1 bg collapse)* | Fastest `1M` verbatim-prefix retrieval on `8 GiB` GPUs |
+| **`IKVC2-KV4` Dense** (`1,192 B/t`) | **`6,144 MiB` (`6.00 GiB`, PASS)** | `12.24` (`47.0` L40S) | **`0.2664` / `78.3%`** | **`0.2554` / `72.9%`** | **`5/5`** | **`12/15` (`80.0%`)** / **`5/15`** | *(8:1 bg collapse)* | **Highest-accuracy GPU-only `1M` preset in strict `6.00 GiB`** |
+| **`IKVC2-KV2 + Sparse4L`** (`992 B/t`) | **`5,952 MiB` (`5.81 GiB`, PASS)** | **`28.53`** (`75.0` L40S) | `0.4733` / `71.7%` | `0.5925` / `67.5%` | `5/5` *(dense)* | `4/15` / `1/15` (`3/15` @ `262K`) | `2/49` (`4.1%`) | **Fast (`28.5 tok/s`) `<6.0 GiB` `1M` logs, overview Q&A & `SharedPrefix`** |
+| **`IKVC2-KV2` Dense** (`852 B/t`) | **`5,792 MiB` (`5.66 GiB`, PASS)** | `12.36` (`46.2` L40S) | `0.3726` / `75.0%` | `0.3729` / `72.5%` | **`5/5`** | `4/15` / `1/15` (`3/15` @ `262K`) | `2/20` (`REG-20`) | Balanced `<5.7 GiB` `1M` dense context & `262K` telemetry |
+| **`IKVC2-PCA64`** (`Sparse4L` / Dense) | **`5,792` / `5,632 MiB` (`5.66` / `5.50 GiB`, PASS)** | **`28.32`** / `13.71` | `0.5701` / `70.8%` | — | `5/5` L40S / `3/5` L4 | `0/15` *(262K)* | *(8:1 bg + PCA blur)* | Minimum-VRAM (`5.50–5.66 GiB`) `1M` coarse overview conditioning |
+| **`IKVC1 16x`** / **`random` sham** | `< 5.6` / `~5.8 GiB` | `54.8` / `46.2` (L40S) | `0.5988` (`69.6%`) · `0.3855` (`75.4%`) | `0.4484` (`72.9%`) · `0.3296` (`71.3%`) | `0/5` · `0/5` | `0/15` · `0/15` (`0/45` pooled) | `2/49` · `0/49` | Uniform-merge & random-salience negative controls |
+
+*(\*Host-Paged MFlashKV decode throughput and `20/20` `REG-20` + `28/30` `Complex-30` scores are from the routed `16.74M` pool benchmarks.)*
+
+- **Practical Mode Selection & Next Accuracy Levers:**
+  1. **GPU-only `<6.0 GiB` `1M`-token retrieval:** Use **`IKVC2-KV4` Dense** (`6,144 MiB`, `0.2554` KL, `12/15` 8-char prefix) when retrieval fidelity matters most, **`IKVC2-KV2 + Sparse4L`** (`5,952 MiB`, `28.53 tok/s`) when interactive `O(1)` decode speed under `6.0 GiB` matters most, or **`IKVC2-KV4 + Sparse4L`** (`6,272 MiB`, `28.47 tok/s` T4 / `75.2 tok/s` L40S, `13/15` prefix) on any `8 GiB` GPU.
+  2. **Dense multi-fact scientific Q&A on `6–8 GiB` GPUs:** Use unmerged `M = 1` **Host-RAM Paged MFlashKV** (`454.5 MiB` active KV VRAM, `~5.3 GiB` total GPU VRAM with trimmed model + Host RAM) rather than `8:1` background merging, or increase `--hi-max-per-page` (`32/64/96/128`, i.e., `25%–100%` unmerged) in a dedicated dense-prose Pareto sweep.
+  3. **Zero-VRAM exact-suffix fix (`src/ikvc2.rs`):** Extending `is_verbatim_guard` to protect contiguous hyphenated alphanumeric runs (`[A-Z0-9]+(-[A-Z0-9]+)+`) rather than individual BPE pieces adds `0` VRAM overhead and directly targets the `13/15` prefix → `4/15` exact 11-char gap on `IKVC2-KV4`.
+
+---
+
 ## 3. Five Unifying Cross-Track Laws
 
 ### 3.1 `Majorana-1` (`1.5–1.7 bpw`) Is a Control-Plane-Preserved Quantization, Not Just Low-Bit Compression
@@ -260,15 +375,17 @@ Every negative result, bug caught in flight, and hard boundary discovered across
 | **Track 2 · Exp 2.4** | Stateful `IZP1` bitstreams cannot be directly attended | Carry propagation in `[low, high)` breaks inner-product linearity | Fundamental non-commutativity; keep `IZP1` in Tier 3 (cold archive/wire) and `.ikvc` in Tier 1B (direct potato VRAM). |
 | **Track 3 · Exp 3.1** | Skipped-loop capacity gap & `n ≪ d` Procrustes overfitting | `WSP-F` recovers `~5%–6%` (`-0.013` to `-0.024 bpb`) of the `+0.34–0.46 bpb` 1-pass gap; `WSP-C` (`2,304` params on `n = 192`) degrades held-out `research_notes` `+0.018–0.051 bpb` | Pass-1 `softcap = 30.0` (`12/12`) is already LoopCD-calibrated; closing the remaining skipped-loop compute gap requires SGD distillation (`ilogs` used `6B` tokens). |
 | **Track 3 · Exp 3.2** | **Hard `WHT-KV4` `.ikv` lossless ceiling (`1.19×–1.25×`) & `delta-zigzag` loss on `toks`** | `140.53 GiB` `.ikv` shrinks at most `-19.8%` (`112.7 GiB`); `delta-zigzag` gets `1.59–1.67×` vs. `2.56–2.65×` byte-plane rANS on `toks` | Hadamard whitening + uniform FP32 mantissas bound lossless `.ikv` near `1.25×`; `>1,000×` cold reduction strictly requires Tier 3 source text. |
+| **Frontier 1 / T4 · §2.4.3** | **`is_verbatim_guard` single-letter suffix drop at `12.2`-bit dense-paper cutoff** | `1M` `IKVC2-KV4 + Sparse4L` recovers `13/15` (`86.7%`, $p = 0.00024$) 8-char prefixes (`XXX-NNNN`) but `4/15` (`26.7%`) exact 11-char tags (`XXX-NNNN-V4`); pooled `N=45` `WHT-KV4` (`29/45`) leads `IKVC2-KV4` (`9/45`, $p = 0.00004$) | Dense ML papers raise the top-`7.81%` salience cutoff to `12.15–12.38` bits; `is_verbatim_guard` (`upper >= 2` per BPE token) drops single-letter `-V4` suffixes into `8:1` background on `8/13` retrieved `1M` needles. Extend guard to hyphenated alphanumeric runs in `src/ikvc2.rs` (`0` VRAM cost). |
+| **Frontier 1 / T4 · §2.4.4** | **`8:1` background merging collapses dense multi-fact scientific Q&A (`REG-20` + `Complex-30`)** | `IKVC2-KV2` (`7.81%` `hi`, `~995 B/tok`) scores `2/49` (`4.1%`) screened vs `37/49` (`75.5%`) for `WHT-KV4` ($p = 5.8 \times 10^{-11}$), indistinguishable from `no_cartridge` (`0/49`, $p = 0.50$) and unedited `IKVC2-KV2` (`2/49`, $p = 1.00$) | Dense academic pages contain `>10` facts/numbers/lowercase paths per `128`-token page, causing decimal blending (`56.6% → 56.5%`, `88.50%` & `8.03× → 88.03%`) and second-clause loss. Use unmerged `M=1` Host-RAM Paged MFlashKV (`454.5 MiB` active VRAM, `20/20` `REG-20`, `28/30` `Complex-30`) or higher `--hi-max-per-page`. |
 
 ---
 
 ## 5. Verified Quick-Start CLI Recipes (Merged on `main`)
 
-Every command below is live in the single zero-dependency `inky-lambda` binary (`cargo test` passes **`75/75`** tests with `0` warnings on both macOS stub and Linux CUDA `sm_89`):
+Every command below is live in the single zero-dependency `inky-lambda` binary (`cargo test` passes **`83/83`** tests with `0` warnings on macOS CUDA-stub and Linux CUDA `sm_75, sm_86, sm_89`):
 
 ```bash
-# Build & verify full test suite (75/75 pass, 0 warnings)
+# Build & verify full test suite (83/83 pass, 0 warnings)
 cargo test --release
 
 # Track 1 — Weight-Space Forensics & Zero-SGD Patching (src/wsp.rs)
@@ -291,6 +408,13 @@ cargo test --release
 ./target/release/inky-lambda bench-ikvc -m Majorana-1-1.5bpw.gguf --ikv codebase_25k_prefix.ikv \
   --niah-toks 1048576 --q-damp 0.65
 
+# Frontier 1 & Sub-6 GiB T4 — Adaptive Salience-Split .ikvc2 & Hard Physical VRAM Ballast (src/ikvc2.rs, src/cuda.rs)
+./target/release/inky-lambda pack-ikvc2 --ikv core_curated.ikv -o core_curated_kv4.ikvc2 \
+  --ikvc2-mode kv4 --salience-mode lexical --hi-max-per-page 10 --q-damp 0.65 --sparse-leaders 4
+./target/release/inky-lambda run -m Majorana-1-1.5bpw.gguf --ikvc2 real_1m_kv2_l4.ikvc2 \
+  --sparse --sparse-leaders 4 --vram-cap-mib 6144 -c 1049600 -n 24 --greedy \
+  -p "Summarize the mounted context."
+
 # Track 3 — Loop Pruning/Healing & Split-Stream Lossless .ikvz Storage (src/tier3.rs)
 ./target/release/inky-lambda ikv-stats      -f codebase_25k_prefix.ikv
 ./target/release/inky-lambda ikv-compress   -f codebase_25k_prefix.ikv -o codebase_25k_prefix.ikvz
@@ -303,4 +427,4 @@ cargo test --release
 
 ---
 
-> **What Comes Next:** See [`docs/NEXT_FRONTIERS_ROADMAP.md`](NEXT_FRONTIERS_ROADMAP.md) for the RFC-grade specification of the **4 High-Leverage Next Frontiers** building directly on this synthesis: (1) Adaptive Salience-Split `.ikvc v2` (`1M` tokens + verbatim NIAH in `<6 GiB` potato VRAM), (2) Automatic Cross-Quant `.wsp` Presets & `48`-Scalar `blk.11` `Basin4` Optimizer (`wsp-tune`), (3) Zero-VRAM Self-Speculative Decoding (`--self-spec K` with `37.5%` slot-`0..17` reuse), and (4) GPU-Native `.ikv`-Conditioned `IZP2` Fleet Telemetry Compression (`k_sparse_cdf_u24` `16 B/tok` D2H).
+> **What Comes Next:** **Frontier 1** (Adaptive Salience-Split `.ikvc v2` / `IKVC2`) and the **Sub-6 GiB VRAM trim + physical Tesla T4 (`sm_75`) `1M`-token validation** are now implemented, tested (`83/83` passing), and merged on `main` ([§2.4](#24-frontier-1-ikvc2-sub-6-gib-tesla-t4-validation-and-retrieval--accuracy-profile), [`FRONTIER1_SUMMARY.md`](FRONTIER1_SUMMARY.md), [`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md)). See [`docs/NEXT_FRONTIERS_ROADMAP.md`](NEXT_FRONTIERS_ROADMAP.md) for the remaining roadmap milestones — (2) Automatic Cross-Quant `.wsp` Presets & `48`-Scalar `blk.11` `Basin4` Optimizer (`wsp-tune`), (3) Zero-VRAM Self-Speculative Decoding (`--self-spec K` with `37.5%` slot-`0..17` reuse), and (4) GPU-Native `.ikv`-Conditioned `IZP2` Fleet Telemetry Compression (`k_sparse_cdf_u24` `16 B/tok` D2H) — alongside the post-freeze `IKVC2` accuracy follow-ups (compound hyphenated-identifier guard in `src/ikvc2.rs` and `--hi-max-per-page` dense-prose Pareto sweep).
