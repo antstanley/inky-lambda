@@ -378,4 +378,16 @@ Before `Tokenizer::encode_exact_bytes` (`src/tokenizer.rs`), a single-pass pure-
 | **F3** | End-to-end `B=1` decode speedup on code/JSON/agent traces (L40S & L4) | **`>= 1.25×`** (`>= 148 tok/s` L40S `Q4_K_M`, `>= 60 tok/s` L4 `M1`) | `118.3 tok/s` (L40S `Q4`), `47.6 tok/s` (L4 `M1`) |
 | **F4** | `k_sparse_cdf_u24` PCIe reduction & BLAKE3 bit-exact roundtrip (`100` files) | **`16 B/tok` D2H (`50,256×` less)**, **`100/100` BLAKE3 PASS** | `804,096 B/tok` D2H (`IZP1`) |
 | **F4** | Fleet JSONL compression speed (`--level fast`) & ratio (`--level ultra`) | **`>= 1,000 tok/s` (`fast`)**, **`>= 20×` (`ultra`)**, **`-35%` LLM toks** | `159–325 tok/s` (`IZP1`), `13.1×` unsplit JSONL |
-| **All** | Zero-dependency & build hygiene (`cargo test --release` Linux + macOS stub) | **`0` new crates (`libc = "0.2"` only), `0` warnings, `100%` tests pass** | `75/75` tests, `0` warnings |
+| **All** | Zero-dependency & build hygiene (`cargo test --release` Linux + macOS stub) | **`0` new crates (`libc = "0.2"` only), `0` warnings, `100%` tests pass** | `83/83` tests, `0` warnings |
+
+---
+
+### 6.4 Frontier 5 (Dedicated Experiment Spec) — Domain-Specialized Telemetry-Log Appliance Pruning (`Majorana-1S-Logs`)
+
+Building directly on Frontier 1's merged `IKVC2` engine and the physical Tesla T4 sub-6 GiB VRAM trim ([`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md)), a dedicated RFC experiment specification — **[`EXPERIMENT_TELEMETRY_LOG_APPLIANCE_PRUNING.md`](EXPERIMENT_TELEMETRY_LOG_APPLIANCE_PRUNING.md)** — designs zero-SGD domain-specialized weight and runtime pruning for a dedicated telemetry-log analytics appliance (`Majorana-1S-Logs`), with pre-registered adversarial benchmarks (`A0–A9`, `3×` determinism, disjoint `1M`/`2M` non-repeating telemetry corpora, equal-budget random-expert sham, and hard physical `--vram-cap-mib` ballast gates):
+
+| Dimension | Target Specification ([`EXPERIMENT_TELEMETRY_LOG_APPLIANCE_PRUNING.md`](EXPERIMENT_TELEMETRY_LOG_APPLIANCE_PRUNING.md)) | Primary Codebase Anchors |
+| :--- | :--- | :--- |
+| **Weight & Runtime Levers** | (1) Loop-aware REAP MoE pruning (`128 → 96/80/64` avg experts, `exp_probs_b.bias = -1e30`, `WeightLayout` + `d[2]` compaction + zero-SGD `ffn_norm` heal), (2) Two-tier vocab/LM-head slicing (`201,024 → ~56,320`, Tier 2A `-140 MiB` / Tier 2B `-255 MiB`, lossless `byte_to_id[0..255]` fallback), (3) `--swa-ring 256\|512` (`-21..32 MiB`), (4) `0 B` `IKVC2` compound-identifier span guard | [`src/engine.rs`](../src/engine.rs) (`WeightLayout`, `TrellisHead`, `TrellisEmbed`), [`src/trellis.cu`](../src/trellis.cu), [`src/wsp.rs`](../src/wsp.rs), [`src/tokenizer.rs`](../src/tokenizer.rs), [`src/ikvc2.rs`](../src/ikvc2.rs) |
+| **Memory & Context Gates** | **`-1.15` to `-1.85 GiB`** compacted weight VRAM (`4.59 GiB → 2.76–3.46 GiB`): **`1M` real logs under `--vram-cap-mib 4608` (`4.50 GiB`)** & **`2M` real logs under `--vram-cap-mib 6144` (`6.00 GiB`)** on physical Tesla T4 (`sm_75`) | Hard `cuMemAlloc_v2` ballast (`32 MiB` binary search) + `WHT-KV4` positive OOM control |
+| **Quality & Speed Gates** | `>= 95%` relative `LogQA-50` (`0/50` `no_cartridge`), `<= +0.05` nats `400`-pos KL, `50/50` JSON validity, `>= 85%` exact `1M` compound-ID NIAH (`30` trials), `+8–14%` `B=1` decode & `+15–30%` prefill/`pack-ikvc2`, `0/1,000` multilingual/binary fuzz failures | Pre-registered `A0–A9` matched arms & `G1–G7` falsification rules (`data/telemetry_log_appliance_pruning.csv`) |
