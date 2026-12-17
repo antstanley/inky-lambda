@@ -5,6 +5,7 @@
 > **Deep-Dive Reports & Datasets:**
 > - L40S Scaling, `262K`/`1M` Real-Corpus `check3b`, & Hard CUDA Ballast (`151` rows): [`FRONTIER1_IKVC2_EXPERIMENTS.md`](FRONTIER1_IKVC2_EXPERIMENTS.md) · [`data/frontier1_ikvc2_scaling.csv`](../data/frontier1_ikvc2_scaling.csv)
 > - Low-Power L4 (`72W`) & `16.74M`-Corpus 50-Query Macro-RAG Validation (`66` rows): [`FRONTIER1_POTATO_MACRORAG_VALIDATION.md`](FRONTIER1_POTATO_MACRORAG_VALIDATION.md) · [`data/frontier1_ikvc2_potato_macrorag.csv`](../data/frontier1_ikvc2_potato_macrorag.csv)
+> - Sub-6 GiB VRAM Trim & Physical Tesla T4 (`sm_75`, `70W`) `1M`-Token Validation (`95` + `19` rows): [`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md) · [`data/sub6gb_t4_vram_trim.csv`](../data/sub6gb_t4_vram_trim.csv) · [`data/t4_check3b_262k.csv`](../data/t4_check3b_262k.csv)
 > - Core Implementation & Eval Harnesses: [`src/ikvc2.rs`](../src/ikvc2.rs), [`src/sparse.cu`](../src/sparse.cu), [`src/cuda.rs`](../src/cuda.rs), [`src/engine.rs`](../src/engine.rs), [`src/lanes.rs`](../src/lanes.rs), [`src/main.rs`](../src/main.rs), [`eval/frontier1_heldout_niah_manifest.json`](../eval/frontier1_heldout_niah_manifest.json), [`tools/eval_ikvc2_macrorag.py`](../tools/eval_ikvc2_macrorag.py)
 
 ---
@@ -15,7 +16,7 @@ Frontier 1 implemented Adaptive Salience-Split `.ikvc v2` (`IKVC2`) — keeping 
 
 **Calibrated takeaway:** The systems and compression engineering held up cleanly (`~10.2×` KV compression, `O(1)` sparse decode speedups, `34.8×` multi-lane KV reduction, `3×` byte-identical determinism, and statistically significant held-out single-needle gains over uniform `IKVC1 16x` and equal-budget `random` shams). At the same time, adversarial stress tests on real non-repeating research papers and hard physical CUDA VRAM ballast pinned two clear engineering boundaries:
 
-1. **Hardware VRAM boundary at `1M` real tokens:** Engine allocations stay under `6.0 GiB`, but adding `436.2 MiB` of CUDA driver context + multi-arch fatbin overhead causes a hard `--vram-cap-mib 6144` (`6.00 GiB`) ballast to OOM; all `1M` profiles pass cleanly at `6,400–6,528 MiB` (`6.25–6.38 GiB`), fitting `8 GB` cards with `~1.6–1.75 GiB` headroom.
+1. **Hardware VRAM boundary at `1M` real tokens:** Engine allocations stay under `6.0 GiB`, but adding `436.2 MiB` of CUDA driver context + multi-arch fatbin overhead causes a hard `--vram-cap-mib 6144` (`6.00 GiB`) ballast to OOM on L40S; all `1M` profiles pass cleanly at `6,400–6,528 MiB` (`6.25–6.38 GiB`), fitting `8 GB` cards with `~1.6–1.75 GiB` headroom. *(Subsequent follow-up merged in [`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md) reclaims `-236.0 MiB` of engine/driver footprint and brings 5 of 6 `1M` real-corpus profiles under `--vram-cap-mib 6144` on physical NVIDIA Tesla T4 `sm_75`; see §2.1 Addendum.)*
 2. **Dense real-prose `8:1` merging boundary:** Merging `92.2%` of tokens `8:1` works for repetitive logs/telemetry, sparse isolated needles, and broad overview Q&A, but collapses fine-grained multi-token factual Q&A over dense scientific papers (`REG-20` + `Complex-30`: `2/49` = `4.1%` vs `WHT-KV4` `37/49` = `75.5%`, $p < 10^{-10}$) and drops single-letter needle suffixes (`-V4`) on `262K`/`1M` real ML papers (`WHT-KV4` leads `29/45` vs `9/45`, $p = 0.00004$).
 
 ---
@@ -69,6 +70,20 @@ To test the `<6.0 GiB` claim on a `48 GB` GPU honestly ([`ADVERSARIAL_CHECK_3_RE
 
 **Takeaway:** Engine allocations fit under `6.0 GiB`, and all three `1M` profiles fit comfortably on an **`8 GB` consumer GPU** (`~1.6–1.75 GiB` headroom). On a strict `6.0 GiB` physical card, `436.2 MiB` of CUDA driver context + multi-arch (`sm_75/86/89`) fatbin puts total hardware memory `105–261 MiB` over `6,144 MiB` until single-arch fatbin compilation and smaller runtime scratch reclaim `~260 MiB`.
 
+#### Addendum — Sub-6 GiB VRAM Trim & Physical Tesla T4 (`sm_75`, `70W`) Validation
+
+A follow-up VRAM trim ([`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md), backed by [`data/sub6gb_t4_vram_trim.csv`](../data/sub6gb_t4_vram_trim.csv) (`95` rows) and [`data/t4_check3b_262k.csv`](../data/t4_check3b_262k.csv) (`19` rows)) combined four changes: `CUDA_MODULE_LOADING=LAZY` + selective `B=1` decode kernel preload, `WeightLayout` device-weight compaction (`-154.6 MiB`), `B=1` `TrellisScratch` right-sizing (`-78.3 MiB` at default `INK_CHUNK=256`), and post-prefill `BArena` + scratch reclamation (`shrink_to_decode_arena()`).
+
+On a physical NVIDIA Tesla T4 (`sm_75`, `70W`, `106.9 MiB` driver context), **5 of 6 `1,048,576`-token real-corpus `Majorana-1-1.5bpw` profiles** pass hard physical `--vram-cap-mib 6144` (`6.00 GiB`) `cuMemAlloc` ballast (pinned at `32 MiB` cap resolution, identical across multi-arch and single-arch `sm_75` builds):
+- `IKVC2-PCA64` Dense: **`5,632 MiB`** (`5.500 GiB`, `13.71 tok/s`)
+- `IKVC2-PCA64 + Sparse4L`: **`5,792 MiB`** (`5.656 GiB`, **`28.32 tok/s`**)
+- `IKVC2-KV2` Dense: **`5,792 MiB`** (`5.656 GiB`, `12.36 tok/s`)
+- `IKVC2-KV2 + Sparse4L`: **`5,952 MiB`** (`5.812 GiB`, **`28.53 tok/s`**)
+- `IKVC2-KV4` Dense: **`6,144 MiB`** (`6.000 GiB`, `12.24 tok/s`)
+- `IKVC2-KV4 + Sparse4L`: OOM at `6,144 MiB`, passes at **`6,272 MiB`** (`6.125 GiB`, `28.47 tok/s`)
+
+On `262,144` real non-repeating tokens (`data/t4_check3b_262k.csv`), `sm_75` reproduces the L40S `IKVC2` 15-trial NIAH bitstrings and dual-WSP KL reductions. This follow-up addresses only the **VRAM boundary (§2.1)** and does not alter the dense-prose compression resolution boundary (§2.2).
+
 ### 2.2 Dense Real-Prose `8:1` Background Merging Boundary (`REG-20` + `Complex-30` & `1M` Suffix Drop)
 
 While `7.81%` unmerged (`--hi-max-per-page 10`) scores **`5/5`** on repetitive `10K` telemetry NIAH (`0/5` on `IKVC1` and `random` sham) and **`3/3`** on broad `core_curated` overview Q&A, dense scientific papers expose a sharp resolution floor:
@@ -96,4 +111,4 @@ While `7.81%` unmerged (`--hi-max-per-page 10`) scores **`5/5`** on repetitive `
 **Concrete Post-Freeze Follow-Ups (not run during Frontier 1 to keep held-out sets uncontaminated):**
 1. **Compound Identifier Guard:** Extend `is_verbatim_guard` to protect contiguous hyphenated alphanumeric runs (`[A-Z0-9]+(-[A-Z0-9]+)+`) rather than single BPE pieces, targeting the `13/15` 8-char prefix → `4/15` exact 11-char gap on `IKVC2-KV4`.
 2. **Dense-Prose Budget Pareto Sweep:** Sweep `--hi-max-per-page` (`32/64/96/128`, i.e., `25%–100%` unmerged `M = 1`) on `REG-20` / `Complex-30` to map the exact compression-vs-recall knee between `IKVC2-KV2` (`~995 B/tok`, `4.1%`) and unmerged `WHT-KV2` (`4,352 B/tok`) / `WHT-KV4` (`8,704 B/tok`, `75.5%`).
-3. **Single-Arch Fatbin & Arena Trim (`~260 MiB`):** Building per-architecture CUDA fatbins (`sm_89` or `sm_75` only) and tightening decode-only scratch buffers can bring `IKVC2-PCA64 + Sparse4L` (`6,248.7 MiB`) and `IKVC2-KV2` Dense (`6,264.7 MiB`) under a strict `6,144 MiB` (`6.00 GiB`) physical card cap.
+3. **VRAM Trim & Physical Tesla T4 Validation *(completed)*:** `CUDA_MODULE_LOADING=LAZY` + selective kernel preload, `WeightLayout` compaction (`-154.6 MiB`), `B=1` `TrellisScratch`, and post-prefill `BArena` reclamation have been merged and verified on physical NVIDIA Tesla T4 (`sm_75`), bringing 5 of 6 `1M` real-corpus `IKVC2` profiles under `--vram-cap-mib 6144` (`5,632–6,144 MiB`); see [`SUB_6GB_T4_VRAM_OPTIMIZATION.md`](SUB_6GB_T4_VRAM_OPTIMIZATION.md).
