@@ -1,7 +1,7 @@
 # Comparative Review: Meta `muse-inference` / ExecuTorch Muse Glimmer Engine vs. `inky-lambda`
 
 > **Document Class:** Comparative Engineering Review (code reading only; nothing built, run or benchmarked)  
-> **Date:** 2026-12-19  
+> **Date:** 2026-12-19 (revised the same day after an independent stress test; see §9)  
 > **Compared Revisions:**
 > - `meta-models/muse-inference` @ `7f306ab` (`0.1.0rc6`)
 > - `pytorch/executorch` @ `3c0b0e2a0cee5d5915c3f3c3ab3261b74d01d574` (2026-12-18, *"Muse Glimmer 1.5: model, video input, serving and Native export updates (#27071)"*), the submodule pin
@@ -35,8 +35,8 @@ It is built for a different job than ours: general chat and agent serving on Bla
 
 **Main takeaways:**
 - Scheduling and prefix reuse are the cheapest wins (§5, items 1–2).
-- Prefill kernels have large headroom (items 3–4).
-- A draft-and-verify infrastructure would let us use speculative decoding without a trained drafter (item 5).
+- Our prefill weight path has headroom (item 3).
+- Speculative decoding and INT8 tensor-core prefill mainly pay off for a **Glimmer port**. On Inkling's MoE, multi-row verification and Q4_K's fine-grained scales erode the gains (items 4–5).
 
 None of their KV-memory techniques beat ours for long context. The one KV idea worth taking is a Lloyd-Max codebook for WHT-KV4 (item 6).
 
@@ -56,7 +56,7 @@ None of their KV-memory techniques beat ours for long context. The one KV idea w
   - `helion_kernels = true`
 - **Context:** the 1M figure is reached by:
   - the model's no-positional-encoding global layers
-  - 4-bit KV on only the 13 global layers (format matches the model code's KV fake-quant; see §8.1)
+  - 4-bit KV, trained in via QAT, on only the 13 global layers (§8.1)
   - BF16 rings on the 39 sliding-window layers
   - lazy KV growth
 
@@ -70,12 +70,12 @@ None of their KV-memory techniques beat ours for long context. The one KV idea w
 
 | Technique | Muse / ExecuTorch | `inky-lambda` | Verdict |
 | :--- | :--- | :--- | :--- |
-| **Global-layer 4-bit KV** | `q4_gs32_zpf16`: groups of 32, fp16 scale + fp16 zero point, 80 B / 128-dim vector (`extension/llm/cache/kv_codec.h:58-129`). Same arithmetic as the model code's `fractional_q4_qdq` fake-quant (`examples/models/muse-glimmer/model/model.py:169-185`). **Whether the released weights were trained with KV fake-quant on is not stated** (§8.1). NVFP4: 72 B; native backend: ggml Q4_1 **[ET]** | WHT-KV4: Hadamard rotation + symmetric uniform `[-7..+7]`, 68 B/vector, post-training (`src/kernels.cu:154-164`) **[IL]** | Ours is smaller per vector and protects outliers via the rotation. |
+| **Global-layer 4-bit KV** | `q4_gs32_zpf16`: groups of 32, fp16 scale + fp16 zero point, 80 B / 128-dim vector (`extension/llm/cache/kv_codec.h:58-129`). Same arithmetic as the model code's `fractional_q4_qdq` fake-quant (`examples/models/muse-glimmer/model/model.py:169-185`), and **trained into Glimmer 1.5** (INT4 QAT recipe `"INT4w / INT8a / Q4-global-KV"`; `model.py:63-67`) (§8.1). Sliding-window layers stay BF16. NVFP4: 72 B; native backend: ggml Q4_1 **[ET]** | WHT-KV4: Hadamard rotation + symmetric uniform `[-7..+7]`, 68 B/vector, post-training (`src/kernels.cu:154-164`). In `--kv4` mode it **also quantizes the sliding-window ring** (`src/engine.rs:46-52`) **[IL]** | Ours is 15% smaller. Relative accuracy is unmeasured; under a Gaussian assumption their group-32 asymmetric format has roughly half our MSE (~0.006σ² vs ~0.013σ²) **[E]**. |
 | **TurboQuant (TQ4)**, a legacy in-graph path | Dense **Haar-random** D×D rotation, **16-entry Lloyd-Max codebook** fitted to N(0, 1/d), one bf16 norm per vector (66 B/vector). K norm scales the QK scores; V norm folds into P. Claimed ~3.8× memory saving; only quality test is round-trip cosine > 0.99 (`extension/llm/modules/turboquant/codebook.py:55-124`; `backends/cuda/triton/kernels/tq4_sdpa.py:200-263, 649-770`) **[ET]** | Uniform grid; one of 16 codes unused **[IL]** | **Adopt the codebook idea** on top of our cheaper Hadamard rotation (§5, item 6). |
 | **Sparse / top-K attention** | **None.** Decode is dense, O(context), over all 13 global layers | KvPageWht2 page index + exact top-K, e-means IVF (`src/sparse.cu`, `src/emeans.cu`) | **We are ahead.** |
 | **Memory model** | "Off-graph" KV owned by the runtime and rebound into AOTI constants declared at full capacity (`backends/cuda/runtime/cuda_kv_cache.h:66-79`). Geometric growth with old and new held during the copy (`cuda_kv_pool.cpp:188-191`). All columns share one row count. Private `cudaMemPool` with trim-and-retry on OOM (`:297-362`). Widest-that-fits binary search (`cuda_kv_pool.h:300`). Idle compaction below 25% occupancy after 500 ms **[ET]** | `reserve_fresh()` zero-peak sizing per request; host-RAM paged KV with GPU LRU slab (`src/cartridge_pool.rs`) | Ours suits long context better; theirs handles memory pressure more gracefully. |
 | **Layouts** | *Cell* layout (llama.cpp-like shared cells, per-window bool masks, prefix clones by reference) and *batched-sequence* layout (one column per sequence + scratch, device-side `seq_info`). **Quantized KV only in the sequence layout**, where `seq_clone` **copies** the column (`cuda_kv_cache.cpp:1076-1110`). No block tables (`backends/cuda/cuda_backend.py:1413-1416`) **[ET]** | SharedPrefix: one read-only prefix merged by log-sum-exp across lanes | Ours is zero-copy for shared prefixes. |
-| **Sliding-window ring** | Sized `window + max_write − 1` so a chunk or verify block can write before attending (`backends/cuda/passes/lower_offgraph_kv.py:87-103`; `examples/models/muse-glimmer/model/model.py:269-275`) **[ET]** | Exactly 1024 slots (`swa_cap == EXT`). Prefill stages each chunk in scratch then copies to the ring (`KvCopyArgs.to_ring`, `src/engine.rs:808-820`) **[IL]** | Fine for prefill. **Needs slack for speculative verify** (§5, item 5). |
+| **Sliding-window ring** | Sized `window + max_write − 1` so a chunk or verify block can write before attending (`backends/cuda/passes/lower_offgraph_kv.py:87-103`; `examples/models/muse-glimmer/model/model.py:269-275`) **[ET]** | Exactly 1024 slots (`swa_cap == EXT`). Prefill stages each chunk in scratch then copies to the ring (`KvCopyArgs.to_ring`, `src/engine.rs:808-820`) **[IL]** | Fine for prefill. **Speculative verify needs ring slack or a staged verify** (§5, item 5). |
 | **Prefill over quantized history** | Decode the longest segment's keys **once** into a 128 MiB BF16 scratch rather than per query tile (`backends/cuda/triton/kernels/sdpa_varlen.py:40-47, 109-116`) **[ET]** | — | Candidate for long chunked prefill against cartridges. |
 | **Split-K decode** | Targets 16/9 waves of SMs, ≥128 keys per split, ≤128 splits. GQA heads packed into M so K/V load once (`backends/cuda/triton/kernels/sdpa.py:7-19, 123-188`) **[ET]** | Fixed split strategies | Small tuning idea. |
 | **Fused store prologue** | K norm (and RoPE) fused into the quantizing store (`lower_offgraph_kv.py:866-907`) **[ET]** | Largely fused already at `src/kernels.cu:905-916` **[IL]** | Parity. |
@@ -99,7 +99,7 @@ None of their KV-memory techniques beat ours for long context. The one KV idea w
 - **Acceptance rules** (`model/dflash_token_sampler.py`):
   - Greedy longest prefix.
   - Rejection sampling with the rejected token excluded.
-  - Gumbel coupling keyed by (seed, position, token), so sampled output is independent of batching and draft count.
+  - Gumbel coupling keyed by (seed, position, token), so sampled output is independent of batching and draft count, for rows without top-k/top-p (§8.1).
   - **[ET]**
 - **Configuration.** N is fixed per server (no adaptive K). It falls back to plain decode near the context limit. Static `forward_{1,2,4,8,16,32}` graphs cover verify widths; wider steps run eagerly **[ET]**.
 - **Testing.** Parity allows **one near-tie flip per sequence**, only where the target-only path ranks the draft token second within a bounded gap, followed by a teacher-forced match (`tests/cuda_dflash_native_test.cpp:833-895`). Rejection is tested at every position 0..15 plus the full bonus (`:2569`) **[ET]**.
@@ -115,14 +115,14 @@ None of their KV-memory techniques beat ours for long context. The one KV idea w
 | **Decode** | `dp4a` GEMV for M ≤ 2–4 with split-K ∈ {1,2,4,8,16} and fixed-order reduction (`q4_zpf16_a8_gemv.py`) | `dot_q4k` FP32 FMA (`src/kernels.cu:262-330`) |
 | **Small M (3–64, incl. 16-row verify)** | Per-bucket INT8 tensor-core kernels with 16-row tiles (`q4_zpf16_a8_small_m_gemm.py`; routing in `backends/cuda/q4_zpf16_a8_linear.py:38-87`) | `mv_b_impl` FP32 per-token FMAs (`src/batch.cu:150-240`) |
 | **Tuning** | Median of 3 cold-L2 graph timings per tile and split. Replacement kernels accepted only if p90 beats Inductor's p10, with a 1.25 noise band, cached per GPU / driver / source (`backends/cuda/triton/quantized_gemm_tuning.py`, `measured_routing.py`). RTX 4090: per-M-range tiles 1.03–5.7× faster than one tile tuned at M=4096, but slower past the cutoffs (`backends/cuda/helion/kernels/q4_zpf16_a8.py:514-529`) | Hand-picked tiles |
-| **Throughput estimate** **[E]** | — | Prefill ≈ 3,467 tok/s × 6.8 GFLOP ≈ **24 TFLOPS**, far below the L40S FP16 tensor peak. Decode ≈ 1.9 GB/token × 119 tok/s ≈ **230 GB/s ≈ 26% of L40S bandwidth** (rough; the looped MoE makes this approximate). **Profile with Nsight Compute before acting.** |
+| **Throughput estimate** **[E]** | — | Prefill ≈ 3,467 tok/s × 6.8 GFLOP ≈ **24 TFLOPS**, far below the L40S FP16 tensor peak. The repo attributes prefill cost to weight sweeps rather than FLOPs ([`EXECUTIVE_SUMMARY.md`](../EXECUTIVE_SUMMARY.md)), and each `k_gemm` CTA re-dequantizes its weight tile per 64-token tile (`src/prefill.cu:158-285`). Decode bytes per token are uncertain: 3.4B active × 4.5 bpw ≈ 1.9 GB gives **~26%** of L40S bandwidth at 119 tok/s. But Q8_0/Q5_0 down-projections (`src/engine.rs:2773-2777`), the file's ~5.3 bpw average and 48 executed slots per token suggest ~2.8–3.2 GB, i.e. **~39–45%**. **Unmeasured either way; profile with Nsight Compute before acting.** |
 
 ### 3.4 Serving, scheduling and packaging
 
 | Technique | Muse / ExecuTorch | `inky-lambda` **[IL]** |
 | :--- | :--- | :--- |
 | **Scheduling** | Each step is a flat list of `(token, position, seq_id)` rows mixing decode and prefill chunks. Decode-first budget: `budget = max(widest_method, max_decode+1)`. Chunks up to 4095 tokens; `--max-step-tokens 512` reduces decode stalls (`backends/cuda/batching/cuda_executor.cpp:857-1135`; `step_plan.h:49-72`; `batching_bootstrap.cpp:369-374`) **[ET]** | Admission prefills the **whole prompt synchronously** (`src/lanes.rs:985-1010`, ending in `eng.gpu.sync()`); every active lane stalls |
-| **Admission control** | In-flight + queued bound; HTTP 429 + `Retry-After: 1` before reading the body; 60 s total upload deadline (408); 32 MiB body cap (413); SSE keepalive every 15 s (§8.3) **[ET]** | HTTP connection cap returning 503 without `Retry-After`; 16 MiB body cap; 30 s *per-read* timeout, so no total upload deadline (`src/lambda.rs:35-38, 3346-3355`). Behind that, the lane queue is an unbounded `VecDeque` (`src/lanes.rs:865`) **[IL]** |
+| **Admission control** | In-flight + queued bound; HTTP 429 + `Retry-After: 1` before reading the body; 60 s total upload deadline (408); 32 MiB body cap (413); SSE keepalive every 15 s (§8.3) **[ET]** | HTTP connection cap of `max(lanes × 4, 64)` returning 503 without `Retry-After`; 16 MiB body cap; 30 s *per-read* timeout, so no total upload deadline (`src/lambda.rs:35-38, 3331, 3346-3355`). Each connection is a blocking thread, so the lane queue (`VecDeque`, `src/lanes.rs:865`) is bounded in **depth** by that cap, but queued requests' **wait time is unbounded** **[IL]** |
 | **Conversation reuse** | Named sessions keep KV and run only the suffix; a divergent history reuses up to the edit point. **Generated-token replay** splices exact generated IDs, reasoning included, into earlier turns so re-tokenization can't break the prefix match. Snapshot LRU with `initial` / `every` capture (§8.2, §8.3) **[ET]** | `session_id` is only logged (`src/lambda.rs:390`); a non-prefix lane runs `eng.reset()` on admission |
 | **Sampling** | On-device sampler. Draws independent of batching only for rows without top-k/top-p, or on the native backend; CUDA top-k/top-p rows advance a per-session counter (§8.2) **[ET]** | On-device argmax / sampler; per-lane stateful SplitMix64 stream (`src/sampler.rs:72-90`) |
 | **CUDA graphs** | Lazy capture per static width after 3 eager warmups; `AutoFreeOnLaunch`; dynamic prefill eager (`backends/cuda/runtime/cuda_backend.cpp:91, 1394, 1484`) **[ET]** | Lazy per `BatchGraphKey`; whether Lambda init pre-captures is unverified (no explicit capture in `src/lambda.rs`) |
@@ -135,11 +135,11 @@ None of their KV-memory techniques beat ours for long context. The one KV idea w
 ## 4. Where `inky-lambda` Is Ahead
 
 1. **Sparse long-context attention.** They read all 13 global layers' KV on every decode step at 1M. Our page top-K and e-means scale far better.
-2. **Persistent, position-free cartridges.** Their snapshots are memory-only, cost a full context reservation each, and are copied whole in the only layout that supports 4-bit KV.
+2. **Persistent, position-free cartridges.** Their snapshots are memory-only. They count against a logical full-context budget, and are physically copied in the sequence layout, the only one that supports 4-bit KV (§8.1).
 3. **Zero-copy SharedPrefix and host-RAM paged KV.** Their KV is VRAM-only, and every column is as tall as the longest sequence.
 4. **Serverless cold start.** Our parallel pinned-staging loader and 40 MB static binary, against their synchronous per-tensor copies and Python + worker processes.
 5. **Hardware reach.** T4 (`sm_75`) and broad Ada validation, against `sm_80+` and A100-only validation.
-6. **Bytes per KV vector.** 68 B, against 80 B (q4) and 72 B (NVFP4).
+6. **Smaller KV vectors.** 68 B, against 80 B (q4) and 72 B (NVFP4). Relative accuracy is unmeasured, and their format is trained into their model (§3.1).
 
 ---
 
@@ -147,27 +147,27 @@ None of their KV-memory techniques beat ours for long context. The one KV idea w
 
 | # | Idea | Source | Expected benefit **[E]** | Effort | Acceptance gate |
 | :--: | :--- | :--- | :--- | :--: | :--- |
-| 1 | **Interleave prefill with decode + bounded admission.** Step 1: one prefill chunk per scheduler loop, then a batched decode step for active lanes. Bound the lane queue and return 429 + `Retry-After` (today: 503 at the connection cap only). Batch the IKVC2 suffix prefill instead of looping B=1. Step 2 (later): true mixed steps | §3.4, §8.2 | Inter-token latency during admission bounded by one chunk, not the whole prompt; mainly multi-lane Spot | Low–Med | Max inter-token gap under concurrent admissions; greedy parity unchanged |
+| 1 | **Interleave prefill with decode + bounded admission.** Step 1: one prefill chunk per scheduler loop, then a batched decode step for active lanes. Bound queue wait time and return 429 + `Retry-After` when lanes are saturated (today: 503 only at the connection cap, and queued requests wait indefinitely). Batch the IKVC2 suffix prefill instead of looping B=1. Step 2 (later): true mixed steps | §3.4, §8.2 | Inter-token latency during admission bounded by one chunk, not the whole prompt; mainly multi-lane Spot | Low–Med | Max inter-token gap under concurrent admissions; greedy parity unchanged |
 | 2 | **Conversation-level prefix reuse on `.ikv`.** Keep finished lanes' KV and exact token IDs (incl. generated and reasoning tokens). Longest-prefix match on admission, always leaving ≥1 fresh position. Checkpoint at turn boundaries, since sliding-window and conv state can't be cut back to an arbitrary point (§8.6). **Persist idle sessions as `.ikv` to `/tmp` or S3** so reuse survives Lambda recycling. Tenant salt; no `cached_tokens` across tenants | §3.1, §3.4, §8.2–8.3 | Agent-turn TTFT from O(history) to O(new tokens) | Med | Port of their smoke-test reuse checks (≥50% cached, no stale reuse on edit) |
-| 3 | **Cheap prefill dequant.** Magic-number int4→FP16 (`lop3` with `0x6400`, `HSUB` 1024, `HFMA2` with group scale/min). Pre-convert or pre-quantize activations once per chunk instead of per tile | §3.3 | Large prefill speedup if the dequant path is the limit (24 TFLOPS estimate); shorter cartridge packs and long-context ladders | Low | `ncu` before/after; bit-level or KL parity on prefill logits |
-| 4 | **W4A8 prefill on INT8 tensor cores.** INT8 `wmma` 16×16×16 (sm_72+, includes T4) or `mma.sync`. Pre-quantize activations per 32-element block (Q8_1-style); centred-nibble unpack of Q4_K `qs`; integer per-sub-block dots with fused scale and offset epilogue. Reference: ggml MMQ | §3.3 | Perhaps 1.5–3× GEMM time | Med–High | Accuracy check: Inkling was not trained for int8 activations (NIAH + KL + greedy parity) |
-| 5 | **Draft-and-verify infrastructure with a drafter that needs no training** (n-gram / prompt-lookup, which suits retrieval Q&A because answers copy from context). Required changes: SWA ring +15 slack slots (audit all `cap == EXT` sites, incl. `.ikv` SWA tail and `to_ring`); conv-state restore; multi-row lanes (`BatchGraphKey` gets `rows`; power-of-two widths captured, others eager); sparse page summaries updated only with committed tokens; anchor folded into the verify block; lane-count gate | §3.2 | Multi-token decode on copy-heavy answers; unlocks Glimmer DFlash later | Med–High | Their near-tie parity rule; rejection tested at every position; tok/s vs. lanes |
-| 6 | **Lloyd-Max codebook for WHT-KV4.** 16 levels fitted to post-Hadamard coordinates instead of uniform `[-7..+7]`; same 68 B; K scale into scores, V scale into P | §3.1 | ~25–30% lower quantization MSE in theory | Low–Med | NIAH + KL; requires an `.ikv` version bump |
-| 7 | **INT8 16-row tensor-core kernel** replacing `k_mv_b16` (batched lanes and verify) | §3.3 | Higher multi-lane throughput; prerequisite for fast verify in item 5 | Med | tok/s at B=16; parity |
+| 3 | **Cheaper prefill weight path.** Magic-number int4→FP16 (`lop3` with `0x6400`, `HSUB` 1024, `HFMA2` with group scale/min). Pre-convert activations once per chunk instead of per tile. Since prefill is weight-sweep bound, **dequantize each weight tile once per chunk, or widen the token tile**, so each `k_gemm` CTA stops re-dequantizing per 64-token tile (`src/prefill.cu:158-285`) | §3.3 | Prefill speedup if dequant and weight re-reads are the limit; shorter cartridge packs and long-context ladders | Low–Med | `ncu` before/after; KL on prefill logits plus a REG-20 / Complex-30 re-run on existing cartridges. `HFMA2` differs from FP32-then-round by up to an ulp, so bit-level parity is not achievable |
+| 4 | **W4A8 prefill on INT8 tensor cores: Glimmer port only.** INT8 `wmma` 16×16×16 (sm_72+, so T4 is included; INT8 `mma.sync` m16n8k16/k32 is sm_80+, and sm_75 has only m8n8k16). It fits Glimmer: one scale per 256 weights (replicated in its Q4_K), and the model is trained for INT8 activations. **It does not transfer well to Inkling:** <br>• Q4_K_M has a separate 6-bit scale and min per 32-weight sub-block (`src/prefill.cu:108-131`). Every two K=16 MMAs would need an int→float scale-and-offset epilogue: 8× the per-group work that Meta already calls the bound on its group-256 kernel (`backends/cuda/triton/kernels/q4_zpf16_a8_prefill_gemm.py:34-37`). <br>• Inkling was not trained for INT8 activations. <br>• Its prefill is weight-sweep bound. <br>ggml MMQ, sometimes cited for this, is a `dp4a` design, not a tensor-core one | §3.3 | Unquantified; measure on Glimmer | Med–High | Glimmer parity (Phase 2 of the evaluation doc) |
+| 5 | **Draft-and-verify infrastructure: mainly Glimmer groundwork.** **On Inkling it may not break even** **[E]**: <br>• B=1 → B=8 only doubles aggregate throughput (128 → 253.8 tok/s, [`EXECUTIVE_SUMMARY.md`](../EXECUTIVE_SUMMARY.md)), so an 8-row verify costs ~4 single steps (more rows touch more of the 128 experts per slot). <br>• So a drafter must average more than ~4 accepted tokens per 8-row verify, which prompt-lookup is unlikely to sustain outside copied spans. <br>On dense Glimmer a 16-row verify costs about one weight sweep, so DFlash-2 can pay off. <br>**Required changes:** <br>• A rollback-safe sliding window: either ring slack (+15 slots, auditing all `cap == EXT` sites; the roadmap's F3 already plans a 15-slot partial rollback, [`NEXT_FRONTIERS_ROADMAP.md`](NEXT_FRONTIERS_ROADMAP.md)), or **verify through the scratch-staged prefill path and copy only `accepted + 1` rows into the ring** (`KvCopyArgs`, `src/engine.rs:808-820`; not yet checked against the full prefill path). <br>• Conv-state restore (Inkling only). <br>• Multi-row lanes (`BatchGraphKey` gets `rows`). <br>• Sparse page summaries updated only with committed tokens. <br>• Anchor folded into the verify block. <br>• A lane-count gate | §3.2 | Glimmer: multi-token decode via DFlash-2. Inkling: only if measured acceptance clears break-even | Med–High | Measure acceptance and break-even first; their near-tie parity rule; rejection tested at every position |
+| 6 | **Lloyd-Max codebook for WHT-KV4.** 16 levels fitted to post-Hadamard coordinates instead of uniform `[-7..+7]`; same 68 B; K scale into scores, V scale into P | §3.1 | ~25–30% lower quantization MSE in theory (~0.0095σ² vs ~0.013σ²), closing part of the gap to a group-32 asymmetric format **[E]** | Med (includes repacking the 105-chunk, 140.53 GiB cartridge pool) | NIAH + KL; new `.ikv` version and full pool repack |
+| 7 | **INT8 16-row tensor-core kernel** replacing `k_mv_b16` (batched lanes and verify) | §3.3 | On Inkling, helps mainly the shared attention projections (roughly a quarter of per-slot weight bytes **[E]**), since MoE expert rows diverge; larger benefit on dense Glimmer | Med | tok/s at B=16; parity |
 | 8 | **Small items:** port `smoke_test.py` (Apache-2.0) and add `cached_tokens` to usage; golden greedy sequence in the `.ikv` header; private `cudaMemPool` with trim-and-retry for the slab; auto-size lanes to free VRAM; split-K sizing rule; confirm whether CUDA graphs are captured during Lambda init | §3.1, §3.4 | Robustness and observability | Low | — |
 
-**Do first:** profile decode with Nsight Compute. If decode really runs at ~26% of bandwidth, the gap is elsewhere (launches, MoE routing, small kernels), and `dp4a` alone won't close it.
+**Do first:** profile decode with Nsight Compute. Estimates of achieved bandwidth range from ~26% to ~45% depending on how bytes per token are counted (§3.3). If it is low, the gap is elsewhere (launches, MoE routing, small kernels), and `dp4a` alone won't close it.
 
 ---
 
 ## 6. What Doesn't Transfer
 
-- **Blackwell-only formats:** NVFP4 / MXFP8 / `dot_scaled` (`sm_100/120`).
+- **Blackwell-only formats:** NVFP4 / MXFP8 block scaling / `dot_scaled` (`sm_100/120`). Plain FP8 e4m3 `mma` does exist on `sm_89` (L4 / L40S), though their kernels don't use it.
 - **Their compilation toolchain:** Triton, Helion and AOTInductor JIT; Inductor-based measured routing; per-SM AOTI packaging. Only the ideas carry over.
 - **TF32-based offset dots** (sm_80+); use FP32 FMA on Turing.
 - **Apple-only paths:** Metal and MLX kernels.
 - **Glimmer's `q4_gs32_zpf16` KV format.** Inkling wasn't trained with it, so it would cost +12 B/vector and lose the rotation's outlier protection.
-- **Their full-context-per-snapshot reservations and their loader,** both worse than what we have.
+- **Their loader,** slower than ours.
 - **DFlash itself for Inkling,** which would need a trained Inkling drafter.
 
 ---
@@ -203,12 +203,12 @@ Everything in this section is **[ET]** unless marked otherwise.
 
 | First-pass claim | What the code shows | Source |
 | :--- | :--- | :--- |
-| `q4_gs32_zpf16` KV is "bit-identical to Glimmer 1.5's QAT fake-quant, so lossless versus training" | The codec reproduces the model code's `fractional_q4_qdq` arithmetic, so the formats match. But `kv_fake_quant` is described only as an export option, and nothing read says the released weights were trained with it on. The QAT claim holds for the **weights** (INT4 group-256 × per-token INT8), not demonstrably for KV | `examples/models/muse-glimmer/model/model.py:169-185`; `examples/models/muse-glimmer/README.md:473-478`; `extension/llm/cache/kv_codec.h:58-129` |
+| `q4_gs32_zpf16` KV is "bit-identical to Glimmer 1.5's QAT fake-quant, so lossless versus training" | **Essentially right.** The codec reproduces the model code's `fractional_q4_qdq` arithmetic. The INT4 checkpoint's `qat_quantization_spec.json` names the recipe `"INT4w / INT8a / Q4-global-KV"`, with `fractional_q4`, group 32, `global_nope_only`, so the KV format **was trained in**. The model code also says the same, "as QAT checkpoints trained" (`model.py:65`). "Lossless" is still too strong: QAT reduces the loss but doesn't eliminate it, and serving error vs. the training graph is unmeasured. *(This row's first revision wrongly said the KV QAT was unstated; corrected after the stress test, §9.)* | `examples/models/muse-glimmer/model/model.py:63-67, 169-185`; `extension/llm/cache/kv_codec.h:58-129`; HF `Muse-Glimmer-1.5-30B-INT4/qat_quantization_spec.json` |
 | TQ4 uses "a D×D orthogonal rotation" | It is a dense **Haar-random** rotation (QR of a Gaussian, seed 42), 66 B/vector, **in-graph** (batch 1, flat buffers, no ring or rewind) | `extension/llm/modules/turboquant/codebook.py:109-124`; `turboquant/kv_cache.py:79-168` |
 | Every snapshot "reserves a full context's worth of KV" | A **logical** bound (`max_sessions × max_session_tokens`). The cell layout shares prefix cells physically through per-cell owner bitsets (hence the 64-sequence cap, `CellCache::kMaxSeqs`). Only the sequence layout, required for quantized KV, copies | `extension/llm/batching/module_executor.cpp:115-119, 254`; `extension/llm/cache/cell_cache.h:69-84` |
 | Sampling noise keyed by (seed, position, token) makes output batch-independent | True only for rows without top-k/top-p, and on the native backend (`kPositional`). The generic CUDA executor uses `kSequential`, so top-k/top-p coins advance a per-session counter. The device sampler uses `torch.cond` and "cannot be captured in a CUDA graph" | `extension/llm/batching/util/session_table.cpp:57-66, 530-536`; `backends/native/llm/batching/native_executor.cpp:265-271`; `backends/cuda/batching/cuda_executor.cpp:355, 1183`; `extension/llm/batching/sampler.py:401-402` |
 | Reasoning effort must agree across **three** spellings; ATEM tool validation supports `strict=true` | **Four** spellings (`reasoning.effort`, `reasoning_effort`, `chat_template_kwargs.reasoning_effort`, `…reasoning_strength`). `function.strict` is never read; every declared tool is validated | `examples/models/muse-glimmer/serving/serve.py:438-470`; `examples/llm_server/python/schema.py:636-676` |
-| `inky-lambda` has "no backpressure" | We have an HTTP connection cap (503, no `Retry-After`), a 16 MiB body cap and a 30 s per-read timeout. The unbounded part is the lane queue behind the cap **[IL]** | `src/lambda.rs:35-38, 3346-3355`; `src/lanes.rs:865` |
+| `inky-lambda` has "no backpressure" | We have an HTTP connection cap of `max(lanes × 4, 64)` (503, no `Retry-After`), a 16 MiB body cap and a 30 s per-read timeout. Connections are blocking threads, so queue **depth** is bounded by the cap; queue **wait time** is not **[IL]** | `src/lambda.rs:35-38, 3331, 3346-3355`; `src/lanes.rs:865` |
 | q4_1 KV: "prefill-size calls convert to F16 first" | Device-dependent. On GPU with flash attention, ggml reads the blocks directly (converting internally if needed). On CPU, blocks are read directly below 64 query rows and **cast to F32** at ≥64 | `backends/native/runtime/engine/ggml/GgmlTypes.h:73-89`; `GgmlLowerAttention.cpp:760-770` |
 | Gated DeltaNet keeps S recent states for rollback | Confirmed, but **batch 1 only**; snapshots throw for B ≠ 1, and the batching executor has no recurrent-state handling (irrelevant to Glimmer, which has no GDN layers) | `backends/native/runtime/engine/ggml/GgmlLowerAttention.cpp:284-415` |
 
@@ -358,7 +358,7 @@ Everything in this section is **[ET]** unless marked otherwise.
   - NaN in a group poisons the whole group.
   - Groups that would overflow get a fallback that keeps them finite.
   - Q4_1 matches ggml byte for byte; NVFP4 is 72 B per row.
-  - `full_attention_storage()` quantizes only global layers (`cache.h:349-361`), the same split as ours.
+  - `full_attention_storage()` quantizes only global layers (`cache.h:349-361`). **This differs from our `--kv4`, which also quantizes the sliding-window ring** (`src/engine.rs:46-52`) **[IL]**.
 - **Emulated mode** (quantize then dequantize, stored as float) is the backend-independent accuracy reference (`cache.h:235-252`).
 - **Rewind and rollback contract.**
   - `abandon_step` returns a failed forward's cells.
@@ -412,7 +412,7 @@ Neither can be recovered for an arbitrary earlier point. Recomputing the window 
 
 ExecuTorch's contract states the same rule: a clone must capture KV, conv and SSM state at one boundary, or refuse. So exact reuse after a divergence (an edited earlier turn) needs a **checkpoint at that boundary**. The practical design:
 
-1. **Checkpoints.** Write an `.ikv` checkpoint at each turn's prompt end and generation end. `.ikv` already carries a sliding-window tail (~43 MiB at FP16); add the conv state.
+1. **Checkpoints.** Write an `.ikv` checkpoint at each turn's prompt end and generation end. **`.ikv` already carries everything needed:** the global KV, the sliding-window tail, the short-conv state `[N_SLOT][NCH][3]` and the source tokens (`src/ikv.rs:244-252`). The tail costs ~160 MiB at FP16, or 42.5 MiB in `--kv4` mode. The new work is writing checkpoints mid-conversation, indexing them by token prefix, and storing generated tokens exactly.
 2. **Strict extension:** resume from the latest checkpoint and prefill only the suffix.
 3. **Divergence:** resume from the latest checkpoint at or before the divergence point.
 4. **Optional coarse interval checkpoints inside long prompts,** like ExecuTorch's breakpoints. They cost one sliding-window tail each.
@@ -431,10 +431,12 @@ These continue §5's numbering. Items 13–14 should land **before** items 1, 2 
 | 13 | **Test infrastructure:** stale-read oracle + cold-recompute equivalence for the ring, SharedPrefix and `.ikv` restore paths; an *emulated* WHT-KV4 mode separating quantization error from sparse and kernel error; a two-reference parity judge with bias fit; identity-weight (`W = c·I`) contract tests for the Glimmer config refactor; port of the OpenAI contract suite | §8.3–8.5 | Catches drift that 32/32 greedy-token parity misses; gates items 1, 2, 5 and the Glimmer port | Low–Med |
 | 14 | **Metrics partition:** decode-only vs. mixed vs. prefill-only step latency; queue wait vs. prefill span; holdback (ready vs. scheduled lanes) | §8.2 | Makes item 1's latency gain measurable | Low |
 | 15 | **Fit KV growth to free VRAM** with bisection and fixed headroom, instead of preallocating for `max_ctx` on multi-lane hosts | §8.5 | More lanes per GPU | Med |
-| 16 | **Turn-boundary `.ikv` checkpoints** with conv state (§8.6), optionally coarse interval checkpoints inside long prompts | §8.4, §8.6 | Exact reuse after edited turns; mid-cartridge mounts without re-prefill | Med |
+| 16 | **Turn-boundary `.ikv` checkpoints** (§8.6), reusing the existing format (it already stores conv state and tokens); optionally coarse interval checkpoints inside long prompts | §8.4, §8.6 | Exact reuse after edited turns; mid-cartridge mounts without re-prefill | Low–Med |
 | 17 | *(Glimmer port only)* **Q4_1 GEMV** via `dp4a` + Q8_1 activations, and a refuse-unvalidated-types allowlist at GGUF load | §8.5 | Glimmer's vision `mmproj`; llama.cpp-compatible `q4_1` KV | Low–Med |
 
-**Suggested order:** 13 → 14 → 1 → 11 → 10 → 9 → 2 + 12 + 16 → 3 → 6 → 4 / 7 → 5. Test and measurement infrastructure comes first, then cheap scheduling and server fixes, then conversation reuse, then kernels, then speculative decoding.
+**Suggested order (Inkling):** 13 → 14 → 1 → 11 → 10 → 9 → 2 + 12 + 16 → 3 → 6 → 7. Test and measurement infrastructure comes first, then cheap scheduling and server fixes, then conversation reuse, then kernels.
+
+**Glimmer port:** items 4 and 17, and item 5 unless a measured acceptance rate on Inkling clears the ~4-tokens-per-8-row-verify break-even (§5).
 
 ### 8.8 More that doesn't transfer
 
@@ -456,3 +458,23 @@ These continue §5's numbering. Items 13–14 should land **before** items 1, 2 
   - the Vulkan engine beyond its tests
 - **Not present at this commit:** `examples/models/muse-glimmer-batching` and `examples/models/muse-glimmer-rocm`, which the launcher's packaging references.
 - **Measurements:** none in the second-pass code either. ExecuTorch's tests are correctness and invariant tests, not performance measurements.
+
+---
+
+## 9. Revision Note
+
+The first version of this document (commit `720e8fb`) was stress-tested by an independent reviewer the same day. Corrections, each re-verified against code or vendor files before applying:
+
+- **KV QAT (§2, §3.1, §8.1).** §8.1's first revision wrongly "corrected" the KV QAT claim. The INT4 checkpoint's QAT spec (`"INT4w / INT8a / Q4-global-KV"`) shows the group-32 global KV format was trained in.
+- **Our `--kv4` (§3.1, §8.4).** It also quantizes the sliding-window ring (`src/engine.rs:46-52`), so it does **not** match the vendor's global-only split. The WHT-KV4 comparison now states that relative accuracy is unmeasured, and gives a Gaussian MSE estimate.
+- **`.ikv` and conv state (§8.6, item 16).** `.ikv` already stores conv state and source tokens (`src/ikv.rs:244-252`), so item 16 is reuse of the existing format, not a format change. The sliding-window tail is ~160 MiB at FP16 (42.5 MiB in `--kv4`), not ~43 MiB at FP16.
+- **Speculative decoding (item 5).** It is reframed as Glimmer groundwork. On Inkling, B=8 gives only ~2× aggregate throughput, so verification needs more than ~4 accepted tokens per 8-row block to break even. Item 5 now names the scratch-staged verify alternative and the roadmap's F3 rollback plan.
+- **W4A8 (item 4).** It is scoped to the Glimmer port. Q4_K's per-32 scales/mins multiply the per-group epilogue that already bounds Meta's group-256 kernel. ggml MMQ is `dp4a`, not tensor-core. INT8 `mma.sync` m16n8k16/k32 is sm_80+. The "1.5–3×" estimate was removed.
+- **Decode bandwidth (§3.3, §5).** The estimate is now a ~26–45% range rather than a point value. Prefill item 3 now targets per-CTA weight re-dequantization, and its acceptance test no longer asks for bit-level parity.
+- **Consistency (§3.2, §3.4, §4, §6).** Statements still out of step with §8.1 were brought in line: logical snapshot bounds, sampler independence only without top-k/top-p, and admission (queue depth bounded by `max(lanes × 4, 64)` connections; wait time unbounded).
+- **Minor.**
+  - Item 6 effort now includes repacking the 140.53 GiB pool.
+  - Plain FP8 `mma` exists on sm_89.
+  - The suggested order is now split into Inkling and Glimmer-port tracks.
+
+Still unverified: about 80 of the ExecuTorch `file:line` citations in §8.2–8.5, which the reviewer could not open.
